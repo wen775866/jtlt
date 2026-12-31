@@ -138,9 +138,10 @@ class Handler(BaseHTTPRequestHandler):
     def _device(self):
         """从 Authorization: Bearer <令牌> 解析设备；X-Role/X-User 一律忽略。"""
         header = self.headers.get("Authorization", "")
-        if not header.startswith("Bearer "):
+        parts = header.split(" ", 1)
+        if len(parts) != 2 or parts[0].lower() != "bearer":
             return None
-        return auth.authenticate(header[7:].strip())
+        return auth.authenticate(parts[1].strip())
 
     # 全局兜底：任何异常都回 JSON，绝不断连接
     def do_GET(self):
@@ -195,8 +196,9 @@ class Handler(BaseHTTPRequestHandler):
         if device is None:
             return
         if u.path == "/api/status":
+            pending_count = len(store.list("confirmed")) + len(store.list("triggered"))
             self._send(200, {"ok": True, "system": system_info.detect(),
-                             "reminders_pending": len(store.list("confirmed")),
+                             "reminders_pending": pending_count,
                              "device": device})
         elif u.path == "/api/reminders":
             status = q.get("status", [None])[0]
@@ -339,7 +341,9 @@ class Handler(BaseHTTPRequestHandler):
                     "message": "该动作AI永不执行，只能管理员在设置里手动操作"})
             if not self._require_admin(device):
                 return
-            if action in ADMIN_CONFIRM_ACTIONS and not data.get("confirmed"):
+            if action not in ADMIN_CONFIRM_ACTIONS:
+                raise BadRequest("unknown_action")
+            if not data.get("confirmed"):
                 return self._send(200, {"ok": False, "need": "confirm",
                     "message": f"确认要执行 {action} 吗？"})
             self._send(200, {"ok": True, "action": action, "status": "accepted"})
@@ -350,9 +354,9 @@ class Handler(BaseHTTPRequestHandler):
 
     def _pair(self, data):
         code = _require_str(data, "code", max_len=20, required=True)
-        device_name = _require_str(data, "device_name", max_len=100) or "手机"
-        user = _require_str(data, "user", max_len=50) or "家人"
-        token, result = auth.pair(code.strip(), device_name.strip(), user.strip())
+        device_name = (_require_str(data, "device_name", max_len=100) or "").strip() or "手机"
+        user = (_require_str(data, "user", max_len=50) or "").strip() or "家人"
+        token, result = auth.pair(code.strip(), device_name, user)
         if token is None:
             if result == "pairing_locked":
                 return self._send(429, {"ok": False, "error": "pairing_locked",
@@ -375,16 +379,18 @@ class Handler(BaseHTTPRequestHandler):
                                     "question": r["question"], "result": r})
         if r and r["action"] != "create":
             return self._send(200, {"ok": False, "need": r["action"], "result": r})
-        target = _require_str(data, "target", max_len=50) or (r or {}).get("target", "我")
+        target = (_require_str(data, "target", max_len=50) or "").strip() or (r or {}).get("target", "我")
         matter = _require_str(data, "matter", max_len=500)
         if matter is None:
             matter = (r or {}).get("matter", "")
+        if not matter.strip():
+            raise BadRequest("matter_required")
         trigger = data.get("trigger_at") or (r or {}).get("trigger_at")
         if not trigger:
             raise BadRequest("trigger_at_required")
         trigger = _validate_trigger_at(trigger)
         repeat = _validate_repeat(data.get("repeat") or (r or {}).get("repeat"))
-        rem = store.create(device["user"], target, matter, trigger, repeat,
+        rem = store.create(device["user"], target, matter.strip(), trigger, repeat,
                            confirmed=bool(data.get("confirmed")))
         self._send(201, {"ok": True, "reminder": rem,
                          "need_confirm": not data.get("confirmed")})
@@ -445,7 +451,12 @@ class Handler(BaseHTTPRequestHandler):
 
 
 if __name__ == "__main__":
-    port = int(sys.argv[1]) if len(sys.argv) > 1 else 8765
+    try:
+        port = int(sys.argv[1]) if len(sys.argv) > 1 else 8765
+    except ValueError:
+        sys.exit("端口必须是 1-65535 之间的数字")
+    if not 1 <= port <= 65535:
+        sys.exit("端口必须是 1-65535 之间的数字")
     initial = auth.ensure_initial_code()
     print(f"家庭AI管家后端启动 http://0.0.0.0:{port}")
     if initial:

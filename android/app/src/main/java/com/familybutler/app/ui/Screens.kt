@@ -206,6 +206,10 @@ fun ChatScreen(modifier: Modifier = Modifier) {
             main.post {
                 val arr = json?.optJSONArray("messages")
                 when {
+                    err == null && json?.optString("error") == "unauthorized" -> {
+                        familyPreview = "登录已失效，请去「设置」重新绑定"
+                        familyTime = ""
+                    }
                     err != null || arr == null -> familyPreview = "小主机连不上，点开重试"
                     arr.length() == 0 -> { familyPreview = "暂无消息，点开聊聊"; familyTime = "" }
                     else -> {
@@ -445,10 +449,14 @@ private fun FamilyGroupScreen(
                         merge(listOf(parseChatMsg(msg)))
                         notice = null
                     }
+                    err == null && json?.optString("error") == "unauthorized" ->
+                        notice = "登录已失效，请去「设置」重新绑定小主机"
+                    err == null && json?.optString("error") == "invalid_text" ->
+                        notice = "消息内容为空或太长（最多 2000 字），没发出去"
                     err != null ->
                         notice = "发送失败，小主机连不上。消息没发出去：「$text」请重新输入发送"
                     else ->
-                        notice = "发送失败，消息没发出去：「$text」请重新输入发送"
+                        notice = "发送失败，请稍后重试：「$text」"
                 }
             }
         }
@@ -463,6 +471,8 @@ private fun FamilyGroupScreen(
                         messages.removeAll { it.id == msg.id }
                         notice = "已删除"
                     }
+                    err == null && json?.optString("error") == "unauthorized" ->
+                        notice = "登录已失效，请去「设置」重新绑定小主机"
                     err == null && json?.optString("error") == "forbidden" ->
                         notice = "删不了别人的消息（管理员可以删任何人的）"
                     err == null && json?.optString("error") == "not_found" -> {
@@ -711,7 +721,29 @@ fun FamilyScreen(modifier: Modifier = Modifier) {
 // ---------------------------------------------------------------------------
 
 /** id 为后端提醒 id；演示数据 id=null，操作只改本地。 */
-private data class Reminder(val title: String, val detail: String, val id: Long? = null)
+private data class Reminder(
+    val title: String,
+    val detail: String,
+    val id: Long? = null,
+    val status: String = "confirmed"
+)
+
+private fun parseReminderRow(r: org.json.JSONObject): Reminder {
+    val status = r.optString("status", "confirmed")
+    val tags = buildList {
+        if (r.optString("repeat").isNotBlank()) add("重复")
+        if (status == "triggered") add("已到时")
+        if (status == "pending") add("待确认")
+    }
+    val timeText = r.optString("trigger_at").replace("T", " ").take(16)
+    val detail = if (tags.isEmpty()) timeText else "$timeText · ${tags.joinToString(" · ")}"
+    return Reminder(
+        title = "提醒${r.optString("target")}${r.optString("matter")}",
+        detail = detail,
+        id = r.optLong("id"),
+        status = status
+    )
+}
 
 @Composable
 fun ButlerScreen(modifier: Modifier = Modifier) {
@@ -734,31 +766,75 @@ fun ButlerScreen(modifier: Modifier = Modifier) {
             Reminder("系统提醒", "相册备份昨晚失败，管理员可在设置里处理")
         )
     }
+    var statusText by remember {
+        mutableStateOf(
+            if (api.isBound) "正在检测小主机状态…"
+            else "演示数据 · 未绑定小主机\n去「设置」绑定后显示真实状态与提醒"
+        )
+    }
     var pendingConfirm by remember { mutableStateOf<String?>(null) }
     var pendingId by remember { mutableStateOf<Long?>(null) }
     var notice by remember { mutableStateOf<String?>(null) }
+    var busy by remember { mutableStateOf(false) }
     val main = remember { android.os.Handler(android.os.Looper.getMainLooper()) }
 
-    // 已绑定则拉真实提醒替换演示数据；拉不到就保留演示并提示，不白屏。
-    androidx.compose.runtime.LaunchedEffect(Unit) {
-        if (api.isBound) api.reminders("confirmed") { json, err ->
+    fun loadAll() {
+        if (!api.isBound) return
+        api.status { json, err ->
+            main.post {
+                when {
+                    err == null && json?.optBoolean("ok") == true -> {
+                        val sys = json.optJSONObject("system")
+                        val pending = json.optInt("reminders_pending", 0)
+                        val cpu = sys?.optInt("cpu_cores", 0) ?: 0
+                        val memAvail = if (sys != null && !sys.isNull("mem_available_gb"))
+                            "${"%.1f".format(sys.optDouble("mem_available_gb"))}GB" else "未知"
+                        val memTotal = if (sys != null && !sys.isNull("mem_total_gb"))
+                            "${"%.1f".format(sys.optDouble("mem_total_gb"))}GB" else "未知"
+                        val diskFree = if (sys != null && !sys.isNull("disk_free_gb"))
+                            "${"%.1f".format(sys.optDouble("disk_free_gb"))}GB" else "未知"
+                        val arch = sys?.optString("arch").orEmpty()
+                        val cpuPart = if (cpu > 0) "CPU ${cpu}核" else "CPU 未知"
+                        val archPart = if (arch.isNotBlank()) "($arch)" else ""
+                        statusText = "小主机在线 · 待触发提醒 $pending 条\n" +
+                            "$cpuPart$archPart · 可用内存 $memAvail/$memTotal · 磁盘剩余 $diskFree"
+                    }
+                    err == null && json?.optString("error") == "unauthorized" ->
+                        statusText = "登录已失效，请去「设置」重新绑定小主机"
+                    else ->
+                        statusText = "小主机连不上，请检查局域网或远程连接"
+                }
+            }
+        }
+        // 拉取全部未取消提醒，过滤出待确认/已确认/已到时，避免已到时提醒从列表消失
+        api.reminders(null) { json, err ->
             main.post {
                 val arr = json?.optJSONArray("reminders")
-                if (err == null && arr != null) {
-                    reminders.clear()
-                    for (i in 0 until arr.length()) {
-                        val r = arr.getJSONObject(i)
-                        reminders.add(Reminder(
-                            "提醒${r.optString("target")}${r.optString("matter")}",
-                            r.optString("trigger_at").replace("T", " ").take(16) +
-                                if (r.optString("repeat").isNotBlank()) " · 重复" else "",
-                            r.optLong("id")
-                        ))
+                when {
+                    err == null && json?.optBoolean("ok") == true && arr != null -> {
+                        reminders.clear()
+                        for (i in 0 until arr.length()) {
+                            val r = arr.getJSONObject(i)
+                            val st = r.optString("status")
+                            if (st == "pending" || st == "confirmed" || st == "triggered") {
+                                reminders.add(parseReminderRow(r))
+                            }
+                        }
+                        if (notice == "小主机连不上，先显示演示数据，检查局域网或远程连接") {
+                            notice = null
+                        }
                     }
-                } else notice = "小主机连不上，先显示演示数据，检查局域网或远程连接"
+                    err == null && json?.optString("error") == "unauthorized" ->
+                        notice = "登录已失效，请去「设置」重新绑定小主机"
+                    else ->
+                        notice = "小主机连不上，先显示演示数据，检查局域网或远程连接"
+                }
             }
         }
     }
+
+    // 已绑定则拉真实状态与提醒；拉不到就保留演示并提示，不白屏。
+    androidx.compose.runtime.LaunchedEffect(Unit) { loadAll() }
 
     fun sendText(text: String) {
         if (!api.isBound) { pendingConfirm = text; return }
@@ -766,6 +842,8 @@ fun ButlerScreen(modifier: Modifier = Modifier) {
             main.post {
                 when {
                     err != null -> notice = "发送失败，小主机连不上"
+                    json?.optString("error") == "unauthorized" ->
+                        notice = "登录已失效，请去「设置」重新绑定小主机"
                     json?.optString("need") == "ask_time" ->
                         notice = json.optString("question", "什么时候提醒？")
                     json?.optBoolean("ok") == true -> {
@@ -773,7 +851,12 @@ fun ButlerScreen(modifier: Modifier = Modifier) {
                         pendingId = r?.optLong("id")
                         pendingConfirm = "提醒${r?.optString("target")}${r?.optString("matter")} · " +
                             r?.optString("trigger_at")?.replace("T", " ")?.take(16)
+                        notice = null
                     }
+                    json?.optString("need") == "postpone" ->
+                        notice = "这是推迟指令，请直接点下方对应提醒的「推迟」按钮"
+                    json?.optString("need") == "cancel" ->
+                        notice = "这是取消指令，请直接点下方对应提醒的「取消」按钮"
                     else -> notice = "这句我没听懂，换个说法试试，比如：明天早上提醒妈妈吃药"
                 }
             }
@@ -788,49 +871,200 @@ fun ButlerScreen(modifier: Modifier = Modifier) {
         ) {
             InfoCard(
                 "系统状态",
-                "小主机在线 · 远程已连接\nCPU 18% · 内存 3.1/8GB · 磁盘剩余 412GB · 温度 46°C"
+                statusText,
+                action = if (api.isBound) "刷新" else null,
+                onAction = { loadAll() }
             )
             Spacer(Modifier.height(16.dp))
             Text("近期提醒", fontSize = 20.sp, fontWeight = FontWeight.Bold)
             Spacer(Modifier.height(8.dp))
-            LazyColumn(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+            LazyColumn(
+                modifier = Modifier.weight(1f),
+                verticalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
+                if (api.isBound && reminders.isEmpty()) {
+                    item {
+                        Text(
+                            "暂无待处理的提醒，发句话就能添加。",
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+                }
                 itemsIndexed(reminders) { index, reminder ->
                     Card(Modifier.fillMaxWidth()) {
-                        Row(
-                            Modifier.padding(14.dp),
-                            verticalAlignment = Alignment.CenterVertically
-                        ) {
-                            Column(Modifier.weight(1f)) {
-                                Text(reminder.title, fontWeight = FontWeight.SemiBold)
-                                Text(
-                                    reminder.detail,
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant
-                                )
+                        Column(Modifier.padding(14.dp)) {
+                            Text(reminder.title, fontWeight = FontWeight.SemiBold)
+                            Text(
+                                reminder.detail,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                            Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                                if (reminder.status == "pending") {
+                                    TextButton(
+                                        enabled = !busy,
+                                        onClick = {
+                                            val id = reminder.id
+                                            if (id == null) {
+                                                reminders[index] = reminder.copy(status = "confirmed")
+                                                return@TextButton
+                                            }
+                                            busy = true
+                                            api.confirmReminder(id) { json, err ->
+                                                main.post {
+                                                    busy = false
+                                                    if (err == null && json?.optBoolean("ok") == true) {
+                                                        notice = "已确认提醒"
+                                                        loadAll()
+                                                    } else if (json?.optString("error") == "unauthorized") {
+                                                        notice = "登录已失效，请去「设置」重新绑定"
+                                                    } else {
+                                                        notice = "确认失败，请检查小主机连接"
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    ) { Text("确认") }
+                                } else {
+                                    TextButton(
+                                        enabled = !busy,
+                                        onClick = {
+                                            val id = reminder.id
+                                            if (id == null) {
+                                                reminders[index] = reminder.copy(detail = reminder.detail + " · 已推迟10分钟")
+                                                return@TextButton
+                                            }
+                                            busy = true
+                                            api.postponeReminder(id, 10) { json, err ->
+                                                main.post {
+                                                    busy = false
+                                                    if (err == null && json?.optBoolean("ok") == true) {
+                                                        notice = "已推迟 10 分钟"
+                                                        loadAll()
+                                                    } else if (json?.optString("error") == "unauthorized") {
+                                                        notice = "登录已失效，请去「设置」重新绑定"
+                                                    } else {
+                                                        notice = "推迟失败，请检查小主机连接"
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    ) { Text("推迟") }
+                                    TextButton(
+                                        enabled = !busy,
+                                        onClick = {
+                                            val id = reminder.id
+                                            if (id == null) {
+                                                reminders.removeAt(index)
+                                                return@TextButton
+                                            }
+                                            busy = true
+                                            api.completeReminder(id) { json, err ->
+                                                main.post {
+                                                    busy = false
+                                                    if (err == null && json?.optBoolean("ok") == true) {
+                                                        notice = "已完成"
+                                                        loadAll()
+                                                    } else if (json?.optString("error") == "unauthorized") {
+                                                        notice = "登录已失效，请去「设置」重新绑定"
+                                                    } else {
+                                                        notice = "操作失败，请检查小主机连接"
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    ) { Text("完成") }
+                                }
+                                TextButton(
+                                    enabled = !busy,
+                                    onClick = {
+                                        val id = reminder.id
+                                        if (id == null) {
+                                            reminders.removeAt(index)
+                                            return@TextButton
+                                        }
+                                        busy = true
+                                        api.cancelReminder(id) { json, err ->
+                                            main.post {
+                                                busy = false
+                                                if (err == null && json?.optBoolean("ok") == true) {
+                                                    notice = "已取消"
+                                                    loadAll()
+                                                } else if (json?.optString("error") == "unauthorized") {
+                                                    notice = "登录已失效，请去「设置」重新绑定"
+                                                } else {
+                                                    notice = "取消失败，请检查小主机连接"
+                                                }
+                                            }
+                                        }
+                                    }
+                                ) { Text("取消") }
                             }
-                            TextButton(onClick = {
-                                reminder.id?.let { id -> api.postponeReminder(id, 10) { _, _ -> } }
-                                reminders[index] = reminder.copy(detail = reminder.detail + " · 已推迟10分钟")
-                            }) { Text("推迟") }
-                            TextButton(onClick = {
-                                reminder.id?.let { id -> api.completeReminder(id) { _, _ -> } }
-                                reminders.removeAt(index)
-                            }) { Text("完成") }
                         }
                     }
                 }
                 pendingConfirm?.let { text ->
                     item {
-                        InfoCard(
-                            "确认提醒",
-                            text,
-                            action = "确认添加",
-                            onAction = {
-                                pendingId?.let { id -> api.confirmReminder(id) { _, _ -> } }
-                                reminders.add(0, Reminder(text, "已确认", pendingId))
-                                pendingConfirm = null
-                                pendingId = null
+                        Card(Modifier.fillMaxWidth()) {
+                            Column(Modifier.padding(16.dp)) {
+                                Text("确认提醒", fontSize = 18.sp, fontWeight = FontWeight.SemiBold)
+                                Spacer(Modifier.height(6.dp))
+                                Text(text)
+                                Spacer(Modifier.height(12.dp))
+                                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                    Button(
+                                        enabled = !busy,
+                                        onClick = {
+                                            val id = pendingId
+                                            if (id == null) {
+                                                reminders.add(0, Reminder(text, "已确认（演示）"))
+                                                pendingConfirm = null
+                                                return@Button
+                                            }
+                                            busy = true
+                                            api.confirmReminder(id) { json, err ->
+                                                main.post {
+                                                    busy = false
+                                                    if (err == null && json?.optBoolean("ok") == true) {
+                                                        pendingConfirm = null
+                                                        pendingId = null
+                                                        notice = "提醒已确认生效"
+                                                        loadAll()
+                                                    } else if (json?.optString("error") == "unauthorized") {
+                                                        notice = "登录已失效，请去「设置」重新绑定"
+                                                    } else {
+                                                        notice = "确认失败，请检查小主机连接"
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    ) { Text("确认添加") }
+                                    OutlinedButton(
+                                        enabled = !busy,
+                                        onClick = {
+                                            val id = pendingId
+                                            if (id == null) {
+                                                pendingConfirm = null
+                                                return@OutlinedButton
+                                            }
+                                            busy = true
+                                            api.cancelReminder(id) { json, err ->
+                                                main.post {
+                                                    busy = false
+                                                    if (err == null && json?.optBoolean("ok") == true) {
+                                                        pendingConfirm = null
+                                                        pendingId = null
+                                                        notice = "已放弃这条提醒"
+                                                        loadAll()
+                                                    } else {
+                                                        notice = "取消草稿失败，请检查小主机连接"
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    ) { Text("放弃") }
+                                }
                             }
-                        )
+                        }
                     }
                 }
                 item {
@@ -858,6 +1092,7 @@ fun ButlerScreen(modifier: Modifier = Modifier) {
 // ---------------------------------------------------------------------------
 
 private data class ServiceOption(
+    val key: String,
     val name: String,
     val desc: String,
     val memoryGb: Double,
@@ -870,18 +1105,23 @@ fun SettingsScreen(modifier: Modifier = Modifier) {
     val prefs = remember {
         context.getSharedPreferences("butler", android.content.Context.MODE_PRIVATE)
     }
-    val bound = !(prefs.getString("base_url", "") ?: "").isBlank() &&
-        !(prefs.getString("token", "") ?: "").isBlank()
+    var bound by remember {
+        mutableStateOf(
+            !(prefs.getString("base_url", "") ?: "").isBlank() &&
+                !(prefs.getString("token", "") ?: "").isBlank()
+        )
+    }
     // 已绑定：角色只认后端给的，不给自己切；未绑定：演示视角，标注清楚
     var demoAdmin by remember { mutableStateOf(true) }
     // 本机角色先用绑定时存的，进设置页再向后端刷新：管理员升/降角色后
-    // 不用重新绑定，管理员区自动显示/隐藏；刷新失败保持原角色、不报错。
+    // 不用重新绑定，管理员区自动显示/隐藏；令牌失效时明确提示。
     var boundRole by remember { mutableStateOf(prefs.getString("role", "") ?: "") }
+    var authNotice by remember { mutableStateOf<String?>(null) }
     val isAdmin = if (bound) boundRole == "admin" else demoAdmin
     var adminUnlocked by remember { mutableStateOf(false) }
     val main = remember { android.os.Handler(android.os.Looper.getMainLooper()) }
 
-    androidx.compose.runtime.LaunchedEffect(Unit) {
+    androidx.compose.runtime.LaunchedEffect(bound) {
         if (bound) ButlerApi(
             prefs.getString("base_url", "") ?: "",
             prefs.getString("token", "") ?: ""
@@ -889,14 +1129,19 @@ fun SettingsScreen(modifier: Modifier = Modifier) {
             main.post {
                 val me = json?.optJSONObject("me")
                 val role = me?.optString("role") ?: ""
-                if (err == null && json?.optBoolean("ok") == true &&
-                    (role == "admin" || role == "member")
-                ) {
-                    prefs.edit().putString("role", role).apply()
-                    boundRole = role
+                when {
+                    err == null && json?.optBoolean("ok") == true &&
+                        (role == "admin" || role == "member") -> {
+                        prefs.edit().putString("role", role).apply()
+                        boundRole = role
+                        authNotice = null
+                    }
+                    err == null && json?.optString("error") == "unauthorized" ->
+                        authNotice = "本机绑定已失效（可能已被管理员移除），请先解除绑定再重新绑定"
                 }
-                // 失败（连不上/令牌失效等）保持原角色，静默，不刷屏
             }
+        } else {
+            authNotice = null
         }
     }
 
@@ -908,9 +1153,23 @@ fun SettingsScreen(modifier: Modifier = Modifier) {
             Text("设置", fontSize = 26.sp, fontWeight = FontWeight.Bold)
             Spacer(Modifier.height(12.dp))
         }
+        authNotice?.let {
+            item {
+                Text(it, color = MaterialTheme.colorScheme.error)
+            }
+        }
         item { InfoCard("个人设置", "大字模式、我的提醒、关于。") }
         // 绑定在个人设置区：绑定前还不知道是不是管理员，人人都要能绑
-        item { BindingCard() }
+        item {
+            BindingCard(onBindingChanged = { isNowBound, role ->
+                bound = isNowBound
+                boundRole = role
+                if (!isNowBound) {
+                    adminUnlocked = false
+                    authNotice = null
+                }
+            })
+        }
         if (!bound) {
             item {
                 Row(verticalAlignment = Alignment.CenterVertically) {
@@ -972,6 +1231,8 @@ private fun MemberManageCard() {
                 val arr = json?.optJSONArray("devices")
                 if (err == null && json?.optBoolean("ok") == true && arr != null) {
                     devices = (0 until arr.length()).map { arr.getJSONObject(it) }
+                } else if (json?.optString("error") == "unauthorized") {
+                    notice = "登录已失效，请去上方解除绑定后重新绑定"
                 } else if (json?.optString("error") == "admin_only") {
                     notice = "只有管理员能看设备列表"
                 } else {
@@ -1025,6 +1286,8 @@ private fun MemberManageCard() {
                                                 notice = when {
                                                     err == null && json?.optBoolean("ok") == true ->
                                                         "已改角色"
+                                                    json?.optString("error") == "unauthorized" ->
+                                                        "登录已失效，请重新绑定"
                                                     json?.optString("error") == "last_admin" ->
                                                         "这是最后一个管理员，不能降级"
                                                     else -> "改角色失败，检查小主机连接"
@@ -1052,6 +1315,8 @@ private fun MemberManageCard() {
                                                         err == null &&
                                                             json?.optBoolean("ok") == true ->
                                                             "已移除，该设备令牌已失效"
+                                                        json?.optString("error") == "unauthorized" ->
+                                                            "登录已失效，请重新绑定"
                                                         json?.optString("error") == "last_admin" ->
                                                             "这是最后一个管理员，不能移除"
                                                         else -> "移除失败，检查小主机连接"
@@ -1093,7 +1358,7 @@ private fun MemberManageCard() {
  * 扫码绑定后置，先保证手动流程走得通。
  */
 @Composable
-private fun BindingCard() {
+private fun BindingCard(onBindingChanged: (Boolean, String) -> Unit = { _, _ -> }) {
     val context = androidx.compose.ui.platform.LocalContext.current
     val prefs = remember {
         context.getSharedPreferences("butler", android.content.Context.MODE_PRIVATE)
@@ -1149,6 +1414,7 @@ private fun BindingCard() {
                             .apply()
                         boundBase = ""; boundToken = ""; boundUser = ""; boundRole = ""
                         familyCode = null
+                        onBindingChanged(false, "")
                         notice = "已解除绑定，本机令牌已清除"
                     },
                     modifier = Modifier.fillMaxWidth()
@@ -1214,6 +1480,7 @@ private fun BindingCard() {
                                         boundBase = base; boundToken = token
                                         boundUser = user; boundRole = role
                                         code = ""
+                                        onBindingChanged(true, role)
                                         notice = "绑定成功，你是" +
                                             (if (role == "admin") "管理员" else "成员")
                                     }
@@ -1236,43 +1503,122 @@ private fun BindingCard() {
     }
 }
 
-/** 服务选择与资源预算：只在设置管理员区出现。 */
+/** 服务选择与资源预算：只在设置管理员区出现，已绑定时接入后端配置检测与确认接口。 */
 @Composable
 private fun ServiceConfigCard() {
-    val options = remember {
-        listOf(
-            ServiceOption("家庭 AI 管家（提醒）", "语音转文字+规则引擎，全家共用", 0.35, true),
-            ServiceOption("家庭聊天", "纯文本，记录不占手机空间", 0.3, true),
-            ServiceOption("家庭相册", "手机照片自动备份", 1.2, true),
-            ServiceOption("文件共享", "说明书、通知、家庭资料", 0.3, true),
-            ServiceOption("影视库", "本地影视直播放", 1.0, false),
-            ServiceOption("下载机", "追剧下载，可选服务", 0.6, false)
+    val context = androidx.compose.ui.platform.LocalContext.current
+    val prefs = remember {
+        context.getSharedPreferences("butler", android.content.Context.MODE_PRIVATE)
+    }
+    val api = remember {
+        ButlerApi(
+            prefs.getString("base_url", "") ?: "",
+            prefs.getString("token", "") ?: ""
         )
     }
-    val checked = remember { mutableStateListOf(true, true, true, true, false, false) }
-    val totalMemory = 8.0
-    val reserved = totalMemory * 0.2
-    val used = options.indices.filter { checked[it] }.sumOf { options[it].memoryGb }
+    val main = remember { android.os.Handler(android.os.Looper.getMainLooper()) }
+    val defaultOptions = remember {
+        listOf(
+            ServiceOption("ai_reminder", "家庭AI管家（提醒）", "语音转文字173MB+规则引擎", 0.35, true),
+            ServiceOption("chat", "家庭聊天", "纯文本，记录不占手机空间", 0.30, true),
+            ServiceOption("files", "文件共享", "说明书、通知、家庭资料", 0.30, true),
+            ServiceOption("password", "密码保险箱", "家庭账号统一管理", 0.20, true),
+            ServiceOption("album", "家庭相册", "手机照片自动备份", 1.20, true),
+            ServiceOption("media", "影视库", "本地影视直播放", 1.00, false),
+            ServiceOption("smarthome", "智能家居", "本地设备联动", 0.70, false),
+            ServiceOption("download", "下载机（可选）", "追剧下载，可选服务", 0.60, false)
+        )
+    }
+    var options by remember { mutableStateOf(defaultOptions) }
+    val checkedKeys = remember {
+        mutableStateListOf("ai_reminder", "chat", "files", "password", "album")
+    }
+    var totalMemory by remember { mutableStateOf(8.0) }
+    var tierName by remember { mutableStateOf("均衡档（演示）") }
+    var notice by remember { mutableStateOf<String?>(null) }
+    var pendingInstallConfirm by remember { mutableStateOf(false) }
+    var busy by remember { mutableStateOf(false) }
+
+    fun detect() {
+        if (!api.isBound) {
+            notice = "演示视角：未绑定小主机，显示默认估算"
+            return
+        }
+        busy = true
+        api.recommendServices(null, null) { json, err ->
+            main.post {
+                busy = false
+                if (err == null && json?.optBoolean("ok") == true) {
+                    val mem = json.optDouble("mem_total_gb", totalMemory)
+                    totalMemory = if (mem > 0.0) mem else totalMemory
+                    tierName = json.optString("tier_name", "已检测")
+                    val recSet = mutableSetOf<String>()
+                    json.optJSONArray("recommended")?.let { arr ->
+                        for (i in 0 until arr.length()) recSet.add(arr.optString(i))
+                    }
+                    val catalog = json.optJSONObject("catalog")
+                    if (catalog != null && catalog.length() > 0) {
+                        val loaded = mutableListOf<ServiceOption>()
+                        val keys = catalog.keys()
+                        while (keys.hasNext()) {
+                            val k = keys.next()
+                            val obj = catalog.optJSONObject(k) ?: continue
+                            loaded.add(
+                                ServiceOption(
+                                    key = k,
+                                    name = obj.optString("name", k),
+                                    desc = obj.optString("note", "可选家庭服务"),
+                                    memoryGb = obj.optDouble("mem_gb", 0.0),
+                                    recommended = k in recSet
+                                )
+                            )
+                        }
+                        if (loaded.isNotEmpty()) options = loaded
+                    }
+                    if (recSet.isNotEmpty()) {
+                        checkedKeys.clear()
+                        checkedKeys.addAll(recSet)
+                    }
+                    notice = json.optString("advice").ifBlank { null }
+                } else if (json?.optString("error") == "unauthorized") {
+                    notice = "登录已失效，请去上方重新绑定"
+                } else {
+                    notice = "检测失败，小主机连不上，先显示默认估算"
+                }
+            }
+        }
+    }
+
+    androidx.compose.runtime.LaunchedEffect(Unit) { detect() }
+
+    val reserved = totalMemory * 0.20
+    val usable = totalMemory - reserved
+    val used = options.filter { it.key in checkedKeys }.sumOf { it.memoryGb }
     val ratio = ((used + reserved) / totalMemory).toFloat().coerceIn(0f, 1f)
-    val overLimit = ratio > 0.85f
+    val overLimit = used > usable
 
     Card(Modifier.fillMaxWidth()) {
         Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
             Text("服务与配置检测", fontSize = 18.sp, fontWeight = FontWeight.SemiBold)
             Text(
-                "已检测：8GB 内存 · 均衡档 · 推荐提醒组合",
+                "已检测：${"%.1f".format(totalMemory)}GB 内存 · $tierName",
                 color = MaterialTheme.colorScheme.onSurfaceVariant
             )
             LinearProgressIndicator(progress = { ratio }, modifier = Modifier.fillMaxWidth())
             Text(
-                if (overLimit) "已接近上限，请取消一个重服务再安装。"
-                else "预计占用 ${"%.1f".format(used)}GB，已预留 20% 系统空间。"
+                if (overLimit) "超出安全预算（可用 ${"%.1f".format(usable)}GB），请取消部分服务。"
+                else "预计占用 ${"%.2f".format(used)}GB / 可用 ${"%.1f".format(usable)}GB（已预留 20%）。"
             )
-            options.forEachIndexed { index, option ->
+            options.forEach { option ->
+                val isChecked = option.key in checkedKeys
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     Checkbox(
-                        checked = checked[index],
-                        onCheckedChange = { checked[index] = it }
+                        checked = isChecked,
+                        onCheckedChange = { want ->
+                            if (want && option.key !in checkedKeys) checkedKeys.add(option.key)
+                            if (!want) checkedKeys.remove(option.key)
+                            pendingInstallConfirm = false
+                        }
                     )
                     Column(Modifier.weight(1f)) {
                         Text(
@@ -1286,11 +1632,73 @@ private fun ServiceConfigCard() {
                     }
                 }
             }
-            Button(onClick = {}, enabled = !overLimit, modifier = Modifier.fillMaxWidth()) {
-                Text(if (overLimit) "资源不足，不能安装" else "安装所选服务")
+            if (pendingInstallConfirm) {
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Button(
+                        enabled = !busy,
+                        onClick = {
+                            busy = true
+                            api.adminAction("install_service", confirmed = true) { json, err ->
+                                main.post {
+                                    busy = false
+                                    pendingInstallConfirm = false
+                                    notice = when {
+                                        err == null && json?.optBoolean("ok") == true ->
+                                            "已提交安装请求（后端暂未接入自动 Docker 执行器）"
+                                        json?.optString("error") == "unauthorized" ->
+                                            "登录已失效，请重新绑定"
+                                        json?.optString("error") == "admin_only" ->
+                                            "只有管理员能执行安装操作"
+                                        else -> "提交失败，请检查小主机连接"
+                                    }
+                                }
+                            }
+                        }
+                    ) { Text("确认提交") }
+                    OutlinedButton(onClick = { pendingInstallConfirm = false }) {
+                        Text("取消")
+                    }
+                }
+            } else {
+                Button(
+                    onClick = {
+                        if (!api.isBound) {
+                            notice = "演示视角：请先绑定小主机后再提交服务配置"
+                            return@Button
+                        }
+                        busy = true
+                        api.adminAction("install_service", confirmed = false) { json, err ->
+                            main.post {
+                                busy = false
+                                when {
+                                    err == null && json?.optString("need") == "confirm" -> {
+                                        pendingInstallConfirm = true
+                                        notice = json.optString("message", "确认要提交安装吗？")
+                                    }
+                                    json?.optString("error") == "unauthorized" ->
+                                        notice = "登录已失效，请重新绑定"
+                                    json?.optString("error") == "admin_only" ->
+                                        notice = "只有管理员能执行安装操作"
+                                    else -> notice = "请求失败，请检查小主机连接"
+                                }
+                            }
+                        }
+                    },
+                    enabled = !overLimit && !busy && checkedKeys.isNotEmpty(),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Text(if (overLimit) "资源不足，不能安装" else "安装所选服务")
+                }
             }
-            OutlinedButton(onClick = {}, modifier = Modifier.fillMaxWidth()) {
-                Text("重新检测配置")
+            OutlinedButton(
+                onClick = { detect() },
+                enabled = !busy,
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Text(if (busy) "检测中…" else "重新检测配置")
+            }
+            notice?.let {
+                Text(it, color = MaterialTheme.colorScheme.onSurfaceVariant)
             }
         }
     }

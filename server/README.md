@@ -6,7 +6,7 @@
 ## 启动
 
 ```bash
-cd family-butler-server
+cd server
 python3 app.py 8765          # 默认端口 8765
 DB_PATH=/data/reminders.db python3 app.py
 ASR_MODEL_DIR=/data/models/paraformer-zh-small ASR_AUDIO_DIR=/data/audio python3 app.py  # 启用语音转文字
@@ -41,10 +41,15 @@ ASR_MODEL_DIR=/data/models/paraformer-zh-small ASR_AUDIO_DIR=/data/audio python3
 |---|---|---|
 | POST | /api/pair | {code, device_name, user} 配对换令牌（唯一免令牌接口） |
 | POST | /api/pairing-code | 管理员生成家人配对码（10 分钟、一次有效） |
+| GET | /api/me | 本设备身份（id/昵称/角色），供 App 刷新本地角色 |
+| GET | /api/family | 家人列表（昵称/角色，不含设备明细；已吊销不出现） |
 | GET | /api/devices | 管理员看已绑定设备列表 |
 | POST | /api/devices/<id>/role | 管理员改角色 {role: admin\|member} |
 | DELETE | /api/devices/<id> | 管理员吊销设备令牌（也支持 POST .../revoke） |
-| GET | /api/status | 系统状态（CPU/内存/磁盘）+ 待触发提醒数 + 本设备身份 |
+| GET | /api/chat/messages | 家庭群聊拉消息（支持 `since_id` 增量与 `limit` 1..200） |
+| POST | /api/chat/messages | 发送纯文本群聊消息（最长 2000 字，发送人只认令牌） |
+| DELETE | /api/chat/messages/<id> | 删除群聊消息（本人删自己的，管理员可删任何人的） |
+| GET | /api/status | 系统状态（CPU/内存/磁盘）+ 待触发提醒数（confirmed+triggered）+ 本设备身份 |
 | POST | /api/parse | {"text":"明天早上提醒妈妈吃药"} → 解析结果/反问 |
 | POST | /api/reminders | 一句话建提醒，先待确认（确认卡），confirmed=true 直接生效 |
 | GET | /api/reminders | 提醒列表 |
@@ -61,7 +66,8 @@ postpone delay 一律回 400 JSON，不再断连接；未带/无效令牌回 401
 ## 测试
 
 ```bash
-python3 test_auth.py   # 临时库+子进程起真实服务，37 项断言
+python3 test_auth.py     # 临时库+子进程起真实服务，鉴权/提醒/推荐/健壮性测试
+python3 test_chat.py     # 家庭群聊接口测试（权限/增量拉取/删除控制）
 python3 test_install.py  # 一键部署模拟验收（临时目录+非root+无systemd），24 项断言
 python3 test_delivery.py # 到时提醒按设备投递（多设备互不影响/离线补发），13 项断言
 ```
@@ -100,8 +106,8 @@ sudo bash install.sh
 
 ## 待办
 
-- APK 扫码绑定（二维码含地址+配对码）+ 局域网发现（mDNS）；设备管理界面（改角色/吊销）
-- 到时推送通道（APK 轮询/长连接 + 系统通知，弹完调 ack 确认；后端按设备投递与离线补发已落地 2026-12-23）
+- APK 扫码绑定（二维码含地址+配对码）+ 局域网发现（mDNS）
+- 到时推送通道（APK 轮询/长连接 + 系统通知，弹完调 ack 确认；后端按设备投递与离线补发已落地 2026-12-23，客户端 `ButlerApi.dueReminders`/`ackReminder` 已封装）
 - ASR 音频上传接口（替代本地路径）+ 模型分发；真人老人语音准确率实测
 - 服务安装执行器（Docker 拉取/健康检查/回滚）走 host-agent 白名单
 - 明文 http 只放行内网段（networkSecurityConfig）；证书指纹校验
