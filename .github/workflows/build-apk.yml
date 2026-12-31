@@ -42,6 +42,12 @@ jobs:
     name: Build Android Debug APK
     runs-on: ubuntu-latest
     timeout-minutes: 30
+    outputs:
+      apk_name: ${{ steps.apk.outputs.apk_name }}
+      version_name: ${{ steps.apk.outputs.version_name }}
+      version_code: ${{ steps.apk.outputs.version_code }}
+      size: ${{ steps.apk.outputs.size }}
+      sha256: ${{ steps.apk.outputs.sha256 }}
     defaults:
       run:
         working-directory: android
@@ -80,7 +86,7 @@ jobs:
         shell: bash
         env:
           REF_NAME: ${{ github.ref_name }}
-          SHORT_SHA: ${{ github.sha }}
+          FULL_SHA: ${{ github.sha }}
         run: |
           SRC="app/build/outputs/apk/debug/app-debug.apk"
           test -f "$SRC"
@@ -95,13 +101,20 @@ jobs:
           SIZE="$(du -h "dist/${OUT_NAME}" | cut -f1)"
           SHA256="$(cut -d' ' -f1 "dist/${OUT_NAME}.sha256")"
           {
+            echo "apk_name=${OUT_NAME}"
+            echo "version_name=${VERSION_NAME}"
+            echo "version_code=${VERSION_CODE}"
+            echo "size=${SIZE}"
+            echo "sha256=${SHA256}"
+          } >> "$GITHUB_OUTPUT"
+          {
             echo "### Android Debug APK 构建成功"
             echo ""
             echo "- 文件名: \`${OUT_NAME}\`"
             echo "- 版本: \`${VERSION_NAME}\` (code \`${VERSION_CODE}\`)"
             echo "- 大小: \`${SIZE}\`"
             echo "- SHA-256: \`${SHA256}\`"
-            echo "- 提交: \`${SHORT_SHA:0:7}\` (\`${REF_NAME}\`)"
+            echo "- 提交: \`${FULL_SHA:0:7}\` (\`${REF_NAME}\`)"
           } >> "$GITHUB_STEP_SUMMARY"
 
       - name: Upload APK artifact
@@ -116,7 +129,10 @@ jobs:
 
   release-apk:
     name: Publish GitHub Release
-    if: startsWith(github.ref, 'refs/tags/v')
+    # 正式发布：推送 v* 标签；滚动测试包：main 分支推送或手动触发
+    if: >-
+      (startsWith(github.ref, 'refs/tags/v')) ||
+      (github.ref == 'refs/heads/main' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch'))
     needs: [server-tests, build-apk]
     runs-on: ubuntu-latest
     timeout-minutes: 10
@@ -129,11 +145,100 @@ jobs:
           name: family-butler-debug-apk
           path: release-assets
 
-      - name: Create GitHub Release
+      - name: Publish APK to GitHub Releases
+        shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
-          TAG_NAME: ${{ github.ref_name }}
+          REPO: ${{ github.repository }}
+          GITHUB_REF: ${{ github.ref }}
+          REF_NAME: ${{ github.ref_name }}
+          FULL_SHA: ${{ github.sha }}
+          RUN_ID: ${{ github.run_id }}
+          APK_NAME: ${{ needs.build-apk.outputs.apk_name }}
+          VERSION_NAME: ${{ needs.build-apk.outputs.version_name }}
+          VERSION_CODE: ${{ needs.build-apk.outputs.version_code }}
+          APK_SIZE: ${{ needs.build-apk.outputs.size }}
+          APK_SHA256: ${{ needs.build-apk.outputs.sha256 }}
         run: |
-          gh release create "$TAG_NAME" release-assets/* \
-            --title "家庭 AI 管家 $TAG_NAME" \
-            --generate-notes
+          set -euo pipefail
+          BUILD_TIME="$(date -u '+%Y-%m-%d %H:%M UTC')"
+          RUN_URL="https://github.com/${REPO}/actions/runs/${RUN_ID}"
+          SHORT_SHA="${FULL_SHA:0:7}"
+
+          if [[ "$GITHUB_REF" == refs/tags/v* ]]; then
+            TAG_NAME="$REF_NAME"
+            IS_PRERELEASE="false"
+            TITLE="家庭 AI 管家 ${TAG_NAME}"
+            INTRO="正式版本构建（\`${TAG_NAME}\`），后端测试与 Android APK 构建均已通过。"
+          else
+            TAG_NAME="latest-debug"
+            IS_PRERELEASE="true"
+            TITLE="家庭 AI 管家 · 最新测试包（v${VERSION_NAME}）"
+            INTRO="由 \`main\` 分支自动构建并滚动更新的测试包（\`${SHORT_SHA}\`），后端测试与 Android APK 构建均已通过。"
+          fi
+
+          cat > release-notes.md <<EOF
+          ${INTRO}
+
+          ### 安装包信息
+          - 文件：\`${APK_NAME}\`
+          - 版本：\`${VERSION_NAME}\` (versionCode \`${VERSION_CODE}\`)
+          - 大小：\`${APK_SIZE}\`
+          - SHA-256：\`${APK_SHA256}\`
+          - 提交：\`${SHORT_SHA}\`
+          - 构建时间：${BUILD_TIME}
+          - 构建日志：[Actions #${RUN_ID}](${RUN_URL})
+
+          ### 安装说明
+          1. 直接下载下方 \`${APK_NAME}\` 到 Android 手机（Android 8.0+ / API 26+）。
+          2. 首次安装请按系统提示允许「安装未知应用」。
+          3. 如需校验完整性，下载 \`.sha256\` 文件比对即可。
+          EOF
+
+          if gh release view "$TAG_NAME" -R "$REPO" >/dev/null 2>&1; then
+            echo "Updating existing release: ${TAG_NAME}"
+            # 对于滚动测试包，同步更新 tag 指向本次构建的提交，并清理旧版本 APK 资产
+            if [[ "$TAG_NAME" == "latest-debug" ]]; then
+              gh api -X PATCH "repos/${REPO}/git/refs/tags/${TAG_NAME}" -f sha="$FULL_SHA" -F force=true >/dev/null
+              OLD_ASSETS="$(gh release view "$TAG_NAME" -R "$REPO" --json assets --jq '.assets[].name')"
+              while IFS= read -r asset; do
+                if [[ -n "$asset" ]]; then
+                  gh release delete-asset "$TAG_NAME" "$asset" -R "$REPO" --yes
+                fi
+              done <<< "$OLD_ASSETS"
+            fi
+            PRERELEASE_FLAG="--prerelease=false"
+            if [[ "$IS_PRERELEASE" == "true" ]]; then
+              PRERELEASE_FLAG="--prerelease"
+            fi
+            gh release edit "$TAG_NAME" -R "$REPO" \
+              --title "$TITLE" \
+              --notes-file release-notes.md \
+              "$PRERELEASE_FLAG"
+            gh release upload "$TAG_NAME" release-assets/* -R "$REPO" --clobber
+          else
+            echo "Creating new release: ${TAG_NAME}"
+            CREATE_ARGS=(
+              release create "$TAG_NAME" release-assets/*
+              -R "$REPO"
+              --target "$FULL_SHA"
+              --title "$TITLE"
+              --notes-file release-notes.md
+            )
+            if [[ "$IS_PRERELEASE" == "true" ]]; then
+              CREATE_ARGS+=(--prerelease)
+            else
+              CREATE_ARGS+=(--generate-notes)
+            fi
+            gh "${CREATE_ARGS[@]}"
+          fi
+
+          RELEASE_URL="$(gh release view "$TAG_NAME" -R "$REPO" --json url --jq '.url')"
+          {
+            echo "### GitHub Release 已发布"
+            echo ""
+            echo "- 标签: \`${TAG_NAME}\`"
+            echo "- 标题: ${TITLE}"
+            echo "- 下载页面: [${RELEASE_URL}](${RELEASE_URL})"
+            echo "- 文件: \`${APK_NAME}\` (\`${APK_SIZE}\`)"
+          } >> "$GITHUB_STEP_SUMMARY"
