@@ -43,12 +43,19 @@ class ReminderStore:
         self.db.commit()
         return self.get(rid)
 
-    def confirm(self, rid): return self._set(rid, status="confirmed")
+    def confirm(self, rid):
+        r = self.get(rid)
+        if not r or r["status"] in ("done", "cancelled"):
+            return r
+        return self._set(rid, status="confirmed")
+
     def cancel(self, rid): return self._set(rid, status="cancelled")
 
     def postpone(self, rid, trigger_at=None, delay=None):
         r = self.get(rid)
         if not r: return None
+        if r["status"] == "cancelled":
+            return r
         if delay:
             t = datetime.fromisoformat(r["trigger_at"]) + timedelta(**delay)
             trigger_at = t.isoformat()
@@ -58,6 +65,8 @@ class ReminderStore:
         """完成：重复提醒自动排下一次，一次性提醒标记 done。"""
         r = self.get(rid)
         if not r: return None
+        if r["status"] in ("done", "cancelled"):
+            return r
         if not r["repeat"]:
             return self._set(rid, status="done")
         t = datetime.fromisoformat(r["trigger_at"])

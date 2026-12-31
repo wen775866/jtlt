@@ -42,9 +42,21 @@ class ButlerApi(
     fun status(onResult: (JSONObject?, String?) -> Unit) =
         request("GET", "/api/status", null, onResult)
 
-    /** 提醒列表，status 传 confirmed/pending，null 为全部 */
+    /** 提醒列表，status 传 confirmed/pending/triggered/done，null 为全部未取消 */
     fun reminders(status: String?, onResult: (JSONObject?, String?) -> Unit) =
         request("GET", "/api/reminders" + (status?.let { "?status=$it" } ?: ""), null, onResult)
+
+    /** 本设备到时未确认的提醒（按设备独立投递，支持离线补发） */
+    fun dueReminders(onResult: (JSONObject?, String?) -> Unit) =
+        request("GET", "/api/reminders/due", null, onResult)
+
+    /** 本设备确认已收到某次到时提醒 */
+    fun ackReminder(id: Long, triggerAt: String? = null,
+                    onResult: (JSONObject?, String?) -> Unit) {
+        val body = JSONObject()
+        triggerAt?.let { body.put("trigger_at", it) }
+        request("POST", "/api/reminders/$id/ack", body, onResult)
+    }
 
     /**
      * 一句话建提醒。返回三种情况：
@@ -243,9 +255,18 @@ class ButlerApi(
                     val code = conn.responseCode
                     val stream = if (code in 200..299) conn.inputStream else conn.errorStream
                     val text = stream?.bufferedReader(Charsets.UTF_8)?.use { it.readText() } ?: ""
-                    val json = if (text.isNotBlank()) JSONObject(text) else JSONObject()
+                    val json = if (text.isNotBlank()) {
+                        try {
+                            JSONObject(text)
+                        } catch (_: Exception) {
+                            onResult(null, "http_${code}_invalid_json")
+                            return@Thread
+                        }
+                    } else {
+                        JSONObject()
+                    }
                     // 业务失败（如 need=ask_time / invalid_code / 403）也走 onResult，
-                    // 由界面决定怎么提示；只有网络层失败才给 error。
+                    // 由界面决定怎么提示；只有网络层或非 JSON 错误才给 error。
                     onResult(json, null)
                 } catch (e: Exception) {
                     onResult(null, e.message ?: "network_error")

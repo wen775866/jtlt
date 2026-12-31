@@ -55,7 +55,7 @@ def recommend(mem_gb=None, selected=None):
     tier = tier_of(mem_gb)
     reserve = round(mem_gb * 0.20, 2)          # 20%预留
     usable = round(mem_gb - reserve, 2)
-    chosen = selected if selected is not None else RECOMMENDED[tier]
+    chosen = list(dict.fromkeys(selected)) if selected is not None else RECOMMENDED[tier]
     unknown = [s for s in chosen if s not in SERVICES]
     used = round(sum(SERVICES[s]["mem_gb"] for s in chosen if s in SERVICES), 2)
     return {

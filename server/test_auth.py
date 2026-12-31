@@ -115,6 +115,10 @@ def main():
         code, body = req("POST", "/api/admin/action",
                          {"action": "delete_all_files", "confirmed": True}, token=admin_token)
         check("危险动作管理员也永拒 -> 403", code == 403 and body.get("error") == "forbidden", f"{code} {body}")
+        code, body = req("POST", "/api/admin/action",
+                         {"action": "unknown_op", "confirmed": True}, token=admin_token)
+        check("未知管理员动作 -> 400 unknown_action",
+              code == 400 and body.get("error") == "unknown_action", f"{code} {body}")
 
         # 管理员生成配对码加成员
         code, body = req("POST", "/api/pairing-code", {}, token=admin_token)
@@ -176,6 +180,19 @@ def main():
         check("POST mem_gb 字符串 -> 400", code == 400, f"{code} {body}")
         code, body = req("POST", "/api/services/recommend", {"mem_gb": 4}, token=admin_token)
         check("POST mem_gb=4 正常推荐", code == 200 and body.get("tier") == 4, f"{code} {body}")
+        code, body = req("POST", "/api/services/recommend",
+                         {"mem_gb": 4, "selected": ["chat", "chat"]}, token=admin_token)
+        check("POST selected 去重不重复计内存",
+              code == 200 and body.get("selected") == ["chat"] and body.get("used_gb") == 0.3,
+              f"{code} {body}")
+        code, body = req("POST", "/api/reminders",
+                         {"trigger_at": "2027-01-01T09:00:00"}, token=admin_token)
+        check("提醒缺少 matter -> 400 matter_required",
+              code == 400 and body.get("error") == "matter_required", f"{code} {body}")
+        code, body = req("POST", "/api/reminders",
+                         {"text": "明天25点提醒妈妈吃药"}, token=admin_token)
+        check("提醒非法时间(25点) -> 反问 ask_time",
+              code == 200 and body.get("need") == "ask_time", f"{code} {body}")
         code, body = req("POST", "/api/reminders",
                          {"matter": "吃药", "trigger_at": "not-a-date"}, token=admin_token)
         check("trigger_at 非法 -> 400", code == 400 and body.get("error") == "invalid_trigger_at", f"{code} {body}")
