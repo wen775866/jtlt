@@ -1,0 +1,151 @@
+﻿2027-01-01T07:16:42.2328341Z Current runner version: '2.338.2'
+2027-01-01T07:16:42.2358242Z ##[group]Runner Image Provisioner
+2027-01-01T07:16:42.2359436Z Hosted Compute Agent
+2027-01-01T07:16:42.2360157Z Version: 20261216.650
+2027-01-01T07:16:42.2360957Z Commit: 986ba954cf47196e0e30b8eb79190c7831863610
+2027-01-01T07:16:42.2361953Z Build Date: 2026-12-16T19:58:31Z
+2027-01-01T07:16:42.2362809Z Worker ID: {612a8905-600f-4e54-a347-f7662d931096}
+2027-01-01T07:16:42.2363646Z Region: westus2
+2027-01-01T07:16:42.2364440Z Cloud: Azure
+2027-01-01T07:16:42.2365119Z ##[endgroup]
+2027-01-01T07:16:42.2367059Z ##[group]Operating System
+2027-01-01T07:16:42.2368038Z Ubuntu
+2027-01-01T07:16:42.2368660Z 26.04.1
+2027-01-01T07:16:42.2369421Z LTS
+2027-01-01T07:16:42.2370077Z ##[endgroup]
+2027-01-01T07:16:42.2370843Z ##[group]Runner Image
+2027-01-01T07:16:42.2371584Z Image: ubuntu-26.04
+2027-01-01T07:16:42.2372254Z Version: 20261220.41.1
+2027-01-01T07:16:42.2373915Z Included Software: https://github.com/actions/runner-images/blob/ubuntu26/20261220.41/images/ubuntu/Ubuntu2604-Readme.md
+2027-01-01T07:16:42.2376046Z Image Release: https://github.com/actions/runner-images/releases/tag/ubuntu26%2F20261220.41
+2027-01-01T07:16:42.2377622Z ##[endgroup]
+2027-01-01T07:16:42.2379139Z ##[group]GITHUB_TOKEN Permissions
+2027-01-01T07:16:42.2381232Z Contents: read
+2027-01-01T07:16:42.2381950Z Metadata: read
+2027-01-01T07:16:42.2382764Z ##[endgroup]
+2027-01-01T07:16:42.2385243Z Secret source: Actions
+2027-01-01T07:16:42.2386964Z Cache mode: write
+2027-01-01T07:16:42.2388041Z Prepare workflow directory
+2027-01-01T07:16:42.3015730Z Prepare all required actions
+2027-01-01T07:16:42.3082159Z Getting action download info
+2027-01-01T07:16:42.7150192Z Download action repository 'actions/checkout@v4' (SHA:11d5960a326750d5838078e36cf38b85af677262)
+2027-01-01T07:16:43.1141226Z Download action repository 'actions/setup-python@v5' (SHA:a26af69be951a213d495a4c3e4e4022e16d87065)
+2027-01-01T07:16:43.3485024Z Complete job name: Server Tests
+2027-01-01T07:16:43.4173790Z ##[group]Run actions/checkout@v4
+2027-01-01T07:16:43.4174567Z with:
+2027-01-01T07:16:43.4174955Z   repository: wen775866/jtlt
+2027-01-01T07:16:43.4178541Z   token: ***
+2027-01-01T07:16:43.4178940Z   ssh-strict: true
+2027-01-01T07:16:43.4179337Z   ssh-user: git
+2027-01-01T07:16:43.4179732Z   persist-credentials: true
+2027-01-01T07:16:43.4180162Z   clean: true
+2027-01-01T07:16:43.4180551Z   sparse-checkout-cone-mode: true
+2027-01-01T07:16:43.4181013Z   fetch-depth: 1
+2027-01-01T07:16:43.4181397Z   fetch-tags: false
+2027-01-01T07:16:43.4181784Z   show-progress: true
+2027-01-01T07:16:43.4182183Z   lfs: false
+2027-01-01T07:16:43.4182544Z   submodules: false
+2027-01-01T07:16:43.4182935Z   set-safe-directory: true
+2027-01-01T07:16:43.4183370Z   allow-unsafe-pr-checkout: false
+2027-01-01T07:16:43.4184088Z ##[endgroup]
+2027-01-01T07:16:43.5160965Z Syncing repository: wen775866/jtlt
+2027-01-01T07:16:43.5163437Z ##[group]Getting Git version info
+2027-01-01T07:16:43.5164961Z Working directory is '/home/runner/work/jtlt/jtlt'
+2027-01-01T07:16:43.5204852Z [command]/usr/bin/git version
+2027-01-01T07:16:43.5274102Z git version 2.56.1
+2027-01-01T07:16:43.5293452Z ##[endgroup]
+2027-01-01T07:16:43.5318948Z Temporarily overriding HOME='/home/runner/work/_temp/1187c67b-808d-473e-9f25-dabcd3d66c64' before making global git config changes
+2027-01-01T07:16:43.5321177Z Adding repository directory to the temporary git global config as a safe directory
+2027-01-01T07:16:43.5344023Z [command]/usr/bin/git config --global --add safe.directory /home/runner/work/jtlt/jtlt
+2027-01-01T07:16:43.5458550Z Deleting the contents of '/home/runner/work/jtlt/jtlt'
+2027-01-01T07:16:43.5464319Z ##[group]Initializing the repository
+2027-01-01T07:16:43.5465548Z [command]/usr/bin/git init /home/runner/work/jtlt/jtlt
+2027-01-01T07:16:43.5553699Z hint: Using 'master' as the name for the initial branch. This default branch name
+2027-01-01T07:16:43.5584902Z hint: will change to "main" in Git 3.0. To configure the initial branch name
+2027-01-01T07:16:43.5598523Z hint: to use in all of your new repositories, which will suppress this warning,
+2027-01-01T07:16:43.5607945Z hint: call:
+2027-01-01T07:16:43.5621425Z hint:
+2027-01-01T07:16:43.5627845Z hint: 	git config --global init.defaultBranch <name>
+2027-01-01T07:16:43.5631270Z hint:
+2027-01-01T07:16:43.5644583Z hint: Names commonly chosen instead of 'master' are 'main', 'trunk' and
+2027-01-01T07:16:43.5660929Z hint: 'development'. The just-created branch can be renamed via this command:
+2027-01-01T07:16:43.5679140Z hint:
+2027-01-01T07:16:43.5816097Z hint: 	git branch -m <name>
+2027-01-01T07:16:43.5827951Z hint:
+2027-01-01T07:16:43.5829318Z hint: Disable this message with "git config set advice.defaultBranchName false"
+2027-01-01T07:16:43.5831475Z Initialized empty Git repository in /home/runner/work/jtlt/jtlt/.git/
+2027-01-01T07:16:43.5834982Z [command]/usr/bin/git remote add origin https://github.com/wen775866/jtlt
+2027-01-01T07:16:43.5838698Z ##[endgroup]
+2027-01-01T07:16:43.5840021Z ##[group]Disabling automatic garbage collection
+2027-01-01T07:16:43.5841472Z [command]/usr/bin/git config --local gc.auto 0
+2027-01-01T07:16:43.5845434Z ##[endgroup]
+2027-01-01T07:16:43.5846737Z ##[group]Setting up auth
+2027-01-01T07:16:43.5848433Z [command]/usr/bin/git config --local --name-only --get-regexp core\.sshCommand
+2027-01-01T07:16:43.5853900Z [command]/usr/bin/git submodule foreach --recursive sh -c "git config --local --name-only --get-regexp 'core\.sshCommand' && git config --local --unset-all 'core.sshCommand' || :"
+2027-01-01T07:16:43.6499149Z [command]/usr/bin/git config --local --name-only --get-regexp http\.https\:\/\/github\.com\/\.extraheader
+2027-01-01T07:16:43.6524102Z [command]/usr/bin/git submodule foreach --recursive sh -c "git config --local --name-only --get-regexp 'http\.https\:\/\/github\.com\/\.extraheader' && git config --local --unset-all 'http.https://github.com/.extraheader' || :"
+2027-01-01T07:16:43.6772386Z [command]/usr/bin/git config --local --name-only --get-regexp ^includeIf\.gitdir:
+2027-01-01T07:16:43.6800141Z [command]/usr/bin/git submodule foreach --recursive git config --local --show-origin --name-only --get-regexp remote.origin.url
+2027-01-01T07:16:43.7046664Z [command]/usr/bin/git config --local http.https://github.com/.extraheader AUTHORIZATION: basic ***
+2027-01-01T07:16:43.7086623Z ##[endgroup]
+2027-01-01T07:16:43.7088554Z ##[group]Fetching the repository
+2027-01-01T07:16:43.7096506Z [command]/usr/bin/git -c protocol.version=2 fetch --no-tags --prune --no-recurse-submodules --depth=1 origin +a507b59c077aeca1f62c2f54365abea206c71198:refs/remotes/origin/main
+2027-01-01T07:16:44.0418287Z From https://github.com/wen775866/jtlt
+2027-01-01T07:16:44.0430202Z  * [new ref]         a507b59c077aeca1f62c2f54365abea206c71198 -> origin/main
+2027-01-01T07:16:44.0435547Z ##[endgroup]
+2027-01-01T07:16:44.0437123Z ##[group]Determining the checkout info
+2027-01-01T07:16:44.0439558Z ##[endgroup]
+2027-01-01T07:16:44.0440422Z [command]/usr/bin/git sparse-checkout disable
+2027-01-01T07:16:44.0465150Z [command]/usr/bin/git config --local --unset-all extensions.worktreeConfig
+2027-01-01T07:16:44.0493823Z ##[group]Checking out the ref
+2027-01-01T07:16:44.0498460Z [command]/usr/bin/git checkout --progress --force -B main refs/remotes/origin/main
+2027-01-01T07:16:44.0570289Z Switched to a new branch 'main'
+2027-01-01T07:16:44.0578599Z branch 'main' set up to track 'origin/main'.
+2027-01-01T07:16:44.0588498Z ##[endgroup]
+2027-01-01T07:16:44.0625335Z [command]/usr/bin/git log -1 --format=%H
+2027-01-01T07:16:44.0647890Z a507b59c077aeca1f62c2f54365abea206c71198
+2027-01-01T07:16:44.0966634Z ##[group]Run actions/setup-python@v5
+2027-01-01T07:16:44.0967753Z with:
+2027-01-01T07:16:44.0968472Z   python-version: 3.12
+2027-01-01T07:16:44.0969300Z   check-latest: false
+2027-01-01T07:16:44.0976849Z   token: ***
+2027-01-01T07:16:44.0977699Z   update-environment: true
+2027-01-01T07:16:44.0978606Z   allow-prereleases: false
+2027-01-01T07:16:44.0979490Z   freethreaded: false
+2027-01-01T07:16:44.0980290Z ##[endgroup]
+2027-01-01T07:16:44.2182681Z ##[group]Installed versions
+2027-01-01T07:16:44.2273943Z (node:2009) [DEP0040] DeprecationWarning: The `punycode` module is deprecated. Please use a userland alternative instead.
+2027-01-01T07:16:44.2293487Z (Use `node --trace-deprecation ...` to show where the warning was created)
+2027-01-01T07:16:44.2298907Z Successfully set up CPython (3.12.16)
+2027-01-01T07:16:44.2301624Z ##[endgroup]
+2027-01-01T07:16:44.2524995Z ##[group]Run python3 test_auth.py
+2027-01-01T07:16:44.2526408Z [36;1mpython3 test_auth.py[0m
+2027-01-01T07:16:44.2527845Z [36;1mpython3 test_chat.py[0m
+2027-01-01T07:16:44.2529199Z [36;1mpython3 test_delivery.py[0m
+2027-01-01T07:16:44.2530603Z [36;1mpython3 test_install.py[0m
+2027-01-01T07:16:44.2628414Z shell: /usr/bin/bash -e {0}
+2027-01-01T07:16:44.2629401Z env:
+2027-01-01T07:16:44.2630392Z   pythonLocation: /opt/hostedtoolcache/Python/3.12.16/x64
+2027-01-01T07:16:44.2632069Z   PKG_CONFIG_PATH: /opt/hostedtoolcache/Python/3.12.16/x64/lib/pkgconfig
+2027-01-01T07:16:44.2633798Z   Python_ROOT_DIR: /opt/hostedtoolcache/Python/3.12.16/x64
+2027-01-01T07:16:44.2635309Z   Python2_ROOT_DIR: /opt/hostedtoolcache/Python/3.12.16/x64
+2027-01-01T07:16:44.2636804Z   Python3_ROOT_DIR: /opt/hostedtoolcache/Python/3.12.16/x64
+2027-01-01T07:16:44.2638550Z   LD_LIBRARY_PATH: /opt/hostedtoolcache/Python/3.12.16/x64/lib
+2027-01-01T07:16:44.2639870Z ##[endgroup]
+2027-01-01T07:16:44.2872082Z ##[error]An error occurred trying to start process '/usr/bin/bash' with working directory '/home/runner/work/jtlt/jtlt/server'. No such file or directory
+2027-01-01T07:16:44.3283822Z Post job cleanup.
+2027-01-01T07:16:44.4151450Z [command]/usr/bin/git version
+2027-01-01T07:16:44.4188220Z git version 2.56.1
+2027-01-01T07:16:44.4256024Z Temporarily overriding HOME='/home/runner/work/_temp/5972fcf9-11bb-4f8e-85c2-76466ecae4b8' before making global git config changes
+2027-01-01T07:16:44.4259919Z Adding repository directory to the temporary git global config as a safe directory
+2027-01-01T07:16:44.4262881Z [command]/usr/bin/git config --global --add safe.directory /home/runner/work/jtlt/jtlt
+2027-01-01T07:16:44.4300097Z [command]/usr/bin/git config --local --name-only --get-regexp core\.sshCommand
+2027-01-01T07:16:44.4372256Z [command]/usr/bin/git submodule foreach --recursive sh -c "git config --local --name-only --get-regexp 'core\.sshCommand' && git config --local --unset-all 'core.sshCommand' || :"
+2027-01-01T07:16:44.4849815Z [command]/usr/bin/git config --local --name-only --get-regexp http\.https\:\/\/github\.com\/\.extraheader
+2027-01-01T07:16:44.4879770Z http.https://github.com/.extraheader
+2027-01-01T07:16:44.4900339Z [command]/usr/bin/git config --local --unset-all http.https://github.com/.extraheader
+2027-01-01T07:16:44.4952158Z [command]/usr/bin/git submodule foreach --recursive sh -c "git config --local --name-only --get-regexp 'http\.https\:\/\/github\.com\/\.extraheader' && git config --local --unset-all 'http.https://github.com/.extraheader' || :"
+2027-01-01T07:16:44.5283176Z [command]/usr/bin/git config --local --name-only --get-regexp ^includeIf\.gitdir:
+2027-01-01T07:16:44.5340316Z [command]/usr/bin/git submodule foreach --recursive git config --local --show-origin --name-only --get-regexp remote.origin.url
+2027-01-01T07:16:44.5778734Z Cleaning up orphan processes
+2027-01-01T07:16:44.6124133Z ##[warning]Node.js 20 is deprecated. The following actions target Node.js 20 but are being forced to run on Node.js 24: actions/checkout@v4, actions/setup-python@v5. For more information see: https://github.blog/changelog/2025-09-19-deprecation-of-node-20-on-github-actions-runners/

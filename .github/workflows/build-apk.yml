@@ -15,23 +15,76 @@ concurrency:
   cancel-in-progress: ${{ !startsWith(github.ref, 'refs/tags/') }}
 
 jobs:
-  server-tests:
-    name: Server Tests
+  web-ci:
+    name: Web App Lint & Build
     runs-on: ubuntu-latest
     timeout-minutes: 10
-    defaults:
-      run:
-        working-directory: server
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
 
+      - name: Check web project
+        id: check
+        shell: bash
+        run: |
+          if [ -f "package.json" ]; then
+            echo "has_web=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "has_web=false" >> "$GITHUB_OUTPUT"
+            echo "::notice::未检测到根目录 package.json，跳过 Web 构建检查"
+          fi
+
+      - name: Setup Node.js
+        if: steps.check.outputs.has_web == 'true'
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+
+      - name: Install dependencies
+        if: steps.check.outputs.has_web == 'true'
+        shell: bash
+        run: |
+          if [ -f "package-lock.json" ]; then
+            npm ci
+          else
+            npm install
+          fi
+
+      - name: Type check & build
+        if: steps.check.outputs.has_web == 'true'
+        shell: bash
+        run: |
+          npm run lint
+          npm run build
+
+  server-tests:
+    name: Server Tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Check Python server directory
+        id: check
+        shell: bash
+        run: |
+          if [ -d "server" ] && [ -f "server/test_auth.py" ]; then
+            echo "has_server=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "has_server=false" >> "$GITHUB_OUTPUT"
+            echo "::notice::未检测到 server/ 目录，跳过 Python 后端测试"
+          fi
+
       - name: Setup Python
+        if: steps.check.outputs.has_server == 'true'
         uses: actions/setup-python@v5
         with:
           python-version: '3.12'
 
       - name: Run server test suites
+        if: steps.check.outputs.has_server == 'true'
+        working-directory: server
         run: |
           python3 test_auth.py
           python3 test_chat.py
@@ -49,26 +102,38 @@ jobs:
       size: ${{ steps.apk.outputs.size }}
       sha256: ${{ steps.apk.outputs.sha256 }}
       signing_mode: ${{ steps.apk.outputs.signing_mode }}
-    defaults:
-      run:
-        working-directory: android
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
 
+      - name: Check Android project directory
+        id: check
+        shell: bash
+        run: |
+          if [ -d "android" ] && [ -f "android/app/build.gradle.kts" ]; then
+            echo "has_android=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "has_android=false" >> "$GITHUB_OUTPUT"
+            echo "::warning::未检测到 android/ 目录，跳过 Android APK 构建（如需构建 APK 请先恢复 android/ 目录）"
+          fi
+
       - name: Setup JDK 17
-        uses: actions/setup-java@v4
+        if: steps.check.outputs.has_android == 'true'
+        uses: actions/setup-java@v5
         with:
           distribution: temurin
           java-version: '17'
 
       - name: Setup Gradle 8.10.2
+        if: steps.check.outputs.has_android == 'true'
         uses: gradle/actions/setup-gradle@v4
         with:
           gradle-version: '8.10.2'
           cache-read-only: ${{ github.ref != 'refs/heads/main' }}
 
       - name: Ensure Android SDK 35 platform is installed
+        if: steps.check.outputs.has_android == 'true'
+        working-directory: android
         shell: bash
         run: |
           SDK_ROOT="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
@@ -80,10 +145,14 @@ jobs:
           echo "ANDROID_HOME=$SDK_ROOT" >> "$GITHUB_ENV"
 
       - name: Build release APK
+        if: steps.check.outputs.has_android == 'true'
+        working-directory: android
         run: gradle :app:assembleRelease --no-daemon --stacktrace
 
       - name: Sign APK, prepare release asset and checksum
         id: apk
+        if: steps.check.outputs.has_android == 'true'
+        working-directory: android
         shell: bash
         env:
           REF_NAME: ${{ github.ref_name }}
@@ -180,6 +249,7 @@ jobs:
           } >> "$GITHUB_STEP_SUMMARY"
 
       - name: Upload APK artifact
+        if: steps.check.outputs.has_android == 'true'
         uses: actions/upload-artifact@v4
         with:
           name: family-butler-release-apk
@@ -193,8 +263,9 @@ jobs:
     name: Publish GitHub Release
     # 正式发布：推送 v* 标签；滚动最新版：main 分支推送或手动触发
     if: >-
-      (startsWith(github.ref, 'refs/tags/v')) ||
-      (github.ref == 'refs/heads/main' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch'))
+      needs.build-apk.outputs.apk_name != '' &&
+      ((startsWith(github.ref, 'refs/tags/v')) ||
+      (github.ref == 'refs/heads/main' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch')))
     needs: [server-tests, build-apk]
     runs-on: ubuntu-latest
     timeout-minutes: 10
