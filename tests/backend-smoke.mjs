@@ -167,6 +167,147 @@ try {
   const rec = await api("POST", "/api/services/recommend", adminToken, {});
   assert(Array.isArray(rec.json.saved_selected) && rec.json.saved_selected.includes("chat"), "saved service plan returned");
 
+  // ---- target_device_id：创建、投递、改昵称后仍按 ID ----
+  assert(rem.json.reminder.target_device_id === adminId, "nickname target resolved to device id");
+  assert(memberRem.json.reminder.target_device_id === memberId, "member nickname resolved to device id");
+
+  const codeC = await api("POST", "/api/pairing-code", adminToken, {});
+  const pair3 = await api("POST", "/api/pair", null, {
+    code: codeC.json.code, device_name: "孩子手机", user: "孩子",
+  });
+  assert(pair3.json.ok && pair3.json.role === "member", "third device pairs as member");
+  const thirdToken = pair3.json.token;
+  const thirdId = pair3.json.device.id;
+
+  const byId = await api("POST", "/api/reminders", adminToken, {
+    target_device_id: memberId, matter: "按ID投递", trigger_at: dueTrigger, confirmed: true,
+  });
+  assert(byId.status === 201 && byId.json.reminder.target_device_id === memberId, "create by target_device_id");
+  assert(byId.json.reminder.target === "妈妈", "target nickname stored for display");
+  const byIdRid = byId.json.reminder.id;
+  const dueAdmin2 = await api("GET", "/api/reminders/due", adminToken);
+  assert(!dueAdmin2.json.due.some((r) => r.id === byIdRid), "id-targeted due not pushed to admin");
+  const dueMember2 = await api("GET", "/api/reminders/due", memberToken);
+  assert(dueMember2.json.due.some((r) => r.id === byIdRid), "id-targeted due pushed to target device");
+
+  // 改昵称后投递仍按 ID，不受昵称变化影响
+  await api("POST", `/api/devices/${memberId}/rename`, adminToken, { user: "妈妈新名" });
+  const dueRenamed = await api("GET", "/api/reminders/due", memberToken);
+  assert(dueRenamed.json.due.some((r) => r.id === byIdRid), "due still delivered by id after rename");
+  await api("POST", `/api/devices/${memberId}/rename`, adminToken, { user: "妈妈" });
+
+  // ack 归属：非目标成员不能替别人 ack，目标本人可以
+  const ackForbidden = await api("POST", `/api/reminders/${byIdRid}/ack`, thirdToken, {});
+  assert(ackForbidden.status === 403, "non-target member cannot ack other's reminder");
+  const ackByTarget = await api("POST", `/api/reminders/${byIdRid}/ack`, memberToken, {});
+  assert(ackByTarget.json.ok === true, "target device can ack own reminder");
+
+  // 目标不存在 / ID 不存在 / 同名多个
+  const targetMissing = await api("POST", "/api/reminders", adminToken, {
+    target: "不存在的人", matter: "x", trigger_at: trigger, confirmed: true,
+  });
+  assert(targetMissing.status === 400 && targetMissing.json.error === "target_not_found", "unknown nickname target rejected 400");
+  const targetIdMissing = await api("POST", "/api/reminders", adminToken, {
+    target_device_id: 99999, matter: "x", trigger_at: trigger, confirmed: true,
+  });
+  assert(targetIdMissing.status === 400 && targetIdMissing.json.error === "target_not_found", "unknown target_device_id rejected 400");
+  await api("POST", `/api/devices/${thirdId}/rename`, adminToken, { user: "妈妈" });
+  const ambiguous = await api("POST", "/api/reminders", adminToken, {
+    target: "妈妈", matter: "x", trigger_at: trigger, confirmed: true,
+  });
+  assert(ambiguous.status === 400 && ambiguous.json.error === "ambiguous_target", "duplicate nickname target rejected 400 ambiguous");
+  await api("POST", `/api/devices/${thirdId}/rename`, adminToken, { user: "孩子" });
+
+  // 全家提醒：target_device_id = null，成员可见
+  const familyRem = await api("POST", "/api/reminders", adminToken, {
+    target_device_id: null, matter: "全家提醒", trigger_at: trigger, confirmed: true,
+  });
+  assert(familyRem.status === 201 && familyRem.json.reminder.target_device_id === null, "family reminder has null target_device_id");
+  assert(familyRem.json.reminder.target === "全家", "family reminder display target is 全家");
+
+  // 列表过滤：成员看不到他人私密提醒，管理员全部可见
+  const privateAdmin = await api("POST", "/api/reminders", adminToken, {
+    target: "爸爸", matter: "爸爸私密", trigger_at: trigger, confirmed: true,
+  });
+  const privateMember = await api("POST", "/api/reminders", memberToken, {
+    target: "我", matter: "妈妈私密", trigger_at: trigger, confirmed: true,
+  });
+  assert(privateMember.status === 201 && privateMember.json.reminder.target_device_id === memberId, "target 我 resolves to self device");
+  const memberList = await api("GET", "/api/reminders", memberToken);
+  assert(!memberList.json.reminders.some((r) => r.id === privateAdmin.json.reminder.id), "member list hides admin private reminder");
+  assert(memberList.json.reminders.some((r) => r.id === familyRem.json.reminder.id), "member list includes family reminder");
+  assert(memberList.json.reminders.some((r) => r.id === privateMember.json.reminder.id), "member list includes own reminder");
+  const thirdList = await api("GET", "/api/reminders", thirdToken);
+  assert(!thirdList.json.reminders.some((r) => r.id === privateMember.json.reminder.id), "third member list hides other's private reminder");
+  const adminList = await api("GET", "/api/reminders", adminToken);
+  assert(adminList.json.reminders.some((r) => r.id === privateMember.json.reminder.id), "admin list includes all reminders");
+
+  // 服务目录：implemented 标记与推荐只含已实现
+  const rec2 = await api("POST", "/api/services/recommend", adminToken, {});
+  assert(rec2.json.catalog.ai_reminder.implemented === true && rec2.json.catalog.chat.implemented === true, "catalog marks implemented services");
+  assert(rec2.json.catalog.files.implemented === false, "catalog marks planned services not implemented");
+  assert(rec2.json.recommended.every((k) => rec2.json.catalog[k].implemented), "recommended only includes implemented services");
+
+  // 重复提醒逾期完成：推进到未来下一次（daily / monthly）
+  const tenDaysAgo = new Date(Date.now() - 10 * 86400_000).toISOString().slice(0, 19);
+  const repeatRem = await api("POST", "/api/reminders", adminToken, {
+    target: "爸爸", matter: "每天吃药", trigger_at: tenDaysAgo, repeat: "daily", confirmed: true,
+  });
+  const repeatDone = await api("POST", `/api/reminders/${repeatRem.json.reminder.id}/complete`, adminToken, {});
+  assert(repeatDone.json.ok && repeatDone.json.reminder.status === "confirmed", "repeat complete stays confirmed");
+  assert(new Date(repeatDone.json.reminder.trigger_at).getTime() > Date.now(), "overdue daily repeat advances to future");
+  const threeMonthsAgo = new Date();
+  threeMonthsAgo.setMonth(threeMonthsAgo.getMonth() - 3);
+  const monthlyRem = await api("POST", "/api/reminders", adminToken, {
+    target: "爸爸", matter: "每月交费",
+    trigger_at: threeMonthsAgo.toISOString().slice(0, 19), repeat: "monthly:15", confirmed: true,
+  });
+  const monthlyDone = await api("POST", `/api/reminders/${monthlyRem.json.reminder.id}/complete`, adminToken, {});
+  assert(new Date(monthlyDone.json.reminder.trigger_at).getTime() > Date.now(), "overdue monthly repeat advances to future");
+  assert(new Date(monthlyDone.json.reminder.trigger_at).getDate() === 15, "monthly repeat keeps day of month");
+
+  // 已完成 / 已取消不能推迟
+  const doneRem = await api("POST", "/api/reminders", adminToken, {
+    target: "爸爸", matter: "做完的事", trigger_at: trigger, confirmed: true,
+  });
+  await api("POST", `/api/reminders/${doneRem.json.reminder.id}/complete`, adminToken, {});
+  const postponeDone = await api("POST", `/api/reminders/${doneRem.json.reminder.id}/postpone`, adminToken, {
+    delay: { minutes: 10 },
+  });
+  assert(postponeDone.status === 409, "postpone completed reminder rejected 409");
+  const cancelRem = await api("POST", "/api/reminders", adminToken, {
+    target: "爸爸", matter: "取消的事", trigger_at: trigger, confirmed: true,
+  });
+  await api("POST", `/api/reminders/${cancelRem.json.reminder.id}/cancel`, adminToken, {});
+  const postponeCancelled = await api("POST", `/api/reminders/${cancelRem.json.reminder.id}/postpone`, adminToken, {
+    delay: { minutes: 10 },
+  });
+  assert(postponeCancelled.status === 409, "postpone cancelled reminder rejected 409");
+
+  // 聊天频率限制：10 秒内连发 21 条，第 21 条 429
+  const floodStatuses = [];
+  let floodLast = null;
+  for (let i = 0; i < 21; i++) {
+    floodLast = await api("POST", "/api/chat/messages", thirdToken, { text: `刷屏测试${i}` });
+    floodStatuses.push(floodLast.status);
+  }
+  assert(floodStatuses.slice(0, 20).every((s) => s === 201), "first 20 chat messages within window accepted");
+  assert(floodLast.status === 429 && floodLast.json.error === "rate_limited", "21st chat message rate limited 429");
+
+  // 被移除成员：私聊历史拦截
+  const dmThird = await api("POST", "/api/chat/messages", adminToken, {
+    text: "给孩子的话", to_device_id: thirdId,
+  });
+  assert(dmThird.status === 201, "admin DMs third device before revoke");
+  const dmThirdList = await api("GET", `/api/chat/messages?peer_id=${adminId}`, thirdToken);
+  assert(dmThirdList.json.messages.some((m) => m.text === "给孩子的话"), "third device reads DM before revoke");
+  const revoked = await api("POST", `/api/devices/${thirdId}/revoke`, adminToken, {});
+  assert(revoked.json.ok === true, "admin revokes third device");
+  const dmAfterRevoke = await api("GET", `/api/chat/messages?peer_id=${thirdId}`, adminToken);
+  assert(dmAfterRevoke.status === 404, "DM history with revoked peer blocked");
+  const thirdMe = await api("GET", "/api/me", thirdToken);
+  assert(thirdMe.status === 401, "revoked device token no longer works");
+
   // 备份 / 列表 / 路径遍历拦截 / 恢复
   const bak = await api("POST", "/api/admin/backups", adminToken, {});
   assert(bak.status === 201 && bak.json.backup.name.startsWith("backup-"), "admin creates backup");
@@ -176,6 +317,31 @@ try {
   assert(trav.status === 400, "path traversal rejected on backup restore");
   const memberBak = await api("GET", "/api/admin/backups", memberToken);
   assert(memberBak.status === 403, "member cannot access backups");
+
+  // 损坏备份恢复：结构深度校验拒绝，且现有数据不丢
+  const backupsDir = path.join(dataDir, "backups");
+  fs.mkdirSync(backupsDir, { recursive: true });
+  const badStructName = "backup-20990101-000000-bad.json";
+  fs.writeFileSync(
+    path.join(backupsDir, badStructName),
+    JSON.stringify({
+      version: 1,
+      auth: { devices: "oops" },
+      reminders: { items: [] },
+      chat: { messages: [] },
+      audit: { entries: [] },
+    }),
+  );
+  const badRestore = await api("POST", `/api/admin/backups/${badStructName}/restore`, adminToken, {});
+  assert(badRestore.status === 400 && badRestore.json.error === "invalid_backup_format", "structurally invalid backup restore rejected 400");
+  const badJsonName = "backup-20990101-000001-bad.json";
+  fs.writeFileSync(path.join(backupsDir, badJsonName), "{not json");
+  const badJsonRestore = await api("POST", `/api/admin/backups/${badJsonName}/restore`, adminToken, {});
+  assert(badJsonRestore.status === 400, "corrupt JSON backup restore rejected 400");
+  const meAfterBad = await api("GET", "/api/me", adminToken);
+  assert(meAfterBad.json.ok && meAfterBad.json.me.role === "admin", "existing data intact after rejected restore");
+  const listAfterBad = await api("GET", "/api/reminders", adminToken);
+  assert(listAfterBad.json.reminders.some((r) => r.id === rid), "reminders intact after rejected restore");
 
   // 重启后数据还在
   await stop(proc);

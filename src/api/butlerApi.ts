@@ -23,6 +23,8 @@ export interface ReminderItem {
   creator: string;
   creator_device_id?: number;
   target: string;
+  /** 目标设备 ID；null = 全家；旧数据可能缺失。 */
+  target_device_id?: number | null;
   matter: string;
   trigger_at: string;
   repeat?: string | null;
@@ -301,7 +303,8 @@ export class ButlerApi {
   }
 
   createReminder(payload: {
-    target: string;
+    target?: string;
+    target_device_id?: number | null;
     matter: string;
     trigger_at: string;
     repeat?: string | null;
@@ -316,7 +319,13 @@ export class ButlerApi {
 
   updateReminder(
     id: number,
-    payload: { target?: string; matter?: string; trigger_at?: string; repeat?: string | null },
+    payload: {
+      target?: string;
+      target_device_id?: number | null;
+      matter?: string;
+      trigger_at?: string;
+      repeat?: string | null;
+    },
   ) {
     return this.req<{ reminder?: ReminderItem }>("PATCH", `/api/reminders/${id}`, payload);
   }
@@ -349,7 +358,10 @@ export class ButlerApi {
       recommended?: string[];
       saved_selected?: string[] | null;
       saved_updated_at?: string | null;
-      catalog?: Record<string, { name: string; mem_gb: number; note?: string }>;
+      catalog?: Record<
+        string,
+        { name: string; mem_gb: number; note?: string; implemented: boolean }
+      >;
       advice?: string;
     }>("POST", "/api/services/recommend", body);
   }

@@ -1,0 +1,21 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- 应用图标前景：白色房子轮廓 + 顶部琥珀色铃铛圆点 + 深青色门，
+     图形收在 108dp 画布中央安全区内（约 22~86），避免被圆形/圆角裁切。 -->
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+    <!-- 房子：屋顶+墙体一体的白色剪影 -->
+    <path
+        android:fillColor="#FFFFFF"
+        android:pathData="M54,22 L87,51 L79,51 L79,85 L29,85 L29,51 L21,51 Z" />
+    <!-- 门：与背景同色挖出门洞效果 -->
+    <path
+        android:fillColor="#0F766E"
+        android:pathData="M47,85 L47,66 a7,7 0 0 1 14,0 L61,85 Z" />
+    <!-- 铃铛：屋内上方琥珀色圆（提醒意象） -->
+    <path
+        android:fillColor="#F59E0B"
+        android:pathData="M54,42 m-6,0 a6,6 0 1,0 12,0 a6,6 0 1,0 -12,0" />
+</vector>

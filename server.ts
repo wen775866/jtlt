@@ -17,9 +17,16 @@ import {
   dmChannel,
   messageChannel,
   nowLocalIso,
+  reminderCreatedBy,
+  reminderTargetsDevice,
   ReminderStore,
 } from "./backend/store.ts";
-import type { AuditSnapshot, ChatSnapshot, ReminderSnapshot } from "./backend/store.ts";
+import type {
+  AuditSnapshot,
+  ChatSnapshot,
+  ReminderRecord,
+  ReminderSnapshot,
+} from "./backend/store.ts";
 import { AuthStore } from "./backend/auth.ts";
 import type { AuthSnapshot } from "./backend/auth.ts";
 import { JsonStateFile } from "./backend/persist.ts";
@@ -78,6 +85,8 @@ const savedState = stateFile.load();
 let savedConfig: SavedServiceConfig | undefined = savedState.config;
 
 let batchSaving = false;
+/** 最近一次落盘失败的错误；wrap 据此把接口响应转成 500 persist_failed。 */
+let lastSaveError: unknown = null;
 function currentStateSnapshot(): PersistedState {
   return {
     version: 1,
@@ -92,8 +101,13 @@ function saveState(): void {
   if (batchSaving) return;
   try {
     stateFile.save(currentStateSnapshot());
+    lastSaveError = null;
   } catch (err) {
+    // 变更已先在内存里完成，这里抛错让接口明确报错（500 persist_failed），
+    // 而不是假装保存成功；数据留在内存，下一次保存会整份重试落盘。
+    lastSaveError = err;
     console.error("[persist] 保存数据失败:", err);
+    throw err;
   }
 }
 
@@ -104,6 +118,33 @@ const reminderStore = new ReminderStore(
 const authStore = new AuthStore(savedState.auth as AuthSnapshot | undefined, saveState);
 const chatStore = new ChatStore(savedState.chat as ChatSnapshot | undefined, saveState);
 const auditStore = new AuditStore(savedState.audit as AuditSnapshot | undefined, saveState);
+
+/** 昵称唯一匹配到未移除设备时返回其 ID；同名多个/不存在返回 undefined。 */
+function uniqueDeviceIdByNickname(nickname: string): number | undefined {
+  const matches = authStore.listFamily().filter((m) => m.user === nickname);
+  return matches.length === 1 ? matches[0].id : undefined;
+}
+
+/**
+ * 旧提醒迁移：target 昵称能唯一匹配的补 target_device_id（全家 = null，
+ * 「我」= 创建设备）；同名多个或找不到的保留旧数据，投递时回退昵称匹配。
+ * 启动加载与备份恢复后各跑一次。
+ */
+function migrateLegacyReminderTargets(): void {
+  reminderStore.migrateLegacyTargets((r) => {
+    if (r.target === "全家") return null;
+    if (r.target === "我") {
+      return r.creator_device_id ?? uniqueDeviceIdByNickname(r.creator);
+    }
+    return uniqueDeviceIdByNickname(r.target);
+  });
+}
+try {
+  migrateLegacyReminderTargets();
+} catch (err) {
+  // 落盘失败不阻止启动：迁移结果留在内存，下一次保存重试
+  console.error("[persist] 启动迁移保存失败:", err);
+}
 
 type AuthedDevice = {
   id: number;
@@ -186,16 +227,74 @@ function validateDelay(value: unknown): Record<string, number> {
   return result;
 }
 
-function canManageReminder(
-  existing: { creator_device_id?: number; creator: string; target: string },
-  device: AuthedDevice,
-): boolean {
+function canManageReminder(existing: ReminderRecord, device: AuthedDevice): boolean {
+  if (device.role === "admin") return true;
+  if (reminderCreatedBy(existing, device.id, device.user)) return true;
+  // 发给自己的提醒可管理；全家提醒（target_device_id = null）不因此放开给所有人
+  if (existing.target_device_id !== undefined) {
+    return existing.target_device_id === device.id;
+  }
+  return existing.target === device.user;
+}
+
+/** 列表可见性：管理员全部；成员只看自己创建 / 发给自己 / 全家的提醒。 */
+function canSeeReminder(existing: ReminderRecord, device: AuthedDevice): boolean {
   if (device.role === "admin") return true;
   return (
-    existing.creator_device_id === device.id ||
-    (existing.creator_device_id === undefined && existing.creator === device.user) ||
-    existing.target === device.user
+    reminderCreatedBy(existing, device.id, device.user) ||
+    reminderTargetsDevice(existing, device.id, device.user)
   );
+}
+
+/**
+ * 解析提醒目标：优先 target_device_id（null = 全家，数字 = 指定设备），
+ * 否则按 target 昵称解析（我 = 自己、全家 = null、昵称须唯一匹配未移除设备）。
+ * 返回显示昵称与目标设备 ID；不存在 400 target_not_found，同名多个 400 ambiguous_target。
+ */
+function resolveReminderTarget(
+  device: AuthedDevice,
+  data: Record<string, unknown>,
+  fallbackNickname?: string | null,
+): { target: string; targetDeviceId: number | null } {
+  if (data.target_device_id !== undefined) {
+    const raw = data.target_device_id;
+    if (raw === null) return { target: "全家", targetDeviceId: null };
+    if (typeof raw !== "number" || !Number.isInteger(raw) || raw <= 0) {
+      throw new BadRequest("invalid_target_device_id");
+    }
+    const peer = authStore.getDevice(raw);
+    if (!peer || peer.revoked_at !== null) throw new BadRequest("target_not_found");
+    return { target: peer.user, targetDeviceId: peer.id };
+  }
+  const nickname = ((requireStr(data, "target", 50) || "").trim() || fallbackNickname || "我").trim();
+  if (nickname === "全家") return { target: "全家", targetDeviceId: null };
+  if (nickname === "我") return { target: device.user, targetDeviceId: device.id };
+  const matches = authStore.listFamily().filter((m) => m.user === nickname);
+  if (matches.length === 0) throw new BadRequest("target_not_found");
+  if (matches.length > 1) throw new BadRequest("ambiguous_target");
+  return { target: nickname, targetDeviceId: matches[0].id };
+}
+
+// 内存滑动窗口频率限制（按设备）：聊天 10 秒最多 20 条，提醒创建 60 秒最多 30 个
+const rateWindows = new Map<string, number[]>();
+function allowRate(kind: string, deviceId: number, limit: number, windowMs: number): boolean {
+  const key = `${kind}:${deviceId}`;
+  const now = Date.now();
+  const kept = (rateWindows.get(key) || []).filter((t) => now - t < windowMs);
+  if (kept.length >= limit) {
+    rateWindows.set(key, kept);
+    return false;
+  }
+  kept.push(now);
+  rateWindows.set(key, kept);
+  return true;
+}
+function rateLimited(res: Response): void {
+  res.status(429).json({
+    ok: false,
+    error: "rate_limited",
+    message: "操作太频繁，请稍后再试",
+  });
 }
 
 function getDevice(req: Request): AuthedDevice | null {
@@ -245,8 +344,20 @@ function wrap(fn: (req: Request, res: Response) => void) {
     try {
       fn(req, res);
     } catch (err) {
+      if (res.headersSent) {
+        console.error(`[error] ${req.method} ${req.path}（响应已发送）:`, err);
+        return;
+      }
       if (err instanceof BadRequest) {
         res.status(err.code).json({ ok: false, error: err.errorCode });
+        return;
+      }
+      if (lastSaveError !== null && err === lastSaveError) {
+        res.status(500).json({
+          ok: false,
+          error: "persist_failed",
+          message: "数据保存到小主机失败，请检查磁盘空间后重试",
+        });
         return;
       }
       console.error(`[error] ${req.method} ${req.path}:`, err);
@@ -547,7 +658,8 @@ app.get(
       const peerId = Number.parseInt(rawPeer, 10);
       if (peerId === device.id) throw new BadRequest("invalid_peer_id");
       const peer = authStore.getDevice(peerId);
-      if (!peer) {
+      if (!peer || peer.revoked_at !== null) {
+        // 对方已被移除：不再提供私聊历史读取
         res.status(404).json({ ok: false, error: "peer_not_found" });
         return;
       }
@@ -595,6 +707,10 @@ app.post(
         return;
       }
       toDeviceId = peer.id;
+    }
+    if (!allowRate("chat", device.id, 20, 10_000)) {
+      rateLimited(res);
+      return;
     }
     const msg = chatStore.send(device.id, device.user, text.trim(), toDeviceId);
     res.status(201).json({ ok: true, message: msg });
@@ -650,7 +766,10 @@ app.get(
     if (status !== null && !REMINDER_STATUSES.has(status)) {
       throw new BadRequest("invalid_status");
     }
-    res.json({ ok: true, reminders: reminderStore.list(status) });
+    const reminders = reminderStore
+      .list(status)
+      .filter((r) => canSeeReminder(r, device));
+    res.json({ ok: true, reminders });
   }),
 );
 
@@ -679,7 +798,7 @@ app.post(
       res.json({ ok: false, need: parsed.action, result: parsed });
       return;
     }
-    const target = (requireStr(data, "target", 50) || "").trim() || parsed?.target || "我";
+    const { target, targetDeviceId } = resolveReminderTarget(device, data, parsed?.target);
     const matterVal = requireStr(data, "matter", 500) ?? parsed?.matter ?? "";
     if (!matterVal.trim()) throw new BadRequest("matter_required");
     const triggerRaw = data.trigger_at || parsed?.trigger_at;
@@ -687,6 +806,10 @@ app.post(
     const trigger = validateTriggerAt(triggerRaw);
     const repeat = validateRepeat(data.repeat || parsed?.repeat);
     const confirmed = Boolean(data.confirmed);
+    if (!allowRate("reminder_create", device.id, 30, 60_000)) {
+      rateLimited(res);
+      return;
+    }
     const rem = reminderStore.create(
       device.user,
       target,
@@ -695,6 +818,7 @@ app.post(
       repeat,
       confirmed,
       device.id,
+      targetDeviceId,
     );
     res.status(201).json({ ok: true, reminder: rem, need_confirm: !confirmed });
   }),
@@ -726,13 +850,18 @@ const handleUpdateReminder = wrap((req, res) => {
   const data = asBodyObj(req);
   const patch: {
     target?: string;
+    target_device_id?: number | null;
     matter?: string;
     trigger_at?: string;
     repeat?: string | null;
   } = {};
-  if (data.target !== undefined) {
-    const t = requireStr(data, "target", 50, true)!.trim();
-    patch.target = t;
+  if (data.target !== undefined || data.target_device_id !== undefined) {
+    if (data.target !== undefined && data.target_device_id === undefined) {
+      requireStr(data, "target", 50, true);
+    }
+    const resolved = resolveReminderTarget(device, data);
+    patch.target = resolved.target;
+    patch.target_device_id = resolved.targetDeviceId;
   }
   if (data.matter !== undefined) {
     patch.matter = requireStr(data, "matter", 500, true)!.trim();
@@ -764,17 +893,41 @@ app.post(
     const data = asBodyObj(req);
 
     // 归属校验：确认/完成/取消/推迟只能操作自己创建或发给自己的提醒，管理员除外。
-    // ack 是本机投递确认，不在此列。
-    if (action !== "ack") {
-      const existing = reminderStore.get(rid);
-      if (existing && !canManageReminder(existing, device)) {
+    // ack 是投递确认：只有目标设备 / 全家提醒的任一成员 / 管理员可以 ack，
+    // 不能替别人确认收到。
+    const existing = reminderStore.get(rid);
+    if (action === "ack") {
+      if (
+        existing &&
+        device.role !== "admin" &&
+        !reminderTargetsDevice(existing, device.id, device.user)
+      ) {
         res.status(403).json({
           ok: false,
           error: "forbidden",
-          message: "只能操作自己创建或发给自己的提醒",
+          message: "这条提醒不是发给你的，不能替别人确认",
         });
         return;
       }
+    } else if (existing && !canManageReminder(existing, device)) {
+      res.status(403).json({
+        ok: false,
+        error: "forbidden",
+        message: "只能操作自己创建或发给自己的提醒",
+      });
+      return;
+    }
+    if (
+      action === "postpone" &&
+      existing &&
+      (existing.status === "done" || existing.status === "cancelled")
+    ) {
+      res.status(409).json({
+        ok: false,
+        error: "reminder_closed",
+        message: "这条提醒已完成或已取消，不能推迟",
+      });
+      return;
     }
 
     let rem = null;
@@ -1020,6 +1173,8 @@ app.post(
     } finally {
       batchSaving = false;
     }
+    // 恢复的是旧备份时同样补 target_device_id（落盘失败会抛 persist_failed）
+    migrateLegacyReminderTargets();
     auditStore.log("restore_backup", device.id, device.user, `从 ${name} 恢复（已预留 ${safety.name}）`);
     saveState();
     res.json({ ok: true, restored: name, safety_backup: safety.name });
@@ -1113,7 +1268,12 @@ async function startServer() {
     app.use(vite.middlewares);
   }
 
-  const initial = authStore.ensureInitialCode();
+  let initial: { code: string; expires: Date } | null = null;
+  try {
+    initial = authStore.ensureInitialCode();
+  } catch (err) {
+    console.error("[persist] 首次配对码保存失败，服务继续启动:", err);
+  }
   app.listen(PORT, "0.0.0.0", () => {
     console.log(`家庭AI管家后端启动，端口 ${PORT}，数据文件 ${DATA_FILE}`);
     for (const addrs of Object.values(os.networkInterfaces())) {

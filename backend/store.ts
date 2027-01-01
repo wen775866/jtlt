@@ -4,7 +4,10 @@ export interface ReminderRecord {
   id: number;
   creator: string;
   creator_device_id?: number;
+  /** 显示用昵称（创建时的目标昵称）；投递/权限以 target_device_id 为准。 */
   target: string;
+  /** 目标设备 ID；null = 全家；undefined = 旧数据尚未迁移，回退昵称匹配。 */
+  target_device_id?: number | null;
   matter: string;
   trigger_at: string;
   repeat: string | null;
@@ -35,8 +38,13 @@ export interface AuditEntry {
   created_at: string;
 }
 
-const MAX_DELETED_IDS = 200;
+const MAX_DELETED_IDS = 2000;
 const MAX_AUDIT_ENTRIES = 200;
+/** 每会话（家庭群 / 每个私聊）最多保留最近多少条聊天记录。 */
+export const MAX_CHAT_MESSAGES_PER_CHANNEL = 2000;
+/** 投递（ack）记录保留天数与条数上限，避免 state.json 无限膨胀。 */
+const MAX_DELIVERY_AGE_MS = 90 * 24 * 3600 * 1000;
+const MAX_DELIVERIES = 5000;
 
 function pad2(n: number): string {
   return String(n).padStart(2, "0");
@@ -59,6 +67,34 @@ export function messageChannel(m: ChatMessageRecord): string {
     return dmChannel(m.device_id, m.to_device_id);
   }
   return "group";
+}
+
+/** 提醒是否由该设备创建（旧数据无 creator_device_id 时回退昵称）。 */
+export function reminderCreatedBy(
+  r: ReminderRecord,
+  deviceId: number,
+  user?: string,
+): boolean {
+  if (r.creator_device_id !== undefined) return r.creator_device_id === deviceId;
+  return user !== undefined && r.creator === user;
+}
+
+/**
+ * 提醒是否投递给该设备：有 target_device_id 时只认 ID（null = 全家），
+ * 改昵称不影响投递；旧数据无 ID 时回退昵称匹配（全家 / 本人昵称 / 「我」+创建人）。
+ */
+export function reminderTargetsDevice(
+  r: ReminderRecord,
+  deviceId: number,
+  user?: string,
+): boolean {
+  if (r.target_device_id !== undefined) {
+    return r.target_device_id === null || r.target_device_id === deviceId;
+  }
+  if (r.target === "全家") return true;
+  if (user !== undefined && r.target === user) return true;
+  if (r.target === "我") return reminderCreatedBy(r, deviceId, user);
+  return false;
 }
 
 export interface ReminderSnapshot {
@@ -89,7 +125,44 @@ export class ReminderStore {
       this.nextId = snapshot.nextId || 1;
       for (const r of snapshot.items || []) this.items.set(r.id, r);
       this.deliveries = new Map(snapshot.deliveries || []);
+      this.pruneDeliveries();
     }
+  }
+
+  /** 清理 90 天前的投递记录，并把总数压到上限内（保留最近的）。 */
+  private pruneDeliveries(nowMs = Date.now()): void {
+    const cutoff = nowMs - MAX_DELIVERY_AGE_MS;
+    for (const [key, ackedAt] of this.deliveries) {
+      const t = new Date(ackedAt).getTime();
+      if (!Number.isNaN(t) && t < cutoff) this.deliveries.delete(key);
+    }
+    if (this.deliveries.size > MAX_DELIVERIES) {
+      const sorted = Array.from(this.deliveries.entries()).sort((a, b) =>
+        a[1].localeCompare(b[1]),
+      );
+      this.deliveries = new Map(sorted.slice(-MAX_DELIVERIES));
+    }
+  }
+
+  /**
+   * 旧数据迁移：给尚无 target_device_id 的提醒补目标设备 ID。
+   * resolve 返回设备 ID / null（全家）表示补上，返回 undefined 表示无法唯一
+   * 确定（同名多个或找不到），保留旧数据走昵称回退。有改动才落盘。
+   */
+  migrateLegacyTargets(
+    resolve: (r: ReminderRecord) => number | null | undefined,
+  ): number {
+    let migrated = 0;
+    for (const r of this.items.values()) {
+      if (r.target_device_id !== undefined) continue;
+      const resolved = resolve({ ...r });
+      if (resolved !== undefined) {
+        r.target_device_id = resolved;
+        migrated++;
+      }
+    }
+    if (migrated > 0) this.changed();
+    return migrated;
   }
 
   replaceFromSnapshot(snapshot?: ReminderSnapshot | null): void {
@@ -115,6 +188,7 @@ export class ReminderStore {
     repeat: string | null = null,
     confirmed = false,
     creatorDeviceId?: number,
+    targetDeviceId?: number | null,
   ): ReminderRecord {
     const id = this.nextId++;
     const rec: ReminderRecord = {
@@ -122,6 +196,7 @@ export class ReminderStore {
       creator,
       creator_device_id: creatorDeviceId,
       target,
+      target_device_id: targetDeviceId,
       matter,
       trigger_at: triggerAt,
       repeat,
@@ -137,6 +212,7 @@ export class ReminderStore {
     rid: number,
     patch: {
       target?: string;
+      target_device_id?: number | null;
       matter?: string;
       trigger_at?: string;
       repeat?: string | null;
@@ -146,6 +222,7 @@ export class ReminderStore {
     if (!r) return null;
     if (r.status === "cancelled" || r.status === "done") return { ...r };
     if (patch.target !== undefined) r.target = patch.target;
+    if (patch.target_device_id !== undefined) r.target_device_id = patch.target_device_id;
     if (patch.matter !== undefined) r.matter = patch.matter;
     if (patch.trigger_at !== undefined && patch.trigger_at !== r.trigger_at) {
       r.trigger_at = patch.trigger_at;
@@ -199,7 +276,8 @@ export class ReminderStore {
   ): ReminderRecord | null {
     const r = this.items.get(rid);
     if (!r) return null;
-    if (r.status === "cancelled") return { ...r };
+    // 已完成/已取消不能推迟（接口层据此返回 409），原样返回不改状态
+    if (r.status === "cancelled" || r.status === "done") return { ...r };
     let nextTrigger = triggerAt ?? r.trigger_at;
     if (delay) {
       const base = new Date(r.trigger_at);
@@ -228,20 +306,32 @@ export class ReminderStore {
     }
     const t = new Date(r.trigger_at);
     if (Number.isNaN(t.getTime())) throw new Error("invalid_stored_trigger_at");
-    if (r.repeat === "daily") {
-      t.setDate(t.getDate() + 1);
-    } else if (r.repeat === "weekly") {
-      t.setDate(t.getDate() + 7);
-    } else if (r.repeat.startsWith("monthly")) {
-      const day = r.repeat.includes(":") ? Number.parseInt(r.repeat.split(":")[1], 10) : t.getDate();
-      let y = t.getFullYear();
-      let m0 = t.getMonth() + 1;
-      if (m0 > 11) {
-        m0 = 0;
-        y += 1;
+    // 逾期很久才完成时，循环加周期直到推到未来，避免下一次还是过去时间反复弹
+    const now = new Date();
+    const monthlyDay = r.repeat.startsWith("monthly")
+      ? r.repeat.includes(":")
+        ? Number.parseInt(r.repeat.split(":")[1], 10)
+        : t.getDate()
+      : null;
+    let guard = 0;
+    do {
+      if (r.repeat === "daily") {
+        t.setDate(t.getDate() + 1);
+      } else if (r.repeat === "weekly") {
+        t.setDate(t.getDate() + 7);
+      } else if (monthlyDay !== null) {
+        let y = t.getFullYear();
+        let m0 = t.getMonth() + 1;
+        if (m0 > 11) {
+          m0 = 0;
+          y += 1;
+        }
+        t.setFullYear(y, m0, Math.min(monthlyDay, daysInMonth(y, m0)));
+      } else {
+        break;
       }
-      t.setFullYear(y, m0, Math.min(day, daysInMonth(y, m0)));
-    }
+      guard++;
+    } while (t <= now && guard < 20000);
     r.trigger_at = nowLocalIso(t);
     r.status = "confirmed";
     this.changed();
@@ -255,16 +345,10 @@ export class ReminderStore {
     for (const r of this.items.values()) {
       if (r.status !== "confirmed" && r.status !== "triggered") continue;
       if (r.trigger_at > nowIso) continue;
-      // 如果传入了 user，则按目标对象投递（避免给爸爸的提醒弹到妈妈手机）
-      if (user !== undefined) {
-        const isCreator =
-          r.creator_device_id === deviceId ||
-          (r.creator_device_id === undefined && r.creator === user);
-        const matchesTarget =
-          r.target === user ||
-          r.target === "全家" ||
-          (r.target === "我" && isCreator);
-        if (!matchesTarget) continue;
+      // 按目标设备投递（避免给爸爸的提醒弹到妈妈手机）：有 target_device_id
+      // 只认 ID；旧数据无 ID 时回退昵称匹配（需传入 user 才能判断）。
+      if (r.target_device_id !== undefined || user !== undefined) {
+        if (!reminderTargetsDevice(r, deviceId, user)) continue;
       }
       const key = `${r.id}:${deviceId}:${r.trigger_at}`;
       if (this.deliveries.has(key)) continue;
@@ -285,6 +369,7 @@ export class ReminderStore {
     const key = `${rid}:${deviceId}:${triggerAt ?? r.trigger_at}`;
     if (!this.deliveries.has(key)) {
       this.deliveries.set(key, nowLocalIso());
+      this.pruneDeliveries();
       this.changed();
     }
     return { ...r };
@@ -318,8 +403,28 @@ export class ChatStore {
     if (snapshot) {
       this.nextId = snapshot.nextId || 1;
       this.messages = snapshot.messages || [];
-      this.deleted = snapshot.deleted || [];
+      this.deleted = (snapshot.deleted || []).slice(-MAX_DELETED_IDS);
+      // 旧数据可能超过保留上限，加载时按会话裁剪到最近若干条
+      const channels = new Set(this.messages.map((m) => messageChannel(m)));
+      for (const ch of channels) this.trimChannel(ch);
     }
+  }
+
+  /** 把某会话裁剪到最近 MAX_CHAT_MESSAGES_PER_CHANNEL 条（删最旧的）。 */
+  private trimChannel(channel: string): void {
+    let count = 0;
+    for (const m of this.messages) {
+      if (messageChannel(m) === channel) count++;
+    }
+    let excess = count - MAX_CHAT_MESSAGES_PER_CHANNEL;
+    if (excess <= 0) return;
+    this.messages = this.messages.filter((m) => {
+      if (excess > 0 && messageChannel(m) === channel) {
+        excess--;
+        return false;
+      }
+      return true;
+    });
   }
 
   replaceFromSnapshot(snapshot?: ChatSnapshot | null): void {
@@ -348,6 +453,7 @@ export class ChatStore {
       created_at: nowLocalIso(),
     };
     this.messages.push(msg);
+    this.trimChannel(messageChannel(msg));
     this.changed();
     return { ...msg };
   }

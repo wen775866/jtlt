@@ -215,6 +215,12 @@ export function ButlerScreen({ bindingVersion = 0 }: { bindingVersion?: number }
       setNotice("登录已失效，请去「设置」重新绑定");
     } else if (res.data?.error === "forbidden") {
       setNotice("只能操作自己创建或发给自己的提醒");
+    } else if (res.data?.error === "target_not_found") {
+      setNotice("提醒对象还没绑定设备，请先让家人绑定后再选");
+    } else if (res.data?.error === "ambiguous_target") {
+      setNotice("有同名家人，分不清提醒谁，请先改成不同昵称");
+    } else if (res.data?.error === "rate_limited") {
+      setNotice("操作太频繁，请稍后再试");
     } else {
       setNotice("保存失败，请检查时间和网络");
     }
@@ -330,17 +336,19 @@ export function ButlerScreen({ bindingVersion = 0 }: { bindingVersion?: number }
 
   const shownReminders = reminders.filter((r) => {
     if (filter === "history" || filter === "active") return true;
-    if (filter === "family") return r.target === "全家";
-    // "mine": 发给我、我创建的、或者 target === "我"
+    if (filter === "family") {
+      return r.target_device_id === null || (r.target_device_id === undefined && r.target === "全家");
+    }
+    // "mine": 发给我（按设备 ID，旧数据回退昵称）、我创建的
     const isCreator =
       prefs.device_id !== 0
         ? r.creator_device_id === prefs.device_id
         : Boolean(prefs.user && r.creator === prefs.user);
-    return (
-      r.target === prefs.user ||
-      r.target === "我" ||
-      isCreator
-    );
+    const isTarget =
+      r.target_device_id !== undefined
+        ? r.target_device_id === prefs.device_id
+        : r.target === prefs.user || (r.target === "我" && isCreator);
+    return isTarget || isCreator;
   });
 
   const tabs: Array<{ key: FilterTab; label: string }> = [

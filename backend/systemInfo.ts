@@ -6,24 +6,28 @@ export interface ServiceDef {
   name: string;
   mem_gb: number;
   note?: string;
+  /** 是否已真正实现并可使用；false = 规划中，尚未提供，不能勾选启用。 */
+  implemented: boolean;
 }
 
 export const SERVICES: Record<string, ServiceDef> = {
-  ai_reminder: { name: "家庭AI管家（提醒）", mem_gb: 0.35, note: "语音转文字173MB+规则引擎" },
-  chat: { name: "家庭聊天", mem_gb: 0.30 },
-  files: { name: "文件共享", mem_gb: 0.30 },
-  password: { name: "密码保险箱", mem_gb: 0.20 },
-  album: { name: "家庭相册", mem_gb: 1.20 },
-  media: { name: "影视库", mem_gb: 1.00 },
-  smarthome: { name: "智能家居", mem_gb: 0.70 },
-  download: { name: "下载机（可选）", mem_gb: 0.60 },
+  ai_reminder: { name: "家庭AI管家（提醒）", mem_gb: 0.35, note: "规则引擎提醒（语音转文字待接通）", implemented: true },
+  chat: { name: "家庭聊天", mem_gb: 0.30, implemented: true },
+  files: { name: "文件共享", mem_gb: 0.30, implemented: false },
+  password: { name: "密码保险箱", mem_gb: 0.20, implemented: false },
+  album: { name: "家庭相册", mem_gb: 1.20, implemented: false },
+  media: { name: "影视库", mem_gb: 1.00, implemented: false },
+  smarthome: { name: "智能家居", mem_gb: 0.70, implemented: false },
+  download: { name: "下载机（可选）", mem_gb: 0.60, implemented: false },
 };
 
+/** 推荐组合只含已实现服务；规划中服务不推荐、不占预算承诺。 */
+const IMPLEMENTED_KEYS = Object.keys(SERVICES).filter((k) => SERVICES[k].implemented);
 export const RECOMMENDED: Record<number, string[]> = {
-  2: ["ai_reminder", "chat", "files"],
-  4: ["ai_reminder", "chat", "files", "album", "password"],
-  8: ["ai_reminder", "chat", "files", "album", "media", "smarthome", "password"],
-  16: Object.keys(SERVICES),
+  2: [...IMPLEMENTED_KEYS],
+  4: [...IMPLEMENTED_KEYS],
+  8: [...IMPLEMENTED_KEYS],
+  16: [...IMPLEMENTED_KEYS],
 };
 
 const TIER_NAME: Record<number, string> = {
@@ -100,6 +104,6 @@ export function recommendServices(memGb?: number | null, selected?: string[] | n
     advice:
       used > usable
         ? "超出安全预算，请取消部分服务或升级内存"
-        : "组合在安全预算内，可以安装",
+        : "已实现服务在预算内；规划中服务尚未提供",
   };
 }

@@ -1299,6 +1299,15 @@ fun SettingsScreen(
                 onBindingChanged()
             })
         }
+        item {
+            InfoCard(
+                "后台提醒说明",
+                "应用关掉后，提醒靠系统后台任务约每 15 分钟检查一次再发通知，" +
+                    "不是到秒准时；打开应用时则会及时弹窗。" +
+                    "请在手机系统设置里允许本应用发送通知，并把本应用加入省电白名单/" +
+                    "允许后台运行（不同品牌叫法不同），否则提醒可能被系统延迟或拦截。"
+            )
+        }
         if (!bound) {
             item {
                 Row(verticalAlignment = Alignment.CenterVertically) {
@@ -1617,7 +1626,7 @@ private fun ServiceConfigCard() {
     val main = remember { Handler(Looper.getMainLooper()) }
     val defaultOptions = remember {
         listOf(
-            ServiceOption("ai_reminder", "家庭AI管家（提醒）", "语音转文字173MB+规则引擎", 0.35, true),
+            ServiceOption("ai_reminder", "家庭AI管家（提醒）", "规则引擎提醒（离线语音待接通）", 0.35, true),
             ServiceOption("chat", "家庭聊天", "纯文本，记录不占手机空间", 0.30, true),
             ServiceOption("files", "文件共享", "说明书、通知、家庭资料", 0.30, true),
             ServiceOption("password", "密码保险箱", "家庭账号统一管理", 0.20, true),
@@ -1628,7 +1637,10 @@ private fun ServiceConfigCard() {
         )
     }
     var options by remember { mutableStateOf(defaultOptions) }
-    val checkedKeys = remember { mutableStateListOf("ai_reminder", "chat", "files", "password", "album") }
+    // 只有 ai_reminder / chat 已实现；files/password/album/media/smarthome/download
+    // 均为规划中（与 backend/systemInfo.ts 目录对应），不可勾选、默认不选。
+    val implementedKeys = remember { setOf("ai_reminder", "chat") }
+    val checkedKeys = remember { mutableStateListOf("ai_reminder", "chat") }
     var totalMemory by remember { mutableStateOf(8.0) }
     var tierName by remember { mutableStateOf("均衡档（演示）") }
     var notice by remember { mutableStateOf<String?>(null) }
@@ -1651,9 +1663,14 @@ private fun ServiceConfigCard() {
                     val useArr = if (savedArr != null && savedArr.length() > 0) savedArr else recArr
                     if (useArr != null && useArr.length() > 0) {
                         checkedKeys.clear()
-                        for (i in 0 until useArr.length()) checkedKeys.add(useArr.optString(i))
+                        for (i in 0 until useArr.length()) {
+                            val k = useArr.optString(i)
+                            if (k in implementedKeys) checkedKeys.add(k)
+                        }
                     }
-                    notice = json.optString("advice").ifBlank { null }
+                    notice = json.optString("advice")
+                        .replace("组合在安全预算内，可以安装", "组合在安全预算内")
+                        .ifBlank { null }
                 } else notice = "检测失败"
             }
         }
@@ -1676,9 +1693,11 @@ private fun ServiceConfigCard() {
                 else "预计占用 ${"%.2f".format(used)}GB / 可用 ${"%.1f".format(usable)}GB"
             )
             options.forEach { option ->
+                val implemented = option.key in implementedKeys
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     Checkbox(
-                        checked = option.key in checkedKeys,
+                        checked = implemented && option.key in checkedKeys,
+                        enabled = implemented,
                         onCheckedChange = { want ->
                             if (want && option.key !in checkedKeys) checkedKeys.add(option.key)
                             if (!want) checkedKeys.remove(option.key)
@@ -1686,8 +1705,17 @@ private fun ServiceConfigCard() {
                         }
                     )
                     Column(Modifier.weight(1f)) {
-                        Text(option.name, fontWeight = FontWeight.SemiBold)
-                        Text("${option.desc} · ${option.memoryGb}GB", color = MaterialTheme.colorScheme.onSurfaceVariant)
+                        Text(
+                            if (implemented) option.name else "${option.name}（规划中）",
+                            fontWeight = FontWeight.SemiBold,
+                            color = if (implemented) MaterialTheme.colorScheme.onSurface
+                            else MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                        Text(
+                            if (implemented) "${option.desc} · ${option.memoryGb}GB"
+                            else "${option.desc} · 规划中，尚未实现，暂时不能启用",
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
                     }
                 }
             }
@@ -1695,11 +1723,11 @@ private fun ServiceConfigCard() {
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     Button(enabled = !busy, onClick = {
                         busy = true
-                        api.adminAction("install_service", true, checkedKeys.toList()) { json, err ->
+                        api.adminAction("install_service", true, checkedKeys.filter { it in implementedKeys }) { json, err ->
                             main.post {
                                 busy = false; pendingInstallConfirm = false
                                 notice = if (err == null && json?.optBoolean("ok") == true)
-                                    "已保存服务方案到后端配置（待对接自动 Docker 部署）"
+                                    "已保存服务方案到后端配置（仅保存选择，规划中服务不会被安装）"
                                 else "保存失败"
                             }
                         }
@@ -1713,7 +1741,7 @@ private fun ServiceConfigCard() {
                     onClick = {
                         if (!api.isBound) { notice = "请先绑定小主机"; return@Button }
                         busy = true
-                        api.adminAction("install_service", false, checkedKeys.toList()) { json, err ->
+                        api.adminAction("install_service", false, checkedKeys.filter { it in implementedKeys }) { json, err ->
                             main.post {
                                 busy = false
                                 if (err == null && json?.optString("need") == "confirm") {

@@ -26,6 +26,190 @@ export interface BackupMeta {
   created_at: string;
 }
 
+function isPlainObject(v: unknown): v is Record<string, unknown> {
+  return typeof v === "object" && v !== null && !Array.isArray(v);
+}
+function isPosInt(v: unknown): v is number {
+  return typeof v === "number" && Number.isInteger(v) && v > 0;
+}
+function isNonNegNumber(v: unknown): v is number {
+  return typeof v === "number" && Number.isFinite(v) && v >= 0;
+}
+function isStr(v: unknown): v is string {
+  return typeof v === "string";
+}
+function isStrOrNull(v: unknown): boolean {
+  return v === null || typeof v === "string";
+}
+function isIdOrNullOrUndef(v: unknown): boolean {
+  return v === undefined || v === null || isPosInt(v);
+}
+
+/** 校验 nextId（若存在）为正整数且大于所有已用 id，避免恢复后新记录撞号。 */
+function checkNextId(section: Record<string, unknown>, key: string, ids: number[]): boolean {
+  const next = section[key];
+  if (next === undefined) return true;
+  if (!isPosInt(next)) return false;
+  return ids.every((id) => next > id);
+}
+
+const REMINDER_STATUSES = new Set(["pending", "confirmed", "triggered", "done", "cancelled"]);
+
+/**
+ * 备份恢复前的深度校验：version 与 auth/reminders/chat/audit/config
+ * 的结构和字段类型逐项检查。缺失的分区视为旧备份（按空处理）；
+ * 分区存在但结构不对则抛 invalid_backup_format，恢复接口据此拒绝且不改现有数据。
+ */
+export function validatePersistedState(value: unknown): PersistedState {
+  const bad = (): never => {
+    throw new Error("invalid_backup_format");
+  };
+  if (!isPlainObject(value) || value.version !== 1) bad();
+  const state = value as Record<string, unknown>;
+
+  if (state.auth !== undefined) {
+    if (!isPlainObject(state.auth)) bad();
+    const auth = state.auth as Record<string, unknown>;
+    if (!Array.isArray(auth.devices)) bad();
+    const deviceIds: number[] = [];
+    for (const d of auth.devices as unknown[]) {
+      if (!isPlainObject(d)) bad();
+      const dev = d as Record<string, unknown>;
+      if (
+        !isPosInt(dev.id) ||
+        !isStr(dev.token_hash) || dev.token_hash.length === 0 ||
+        !isStr(dev.device_name) ||
+        !isStr(dev.user) ||
+        (dev.role !== "admin" && dev.role !== "member") ||
+        !isStr(dev.created_at) ||
+        !(dev.revoked_at === undefined || isStrOrNull(dev.revoked_at))
+      ) bad();
+      deviceIds.push(dev.id as number);
+    }
+    if (new Set(deviceIds).size !== deviceIds.length) bad();
+    if (!checkNextId(auth, "nextDeviceId", deviceIds)) bad();
+    if (auth.codes !== undefined) {
+      if (!Array.isArray(auth.codes)) bad();
+      const codeIds: number[] = [];
+      for (const c of auth.codes as unknown[]) {
+        if (!isPlainObject(c)) bad();
+        const code = c as Record<string, unknown>;
+        if (
+          !isPosInt(code.id) ||
+          !isStr(code.code_hash) ||
+          !(code.created_by === null || isPosInt(code.created_by)) ||
+          !isStr(code.created_at) ||
+          !isNonNegNumber(code.expires_at) ||
+          !isStrOrNull(code.used_at)
+        ) bad();
+        codeIds.push(code.id as number);
+      }
+      if (!checkNextId(auth, "nextCodeId", codeIds)) bad();
+    }
+    if (auth.lockedUntilMs !== undefined && !isNonNegNumber(auth.lockedUntilMs)) bad();
+  }
+
+  if (state.reminders !== undefined) {
+    if (!isPlainObject(state.reminders)) bad();
+    const reminders = state.reminders as Record<string, unknown>;
+    if (!Array.isArray(reminders.items)) bad();
+    const ids: number[] = [];
+    for (const r of reminders.items as unknown[]) {
+      if (!isPlainObject(r)) bad();
+      const rem = r as Record<string, unknown>;
+      if (
+        !isPosInt(rem.id) ||
+        !isStr(rem.creator) ||
+        !(rem.creator_device_id === undefined || isPosInt(rem.creator_device_id)) ||
+        !isStr(rem.target) ||
+        !isIdOrNullOrUndef(rem.target_device_id) ||
+        !isStr(rem.matter) ||
+        !isStr(rem.trigger_at) ||
+        Number.isNaN(new Date(rem.trigger_at as string).getTime()) ||
+        !(rem.repeat === undefined || isStrOrNull(rem.repeat)) ||
+        !isStr(rem.status) || !REMINDER_STATUSES.has(rem.status as string) ||
+        !isStr(rem.created_at)
+      ) bad();
+      ids.push(rem.id as number);
+    }
+    if (new Set(ids).size !== ids.length) bad();
+    if (!checkNextId(reminders, "nextId", ids)) bad();
+    if (reminders.deliveries !== undefined) {
+      if (!Array.isArray(reminders.deliveries)) bad();
+      for (const pair of reminders.deliveries as unknown[]) {
+        if (
+          !Array.isArray(pair) || pair.length !== 2 ||
+          !isStr(pair[0]) || !isStr(pair[1])
+        ) bad();
+      }
+    }
+  }
+
+  if (state.chat !== undefined) {
+    if (!isPlainObject(state.chat)) bad();
+    const chat = state.chat as Record<string, unknown>;
+    if (!Array.isArray(chat.messages)) bad();
+    const ids: number[] = [];
+    for (const m of chat.messages as unknown[]) {
+      if (!isPlainObject(m)) bad();
+      const msg = m as Record<string, unknown>;
+      if (
+        !isPosInt(msg.id) ||
+        !isPosInt(msg.device_id) ||
+        !isIdOrNullOrUndef(msg.to_device_id) ||
+        !isStr(msg.sender) ||
+        !isStr(msg.text) ||
+        !isStr(msg.created_at)
+      ) bad();
+      ids.push(msg.id as number);
+    }
+    if (new Set(ids).size !== ids.length) bad();
+    if (!checkNextId(chat, "nextId", ids)) bad();
+    if (chat.deleted !== undefined) {
+      if (!Array.isArray(chat.deleted)) bad();
+      for (const d of chat.deleted as unknown[]) {
+        if (!isPlainObject(d)) bad();
+        const entry = d as Record<string, unknown>;
+        if (!isPosInt(entry.id) || !isStr(entry.channel)) bad();
+      }
+    }
+  }
+
+  if (state.audit !== undefined) {
+    if (!isPlainObject(state.audit)) bad();
+    const audit = state.audit as Record<string, unknown>;
+    if (!Array.isArray(audit.entries)) bad();
+    const ids: number[] = [];
+    for (const e of audit.entries as unknown[]) {
+      if (!isPlainObject(e)) bad();
+      const entry = e as Record<string, unknown>;
+      if (
+        !isPosInt(entry.id) ||
+        !isStr(entry.action) ||
+        !(entry.actor_id === null || isPosInt(entry.actor_id)) ||
+        !isStr(entry.actor_name) ||
+        !isStr(entry.detail) ||
+        !isStr(entry.created_at)
+      ) bad();
+      ids.push(entry.id as number);
+    }
+    if (new Set(ids).size !== ids.length) bad();
+    if (!checkNextId(audit, "nextId", ids)) bad();
+  }
+
+  if (state.config !== undefined) {
+    if (!isPlainObject(state.config)) bad();
+    const config = state.config as Record<string, unknown>;
+    if (
+      !Array.isArray(config.selected_services) ||
+      !(config.selected_services as unknown[]).every((s) => isStr(s)) ||
+      !isStr(config.updated_at)
+    ) bad();
+  }
+
+  return value as PersistedState;
+}
+
 const BACKUP_NAME_RE = /^backup-\d{8}-\d{6}(?:-[a-z0-9]{1,8})?\.json$/;
 const MAX_BACKUPS = 20;
 
@@ -141,11 +325,14 @@ export class JsonStateFile {
     const fullPath = this.resolveBackupPath(name);
     if (!fullPath || !fs.existsSync(fullPath)) return null;
     const raw = fs.readFileSync(fullPath, "utf8");
-    const parsed = JSON.parse(raw) as PersistedState;
-    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed) || parsed.version !== 1) {
+    // JSON 损坏或结构深度校验不合格都抛错，恢复接口据此 400 且不改现有数据
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(raw);
+    } catch {
       throw new Error("invalid_backup_format");
     }
-    return parsed;
+    return validatePersistedState(parsed);
   }
 
   deleteBackup(name: string): boolean {

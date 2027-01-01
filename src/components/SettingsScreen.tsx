@@ -17,17 +17,19 @@ interface ServiceOption {
   desc: string;
   memoryGb: number;
   recommended: boolean;
+  /** false = 规划中，尚未提供，不可勾选。 */
+  implemented: boolean;
 }
 
 const DEFAULT_OPTIONS: ServiceOption[] = [
-  { key: "ai_reminder", name: "家庭AI管家（提醒）", desc: "语音转文字173MB+规则引擎", memoryGb: 0.35, recommended: true },
-  { key: "chat", name: "家庭聊天", desc: "纯文本，记录不占手机空间", memoryGb: 0.3, recommended: true },
-  { key: "files", name: "文件共享", desc: "说明书、通知、家庭资料", memoryGb: 0.3, recommended: true },
-  { key: "password", name: "密码保险箱", desc: "家庭账号统一管理", memoryGb: 0.2, recommended: true },
-  { key: "album", name: "家庭相册", desc: "手机照片自动备份", memoryGb: 1.2, recommended: true },
-  { key: "media", name: "影视库", desc: "本地影视直播放", memoryGb: 1.0, recommended: false },
-  { key: "smarthome", name: "智能家居", desc: "本地设备联动", memoryGb: 0.7, recommended: false },
-  { key: "download", name: "下载机（可选）", desc: "追剧下载，可选服务", memoryGb: 0.6, recommended: false },
+  { key: "ai_reminder", name: "家庭AI管家（提醒）", desc: "规则引擎提醒（语音转文字待接通）", memoryGb: 0.35, recommended: true, implemented: true },
+  { key: "chat", name: "家庭聊天", desc: "纯文本，记录不占手机空间", memoryGb: 0.3, recommended: true, implemented: true },
+  { key: "files", name: "文件共享", desc: "说明书、通知、家庭资料", memoryGb: 0.3, recommended: false, implemented: false },
+  { key: "password", name: "密码保险箱", desc: "家庭账号统一管理", memoryGb: 0.2, recommended: false, implemented: false },
+  { key: "album", name: "家庭相册", desc: "手机照片自动备份", memoryGb: 1.2, recommended: false, implemented: false },
+  { key: "media", name: "影视库", desc: "本地影视直播放", memoryGb: 1.0, recommended: false, implemented: false },
+  { key: "smarthome", name: "智能家居", desc: "本地设备联动", memoryGb: 0.7, recommended: false, implemented: false },
+  { key: "download", name: "下载机（可选）", desc: "追剧下载，可选服务", memoryGb: 0.6, recommended: false, implemented: false },
 ];
 
 export function SettingsScreen({
@@ -610,13 +612,7 @@ function MemberManageCard() {
 function ServiceConfigCard() {
   const api = fromPrefs();
   const [options, setOptions] = useState<ServiceOption[]>(DEFAULT_OPTIONS);
-  const [checkedKeys, setCheckedKeys] = useState<string[]>([
-    "ai_reminder",
-    "chat",
-    "files",
-    "password",
-    "album",
-  ]);
+  const [checkedKeys, setCheckedKeys] = useState<string[]>(["ai_reminder", "chat"]);
   const [totalMemory, setTotalMemory] = useState(8.0);
   const [tierName, setTierName] = useState("均衡档（演示）");
   const [savedAt, setSavedAt] = useState<string | null>(null);
@@ -639,22 +635,29 @@ function ServiceConfigCard() {
       setTierName(data.tier_name ?? "已检测");
       const recSet = new Set(data.recommended ?? []);
       const catalog = data.catalog;
+      const implementedKeys = new Set(
+        DEFAULT_OPTIONS.filter((o) => o.implemented).map((o) => o.key),
+      );
       if (catalog && Object.keys(catalog).length > 0) {
-        setOptions(
-          Object.entries(catalog).map(([k, obj]) => ({
-            key: k,
-            name: obj.name ?? k,
-            desc: obj.note ?? "可选家庭服务",
-            memoryGb: obj.mem_gb ?? 0,
-            recommended: recSet.has(k),
-          })),
-        );
+        const mapped = Object.entries(catalog).map(([k, obj]) => ({
+          key: k,
+          name: obj.name ?? k,
+          desc: obj.note ?? "可选家庭服务",
+          memoryGb: obj.mem_gb ?? 0,
+          recommended: recSet.has(k),
+          // 旧后端没返回 implemented 时按本地已知已实现服务兜底
+          implemented: obj.implemented ?? implementedKeys.has(k),
+        }));
+        setOptions(mapped);
+        implementedKeys.clear();
+        for (const o of mapped) if (o.implemented) implementedKeys.add(o.key);
       }
       if (data.saved_selected && data.saved_selected.length > 0) {
-        setCheckedKeys(data.saved_selected);
+        // 旧方案里可能存了规划中服务，勾选状态只保留已实现的
+        setCheckedKeys(data.saved_selected.filter((k) => implementedKeys.has(k)));
         setSavedAt(data.saved_updated_at ?? null);
       } else if (recSet.size > 0) {
-        setCheckedKeys(Array.from(recSet));
+        setCheckedKeys(Array.from(recSet).filter((k) => implementedKeys.has(k)));
       }
       setNotice(data.advice || null);
     } else if (data?.error === "unauthorized") {
@@ -703,12 +706,18 @@ function ServiceConfigCard() {
 
       <div className="space-y-1.5 pt-1">
         {options.map((option) => {
-          const checked = checkedKeys.includes(option.key);
+          const checked = option.implemented && checkedKeys.includes(option.key);
           return (
-            <label key={option.key} className="flex cursor-pointer items-start gap-2.5 py-0.5">
+            <label
+              key={option.key}
+              className={`flex items-start gap-2.5 py-0.5 ${
+                option.implemented ? "cursor-pointer" : "cursor-not-allowed opacity-60"
+              }`}
+            >
               <input
                 type="checkbox"
                 checked={checked}
+                disabled={!option.implemented}
                 onChange={(e) => {
                   const want = e.target.checked;
                   setCheckedKeys((prev) =>
@@ -725,10 +734,16 @@ function ServiceConfigCard() {
               <div className="flex-1">
                 <div className="font-semibold text-m3-on-surface">
                   {option.name}
-                  {option.recommended ? " · 推荐" : ""}
+                  {option.implemented
+                    ? option.recommended
+                      ? " · 推荐"
+                      : ""
+                    : " · 规划中"}
                 </div>
                 <div className="text-[13px] text-m3-on-surface-variant">
-                  {option.desc} · 预计内存 {option.memoryGb}GB
+                  {option.implemented
+                    ? `${option.desc} · 预计内存 ${option.memoryGb}GB`
+                    : `${option.desc} · 规划中，尚未提供`}
                 </div>
               </div>
             </label>

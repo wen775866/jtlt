@@ -40,7 +40,13 @@ import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.unit.TextUnit
 import androidx.compose.ui.unit.isSpecified
+import androidx.work.Constraints
+import androidx.work.ExistingPeriodicWorkPolicy
+import androidx.work.NetworkType
+import androidx.work.PeriodicWorkRequestBuilder
+import androidx.work.WorkManager
 import com.familybutler.app.net.ButlerApi
+import java.util.concurrent.TimeUnit
 import com.familybutler.app.ui.ButlerScreen
 import com.familybutler.app.ui.ChatScreen
 import com.familybutler.app.ui.FamilyScreen
@@ -62,6 +68,7 @@ class MainActivity : ComponentActivity() {
         ) {
             requestNotificationPerm.launch(Manifest.permission.POST_NOTIFICATIONS)
         }
+        enqueueReminderWorker(this)
         setContent { FamilyButlerApp() }
     }
 }
@@ -80,6 +87,28 @@ private fun ensureNotificationChannel(context: Context) {
     }
 }
 
+/**
+ * 真后台提醒：WorkManager 周期任务（系统最小间隔 15 分钟，非精确闹钟，
+ * 无需精确闹钟权限；开机后由 WorkManager 内置机制自动恢复）。
+ * 前台打开时仍保留 25 秒轮询弹窗，后台/关掉界面时靠此任务发系统通知。
+ * 注意：国产 ROM 省电策略可能延迟甚至杀掉周期任务，需用户在系统设置里
+ * 允许本应用通知、并加入省电白名单/允许后台运行（设置页有文案引导）。
+ */
+private fun enqueueReminderWorker(context: Context) {
+    val request = PeriodicWorkRequestBuilder<ReminderWorker>(15, TimeUnit.MINUTES)
+        .setConstraints(
+            Constraints.Builder()
+                .setRequiredNetworkType(NetworkType.CONNECTED)
+                .build()
+        )
+        .build()
+    WorkManager.getInstance(context).enqueueUniquePeriodicWork(
+        ReminderWorker.UNIQUE_WORK_NAME,
+        ExistingPeriodicWorkPolicy.KEEP,
+        request
+    )
+}
+
 private fun postReminderNotification(context: Context, id: Int, title: String, body: String) {
     if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
         context.checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED
@@ -92,7 +121,7 @@ private fun postReminderNotification(context: Context, id: Int, title: String, b
         Notification.Builder(context)
     }
     val note = builder
-        .setSmallIcon(android.R.drawable.ic_dialog_info)
+        .setSmallIcon(R.drawable.ic_stat_reminder)
         .setContentTitle(title)
         .setContentText(body)
         .setAutoCancel(true)
