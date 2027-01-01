@@ -130,6 +130,9 @@ async function rawRequest<T>(
       body: body !== undefined && body !== null ? JSON.stringify(body) : undefined,
       redirect: "manual",
     });
+    if (resp.type === "opaqueredirect" || resp.status === 0) {
+      return { data: null, error: "redirect_blocked" };
+    }
     const text = await resp.text();
     if (!text) return { data: {} as ApiResult<T>["data"], error: null };
     try {

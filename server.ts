@@ -287,8 +287,9 @@ app.post(
     const data = asBodyObj(req);
     const role = data.role;
     if (role !== "admin" && role !== "member") throw new BadRequest("invalid_role");
-    const id = Number.parseInt(String(req.params.id), 10);
-    if (!Number.isFinite(id)) throw new BadRequest("invalid_device_id");
+    const rawId = String(req.params.id);
+    if (!/^\d+$/.test(rawId)) throw new BadRequest("invalid_device_id");
+    const id = Number.parseInt(rawId, 10);
     const [dev, err] = authStore.setRole(id, role);
     if (err) {
       res.status(err === "last_admin" ? 409 : 404).json({ ok: false, error: err });
@@ -303,8 +304,9 @@ app.post(
   wrap((req, res) => {
     const device = requireAuth(req, res);
     if (!device || !requireAdmin(device, res)) return;
-    const id = Number.parseInt(String(req.params.id), 10);
-    if (!Number.isFinite(id)) throw new BadRequest("invalid_device_id");
+    const rawId = String(req.params.id);
+    if (!/^\d+$/.test(rawId)) throw new BadRequest("invalid_device_id");
+    const id = Number.parseInt(rawId, 10);
     const [dev, err] = authStore.revoke(id);
     if (err) {
       res.status(err === "last_admin" ? 409 : 404).json({ ok: false, error: err });
@@ -319,8 +321,9 @@ app.delete(
   wrap((req, res) => {
     const device = requireAuth(req, res);
     if (!device || !requireAdmin(device, res)) return;
-    const id = Number.parseInt(String(req.params.id), 10);
-    if (!Number.isFinite(id)) throw new BadRequest("invalid_device_id");
+    const rawId = String(req.params.id);
+    if (!/^\d+$/.test(rawId)) throw new BadRequest("invalid_device_id");
+    const id = Number.parseInt(rawId, 10);
     const [dev, err] = authStore.revoke(id);
     if (err) {
       res.status(err === "last_admin" ? 409 : 404).json({ ok: false, error: err });
@@ -354,15 +357,19 @@ app.get(
     let sinceId: number | null = null;
     let limit = 50;
     if (req.query.since_id !== undefined) {
-      const parsed = Number.parseInt(String(req.query.since_id), 10);
-      if (!Number.isFinite(parsed) || parsed < 0 || String(parsed) !== String(req.query.since_id)) {
+      const raw = String(req.query.since_id);
+      if (!/^\d+$/.test(raw)) {
         throw new BadRequest("invalid_since_id");
       }
-      sinceId = parsed;
+      sinceId = Number.parseInt(raw, 10);
     }
     if (req.query.limit !== undefined) {
-      const parsed = Number.parseInt(String(req.query.limit), 10);
-      if (!Number.isFinite(parsed) || parsed < 1 || parsed > 200) {
+      const raw = String(req.query.limit);
+      if (!/^\d+$/.test(raw)) {
+        throw new BadRequest("invalid_limit");
+      }
+      const parsed = Number.parseInt(raw, 10);
+      if (parsed < 1 || parsed > 200) {
         throw new BadRequest("invalid_limit");
       }
       limit = parsed;
@@ -388,8 +395,9 @@ app.delete(
   wrap((req, res) => {
     const device = requireAuth(req, res);
     if (!device) return;
-    const id = Number.parseInt(String(req.params.id), 10);
-    if (!Number.isFinite(id)) throw new BadRequest("not_found", 404);
+    const rawId = String(req.params.id);
+    if (!/^\d+$/.test(rawId)) throw new BadRequest("not_found", 404);
+    const id = Number.parseInt(rawId, 10);
     const [msg, err] = chatStore.delete(id, device.id, device.role === "admin");
     if (err) {
       res.status(err === "forbidden" ? 403 : 404).json({ ok: false, error: err });
@@ -454,7 +462,7 @@ app.post(
     const triggerRaw = data.trigger_at || parsed?.trigger_at;
     if (!triggerRaw) throw new BadRequest("trigger_at_required");
     const trigger = validateTriggerAt(triggerRaw);
-    const repeat = validateRepeat(data.repeat ?? parsed?.repeat);
+    const repeat = validateRepeat(data.repeat || parsed?.repeat);
     const confirmed = Boolean(data.confirmed);
     const rem = reminderStore.create(
       device.user,

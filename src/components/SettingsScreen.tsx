@@ -169,6 +169,12 @@ function BindingCard({
                   if (!error && data?.ok && data.code) {
                     setFamilyCode(data.code);
                     setNotice("把配对码告诉家人，10 分钟内绑定，一次有效");
+                  } else if (data?.error === "unauthorized") {
+                    setFamilyCode(null);
+                    setNotice("登录已失效，请先解除绑定再重新绑定");
+                  } else if (data?.error === "admin_only") {
+                    setFamilyCode(null);
+                    setNotice("只有管理员能生成家人配对码");
                   } else {
                     setFamilyCode(null);
                     setNotice("生成配对码失败，检查小主机连接");
@@ -438,6 +444,7 @@ function ServiceConfigCard() {
   const [busy, setBusy] = useState(false);
 
   const detect = async () => {
+    setPendingInstallConfirm(false);
     if (!api.isBound) {
       setNotice("演示视角：未绑定小主机，显示默认估算");
       return;

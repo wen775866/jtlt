@@ -118,11 +118,12 @@ jobs:
           mkdir -p dist
           KS_PATH="$RUNNER_TEMP/release-signing.jks"
           ALIGNED_APK="$RUNNER_TEMP/aligned.apk"
+          trap 'rm -f "$KS_PATH" "$ALIGNED_APK"' EXIT
 
           if [ -n "$KEYSTORE_BASE64" ] && [ -n "$KEYSTORE_PASSWORD" ] && [ -n "$KEY_ALIAS" ] && [ -n "$KEY_PASSWORD" ]; then
             SIGNING_MODE="official"
             OUT_NAME="family-butler-v${VERSION_NAME}-release.apk"
-            printf '%s' "$KEYSTORE_BASE64" | base64 --decode > "$KS_PATH"
+            printf '%s' "$KEYSTORE_BASE64" | tr -d '[:space:]' | base64 --decode > "$KS_PATH"
             KS_PASS="$KEYSTORE_PASSWORD"
             ALIAS="$KEY_ALIAS"
             K_PASS="$KEY_PASSWORD"
@@ -147,15 +148,14 @@ jobs:
           fi
 
           "$BUILD_TOOLS/zipalign" -f -p 4 "$RAW_APK" "$ALIGNED_APK"
-          "$BUILD_TOOLS/apksigner" sign \
+          KS_PASS="$KS_PASS" K_PASS="$K_PASS" "$BUILD_TOOLS/apksigner" sign \
             --ks "$KS_PATH" \
-            --ks-pass "pass:$KS_PASS" \
+            --ks-pass env:KS_PASS \
             --ks-key-alias "$ALIAS" \
-            --key-pass "pass:$K_PASS" \
+            --key-pass env:K_PASS \
             --out "dist/${OUT_NAME}" \
             "$ALIGNED_APK"
           "$BUILD_TOOLS/apksigner" verify "dist/${OUT_NAME}"
-          rm -f "$KS_PATH" "$ALIGNED_APK"
 
           (cd dist && sha256sum "${OUT_NAME}" > "${OUT_NAME}.sha256")
           SIZE="$(du -h "dist/${OUT_NAME}" | cut -f1)"

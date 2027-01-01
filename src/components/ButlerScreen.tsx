@@ -47,7 +47,8 @@ function parseReminderRow(r: {
 
 export function ButlerScreen() {
   const api = fromPrefs();
-  const [reminders, setReminders] = useState<Reminder[]>(DEMO_REMINDERS);
+  const [reminders, setReminders] = useState<Reminder[]>(api.isBound ? [] : DEMO_REMINDERS);
+  const [remindersLoaded, setRemindersLoaded] = useState(!api.isBound);
   const [statusText, setStatusText] = useState(
     api.isBound
       ? "正在检测小主机状态…"
@@ -92,13 +93,16 @@ export function ButlerScreen() {
             .filter((r) => ["pending", "confirmed", "triggered"].includes(r.status))
             .map(parseReminderRow),
         );
+        setRemindersLoaded(true);
         setNotice((cur) =>
-          cur === "小主机连不上，先显示演示数据，检查局域网或远程连接" ? null : cur,
+          cur === "小主机连不上，请检查局域网或远程连接" ? null : cur,
         );
       } else if (!error && data?.error === "unauthorized") {
+        setRemindersLoaded(true);
         setNotice("登录已失效，请去「设置」重新绑定小主机");
       } else {
-        setNotice("小主机连不上，先显示演示数据，检查局域网或远程连接");
+        setRemindersLoaded(true);
+        setNotice("小主机连不上，请检查局域网或远程连接");
       }
     });
   };
@@ -199,7 +203,10 @@ export function ButlerScreen() {
         <h2 className="mt-4 mb-2 text-[20px] font-bold text-m3-on-surface">近期提醒</h2>
 
         <div className="flex-1 overflow-y-auto space-y-2.5 pr-0.5">
-          {api.isBound && reminders.length === 0 && (
+          {api.isBound && !remindersLoaded && (
+            <p className="text-[14px] text-m3-on-surface-variant">正在拉取提醒…</p>
+          )}
+          {api.isBound && remindersLoaded && reminders.length === 0 && (
             <p className="text-[14px] text-m3-on-surface-variant">
               暂无待处理的提醒，发句话就能添加。
             </p>
@@ -307,6 +314,8 @@ export function ButlerScreen() {
                       setPendingId(null);
                       setNotice("已放弃这条提醒");
                       loadAll();
+                    } else if (data?.error === "unauthorized") {
+                      setNotice("登录已失效，请去「设置」重新绑定");
                     } else {
                       setNotice("取消草稿失败，请检查小主机连接");
                     }

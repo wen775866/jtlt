@@ -95,7 +95,7 @@ export class AuthStore {
 
   ensureInitialCode(): { code: string; expires: Date } | null {
     if (this.devices.size > 0) return null;
-    const fixed = process.env.PAIRING_CODE || null;
+    const fixed = process.env.PAIRING_CODE?.trim() || null;
     return this.newCode(null, INITIAL_CODE_TTL_MIN, fixed);
   }
 

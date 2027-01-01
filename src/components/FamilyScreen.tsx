@@ -22,6 +22,8 @@ export function FamilyScreen() {
       if (!error && data?.ok && arr) {
         setMembers(arr.map((m) => ({ id: m.id, name: m.user, role: m.role })));
         setMyId(data.me ?? 0);
+      } else if (!error && data?.error === "unauthorized") {
+        setNotice("登录已失效，请去「设置」重新绑定小主机");
       } else {
         setNotice("小主机连不上，家人名单拉不到。检查局域网或远程连接后重进本页。");
       }

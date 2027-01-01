@@ -42,6 +42,7 @@ export function WeChatInputBar({ onSendText, onSendVoice }: WeChatInputBarProps)
                 }
               }}
               onPointerLeave={() => setRecording(false)}
+              onPointerCancel={() => setRecording(false)}
               className={`h-12 flex-1 select-none rounded-lg text-[17px] font-semibold transition-colors ${
                 recording
                   ? "bg-m3-primary-container text-m3-on-primary-container"

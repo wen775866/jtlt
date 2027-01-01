@@ -219,6 +219,8 @@ function FamilyGroupScreen({
         loadedRef.current = true;
         setLoaded(true);
         setNotice((cur) => (cur === "小主机连不上，新消息暂时拉不到" ? null : cur));
+      } else if (!error && data?.error === "unauthorized") {
+        setNotice("登录已失效，请去「设置」重新绑定小主机");
       } else if (first) {
         setNotice("小主机连不上，消息拉不到，检查局域网或远程连接");
       } else {
