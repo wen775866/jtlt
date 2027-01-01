@@ -102,6 +102,7 @@ jobs:
       size: ${{ steps.apk.outputs.size }}
       sha256: ${{ steps.apk.outputs.sha256 }}
       signing_mode: ${{ steps.apk.outputs.signing_mode }}
+      cert_sha256: ${{ steps.apk.outputs.cert_sha256 }}
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -189,13 +190,37 @@ jobs:
           ALIGNED_APK="$RUNNER_TEMP/aligned.apk"
           trap 'rm -f "$KS_PATH" "$ALIGNED_APK"' EXIT
 
-          if [ -n "$KEYSTORE_BASE64" ] && [ -n "$KEYSTORE_PASSWORD" ] && [ -n "$KEY_ALIAS" ] && [ -n "$KEY_PASSWORD" ]; then
+          KEY_SET=0
+          MISSING_SECRETS=()
+          for var in KEYSTORE_BASE64 KEYSTORE_PASSWORD KEY_ALIAS KEY_PASSWORD; do
+            if [ -n "${!var}" ]; then
+              KEY_SET=$((KEY_SET + 1))
+            else
+              MISSING_SECRETS+=("$var")
+            fi
+          done
+
+          if [ "$KEY_SET" -eq 4 ]; then
             SIGNING_MODE="official"
             OUT_NAME="family-butler-v${VERSION_NAME}-release.apk"
-            printf '%s' "$KEYSTORE_BASE64" | tr -d '[:space:]' | base64 --decode > "$KS_PATH"
+            if ! printf '%s' "$KEYSTORE_BASE64" | tr -d '[:space:]' | base64 --decode > "$KS_PATH"; then
+              echo "::error::KEYSTORE_BASE64 解码失败，请确认粘贴的是完整的 base64 内容" >&2
+              exit 1
+            fi
+            if [ ! -s "$KS_PATH" ]; then
+              echo "::error::解码后的 keystore 文件为空，请检查 KEYSTORE_BASE64" >&2
+              exit 1
+            fi
             KS_PASS="$KEYSTORE_PASSWORD"
             ALIAS="$KEY_ALIAS"
             K_PASS="$KEY_PASSWORD"
+            if ! KS_PASS="$KS_PASS" keytool -list -keystore "$KS_PATH" -storepass:env KS_PASS -alias "$ALIAS" >/dev/null 2>&1; then
+              echo "::error::keystore 校验失败：请检查 KEYSTORE_PASSWORD 或 KEY_ALIAS 是否正确" >&2
+              exit 1
+            fi
+          elif [ "$KEY_SET" -gt 0 ]; then
+            echo "::error::检测到固定签名配置不完整，缺少 Secrets: ${MISSING_SECRETS[*]}" >&2
+            exit 1
           else
             SIGNING_MODE="temp"
             OUT_NAME="family-butler-v${VERSION_NAME}-release-temp-signed.apk"
@@ -204,15 +229,15 @@ jobs:
             K_PASS="$KS_PASS"
             ALIAS="temp-release"
             rm -f "$KS_PATH"
-            keytool -genkeypair -v \
+            KS_PASS="$KS_PASS" K_PASS="$K_PASS" keytool -genkeypair -v \
               -keystore "$KS_PATH" \
               -storetype PKCS12 \
               -alias "$ALIAS" \
               -keyalg RSA \
               -keysize 2048 \
               -validity 365 \
-              -storepass "$KS_PASS" \
-              -keypass "$K_PASS" \
+              -storepass:env KS_PASS \
+              -keypass:env K_PASS \
               -dname "CN=FamilyButler Temp, O=jtlt, C=CN"
           fi
 
@@ -224,7 +249,10 @@ jobs:
             --key-pass env:K_PASS \
             --out "dist/${OUT_NAME}" \
             "$ALIGNED_APK"
-          "$BUILD_TOOLS/apksigner" verify "dist/${OUT_NAME}"
+          CERT_INFO="$("$BUILD_TOOLS/apksigner" verify --print-certs "dist/${OUT_NAME}")"
+          echo "$CERT_INFO"
+          CERT_SHA256="$(printf '%s\n' "$CERT_INFO" | sed -n 's/^Signer #1 certificate SHA-256 digest: //p' | head -n 1 || true)"
+          CERT_SHA256="${CERT_SHA256:-见构建日志}"
 
           (cd dist && sha256sum "${OUT_NAME}" > "${OUT_NAME}.sha256")
           SIZE="$(du -h "dist/${OUT_NAME}" | cut -f1)"
@@ -236,15 +264,17 @@ jobs:
             echo "size=${SIZE}"
             echo "sha256=${SHA256}"
             echo "signing_mode=${SIGNING_MODE}"
+            echo "cert_sha256=${CERT_SHA256}"
           } >> "$GITHUB_OUTPUT"
           {
             echo "### Android Release APK 构建成功"
             echo ""
             echo "- 文件名: \`${OUT_NAME}\`"
             echo "- 签名方式: \`${SIGNING_MODE}\`"
+            echo "- 证书 SHA-256: \`${CERT_SHA256}\`"
             echo "- 版本: \`${VERSION_NAME}\` (code \`${VERSION_CODE}\`)"
             echo "- 大小: \`${SIZE}\`"
-            echo "- SHA-256: \`${SHA256}\`"
+            echo "- 文件 SHA-256: \`${SHA256}\`"
             echo "- 提交: \`${FULL_SHA:0:7}\` (\`${REF_NAME}\`)"
           } >> "$GITHUB_STEP_SUMMARY"
 
@@ -293,6 +323,7 @@ jobs:
           APK_SIZE: ${{ needs.build-apk.outputs.size }}
           APK_SHA256: ${{ needs.build-apk.outputs.sha256 }}
           SIGNING_MODE: ${{ needs.build-apk.outputs.signing_mode }}
+          CERT_SHA256: ${{ needs.build-apk.outputs.cert_sha256 }}
         run: |
           set -euo pipefail
           BUILD_TIME="$(date -u '+%Y-%m-%d %H:%M UTC')"
@@ -300,7 +331,7 @@ jobs:
           SHORT_SHA="${FULL_SHA:0:7}"
 
           if [[ "$SIGNING_MODE" == "official" ]]; then
-            SIGN_NOTE="正式签名（GitHub Secrets Keystore）"
+            SIGN_NOTE="固定正式签名（GitHub Secrets Keystore，支持直接覆盖升级）"
             UPGRADE_NOTE=""
           else
             SIGN_NOTE="临时签名（未配置正式 Keystore 时自动生成）"
@@ -324,9 +355,10 @@ jobs:
           ### 安装包信息
           - 文件：\`${APK_NAME}\`
           - 签名：${SIGN_NOTE}
+          - 证书 SHA-256：\`${CERT_SHA256}\`
           - 版本：\`${VERSION_NAME}\` (versionCode \`${VERSION_CODE}\`)
           - 大小：\`${APK_SIZE}\`
-          - SHA-256：\`${APK_SHA256}\`
+          - 文件 SHA-256：\`${APK_SHA256}\`
           - 提交：\`${SHORT_SHA}\`
           - 构建时间：${BUILD_TIME}
           - 构建日志：[Actions #${RUN_ID}](${RUN_URL})
