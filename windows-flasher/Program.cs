@@ -1,4 +1,3 @@
-using System.Diagnostics;
 using System.Runtime.InteropServices;
 using System.Security.Cryptography;
 using Microsoft.Win32.SafeHandles;
@@ -7,9 +6,9 @@ namespace JtltFlasher;
 
 /// <summary>
 /// 家庭 AI 管家 · Linux 启动盘制作工具。
-/// 只做一件事：把 Linux ISO 原始写入可移动 U 盘。
-/// 不自动分区、不改 BIOS、不关 Secure Boot，双系统安装由用户在
-/// Debian 安装程序里手动选择空闲分区完成。
+/// 两个页签：双系统分区向导（只读检测+引导，不自动分区）；
+/// 制作启动盘（把 Linux ISO 原始写入可移动 U 盘）。
+/// 不自动分区、不改 BIOS、不关 Secure Boot。
 /// </summary>
 internal static class Program
 {
@@ -38,13 +37,21 @@ internal sealed class MainForm : Form
 
     public MainForm()
     {
-        Text = "家庭 AI 管家 · Linux 启动盘制作";
-        Width = 600;
-        Height = 620;
+        Text = "家庭 AI 管家 · 双系统分区向导 + Linux 启动盘制作";
+        Width = 640;
+        Height = 720;
         FormBorderStyle = FormBorderStyle.FixedSingle;
         MaximizeBox = false;
         StartPosition = FormStartPosition.CenterScreen;
         Font = new Font("Microsoft YaHei UI", 10F);
+
+        var tabs = new TabControl { Dock = DockStyle.Fill };
+        var wizardTab = new TabPage("① 双系统分区向导");
+        wizardTab.Controls.Add(new PartitionWizardPanel());
+        var flashTab = new TabPage("② 制作启动盘");
+        tabs.TabPages.Add(wizardTab);
+        tabs.TabPages.Add(flashTab);
+        Controls.Add(tabs);
 
         var layout = new FlowLayoutPanel
         {
@@ -52,8 +59,9 @@ internal sealed class MainForm : Form
             FlowDirection = FlowDirection.TopDown,
             Padding = new Padding(18),
             WrapContents = false,
+            AutoScroll = true,
         };
-        Controls.Add(layout);
+        flashTab.Controls.Add(layout);
 
         layout.Controls.Add(new Label { Text = "第 1 步：选择 U 盘（只列出可移动 USB 磁盘，系统盘和固定硬盘不会出现）", AutoSize = true });
         var diskRow = new FlowLayoutPanel { AutoSize = true };
@@ -85,9 +93,9 @@ internal sealed class MainForm : Form
             ForeColor = Color.DarkRed,
             Text =
                 "⚠ 写入会清空所选 U 盘的全部数据，无法恢复。\n" +
-                "⚠ 装双系统前：备份重要文件；保存 BitLocker 恢复密钥；\n" +
-                "   在 Windows 里关闭「快速启动」，并用磁盘管理压缩出\n" +
-                "   至少 30GB 未分配空间，安装时只选这块空闲空间。\n" +
+                "⚠ 装双系统前先去「① 双系统分区向导」页签：备份、保存\n" +
+                "   BitLocker 恢复密钥、关快速启动、压缩出至少 30GB\n" +
+                "   未分配空间，安装时只选这块空闲空间。\n" +
                 "⚠ 本工具不自动分区、不改 BIOS、不关 Secure Boot。",
         };
         layout.Controls.Add(warning);
@@ -103,8 +111,8 @@ internal sealed class MainForm : Form
             Height = 110,
             Text =
                 "写完后：重启小主机，开机按 F12/F7/Del（各品牌不同）选 U 盘启动，\n" +
-                "进 Debian 安装程序，分区时选「使用最大的连续空闲空间」或手动\n" +
-                "只用预留的未分配空间，不要动 Windows 分区。装好进系统后运行\n" +
+                "进 Debian 安装程序，分区时选「向导 - 使用最大的连续空闲空间」，\n" +
+                "不要动 Windows/EFI/恢复分区。装好进系统后运行\n" +
                 "linux/install.sh 一条命令装后端，详见仓库 linux/README.md。",
         };
         layout.Controls.Add(guide);
@@ -125,6 +133,13 @@ internal sealed class MainForm : Form
 
     private async Task WriteAsync()
     {
+        if (!PartitionWizardPanel.AllConfirmed)
+        {
+            MessageBox.Show(
+                "安全检查清单还没全部确认，已拦截写入。\n\n先去「① 双系统分区向导」页签，逐项核对并勾选：\n备份、BitLocker 恢复密钥、关快速启动、接通电源、磁盘健康、分区红线等。\n全部确认后才能写入启动盘，防止装完进不了系统。",
+                "检查清单未完成", MessageBoxButtons.OK, MessageBoxIcon.Stop);
+            return;
+        }
         if (_diskBox.SelectedItem is not UsbDisk disk)
         {
             MessageBox.Show("先选择 U 盘。", "提示", MessageBoxButtons.OK, MessageBoxIcon.Warning);
@@ -179,7 +194,7 @@ internal sealed class MainForm : Form
             _status.Text = "写入完成。可以安全弹出 U 盘，再重启选 U 盘启动装双系统。";
             MessageBox.Show(
                 "启动盘制作完成。\n\n重启小主机，按启动菜单键（F12/F7/Del）选 U 盘启动。\n" +
-                "装系统时只用预留的未分配空间，不要动 Windows 分区。",
+                "装系统时选「向导 - 使用最大的连续空闲空间」，不要动 Windows 分区。",
                 "完成", MessageBoxButtons.OK, MessageBoxIcon.Information);
         }
         catch (Exception ex)
@@ -263,7 +278,7 @@ internal static class DiskIo
         foreach (var drive in DriveInfo.GetDrives())
         {
             if (drive.DriveType != DriveType.Removable) continue;
-            var letter = drive.Name.TrimEnd('\\'); // 如 E:
+            var letter = drive.Name.TrimEnd('\\');
             var number = GetDiskNumber(letter);
             if (number < 0) continue;
             long size = 0;
@@ -275,7 +290,6 @@ internal static class DiskIo
             if (size > entry.Size) entry.Size = size;
             byDisk[number] = entry;
         }
-        // 未格式化的 U 盘没有盘符时补扫物理磁盘大小，避免漏列已选中的盘
         var result = new List<UsbDisk>();
         foreach (var (number, entry) in byDisk.OrderBy(kv => kv.Key))
         {
@@ -328,7 +342,6 @@ internal static class DiskIo
     /// <summary>锁定并卸载目标磁盘的卷后，原始写入 ISO。</summary>
     public static void WriteIsoToDisk(string isoPath, int diskNumber, IProgress<int> progress)
     {
-        // 先锁定/卸载该磁盘上的所有卷，避免 Windows 占用导致写入失败或写坏
         var volumeHandles = new List<SafeFileHandle>();
         try
         {
@@ -359,7 +372,6 @@ internal static class DiskIo
             var lastPct = -1;
             while ((read = isoStream.Read(buffer, 0, buffer.Length)) > 0)
             {
-                // 物理磁盘要求按扇区对齐写入，最后一块补零到 512 字节
                 var toWrite = read;
                 if (toWrite % 512 != 0)
                 {
