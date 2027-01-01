@@ -1,0 +1,52 @@
+name: Build Windows Flasher EXE
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "windows-flasher/**"
+      - ".github/workflows/build-flasher.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-exe:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: "8.0.x"
+
+      - name: Publish single-file EXE
+        shell: pwsh
+        run: |
+          dotnet publish windows-flasher/JtltFlasher.csproj `
+            -c Release -r win-x64 --self-contained true `
+            -p:PublishSingleFile=true `
+            -p:IncludeNativeLibrariesForSelfExtract=true `
+            -o publish
+          Get-ChildItem publish
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: jtlt-flasher-exe
+          path: publish/jtlt-flasher.exe
+
+      - name: Publish to flasher-latest release
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $notes = "家庭 AI 管家 Linux 启动盘制作工具。只列可移动 U 盘，写入前多重确认。双系统流程见仓库 linux/README.md。构建提交 $env:GITHUB_SHA"
+          gh release view flasher-latest 2>$null
+          if ($LASTEXITCODE -ne 0) {
+            gh release create flasher-latest publish/jtlt-flasher.exe --title "Linux 启动盘制作工具 (EXE)" --notes $notes
+          } else {
+            gh release upload flasher-latest publish/jtlt-flasher.exe --clobber
+            gh release edit flasher-latest --notes $notes
+          }
