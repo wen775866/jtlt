@@ -39,7 +39,7 @@ jobs:
           python3 test_install.py
 
   build-apk:
-    name: Build Android Debug APK
+    name: Build Android Release APK
     runs-on: ubuntu-latest
     timeout-minutes: 30
     outputs:
@@ -48,6 +48,7 @@ jobs:
       version_code: ${{ steps.apk.outputs.version_code }}
       size: ${{ steps.apk.outputs.size }}
       sha256: ${{ steps.apk.outputs.sha256 }}
+      signing_mode: ${{ steps.apk.outputs.signing_mode }}
     defaults:
       run:
         working-directory: android
@@ -78,25 +79,84 @@ jobs:
           fi
           echo "ANDROID_HOME=$SDK_ROOT" >> "$GITHUB_ENV"
 
-      - name: Build debug APK
-        run: gradle :app:assembleDebug --no-daemon --stacktrace
+      - name: Build release APK
+        run: gradle :app:assembleRelease --no-daemon --stacktrace
 
-      - name: Prepare APK and checksum
+      - name: Sign APK, prepare release asset and checksum
         id: apk
         shell: bash
         env:
           REF_NAME: ${{ github.ref_name }}
           FULL_SHA: ${{ github.sha }}
+          KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
+          KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
+          KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
         run: |
-          SRC="app/build/outputs/apk/debug/app-debug.apk"
-          test -f "$SRC"
+          set -euo pipefail
+          UNSIGNED_SRC="app/build/outputs/apk/release/app-release-unsigned.apk"
+          SIGNED_SRC="app/build/outputs/apk/release/app-release.apk"
+          if [ -f "$UNSIGNED_SRC" ]; then
+            RAW_APK="$UNSIGNED_SRC"
+          elif [ -f "$SIGNED_SRC" ]; then
+            RAW_APK="$SIGNED_SRC"
+          else
+            echo "未找到 Release APK 构建产物" >&2
+            exit 1
+          fi
+
           VERSION_NAME="$(sed -n 's/.*versionName = "\([^"]*\)".*/\1/p' app/build.gradle.kts | head -n 1)"
           VERSION_CODE="$(sed -n 's/.*versionCode = \([0-9]*\).*/\1/p' app/build.gradle.kts | head -n 1)"
           VERSION_NAME="${VERSION_NAME:-0.0.0}"
           VERSION_CODE="${VERSION_CODE:-0}"
+
+          BUILD_TOOLS="$ANDROID_HOME/build-tools/35.0.0"
+          if [ ! -x "$BUILD_TOOLS/apksigner" ]; then
+            BUILD_TOOLS="$(find "$ANDROID_HOME/build-tools" -maxdepth 1 -mindepth 1 -type d | sort -V | tail -n 1)"
+          fi
+
           mkdir -p dist
-          OUT_NAME="family-butler-v${VERSION_NAME}-debug.apk"
-          cp "$SRC" "dist/${OUT_NAME}"
+          KS_PATH="$RUNNER_TEMP/release-signing.jks"
+          ALIGNED_APK="$RUNNER_TEMP/aligned.apk"
+
+          if [ -n "$KEYSTORE_BASE64" ] && [ -n "$KEYSTORE_PASSWORD" ] && [ -n "$KEY_ALIAS" ] && [ -n "$KEY_PASSWORD" ]; then
+            SIGNING_MODE="official"
+            OUT_NAME="family-butler-v${VERSION_NAME}-release.apk"
+            printf '%s' "$KEYSTORE_BASE64" | base64 --decode > "$KS_PATH"
+            KS_PASS="$KEYSTORE_PASSWORD"
+            ALIAS="$KEY_ALIAS"
+            K_PASS="$KEY_PASSWORD"
+          else
+            SIGNING_MODE="temp"
+            OUT_NAME="family-butler-v${VERSION_NAME}-release-temp-signed.apk"
+            KS_PASS="$(openssl rand -hex 16)"
+            echo "::add-mask::$KS_PASS"
+            K_PASS="$KS_PASS"
+            ALIAS="temp-release"
+            rm -f "$KS_PATH"
+            keytool -genkeypair -v \
+              -keystore "$KS_PATH" \
+              -storetype PKCS12 \
+              -alias "$ALIAS" \
+              -keyalg RSA \
+              -keysize 2048 \
+              -validity 365 \
+              -storepass "$KS_PASS" \
+              -keypass "$K_PASS" \
+              -dname "CN=FamilyButler Temp, O=jtlt, C=CN"
+          fi
+
+          "$BUILD_TOOLS/zipalign" -f -p 4 "$RAW_APK" "$ALIGNED_APK"
+          "$BUILD_TOOLS/apksigner" sign \
+            --ks "$KS_PATH" \
+            --ks-pass "pass:$KS_PASS" \
+            --ks-key-alias "$ALIAS" \
+            --key-pass "pass:$K_PASS" \
+            --out "dist/${OUT_NAME}" \
+            "$ALIGNED_APK"
+          "$BUILD_TOOLS/apksigner" verify "dist/${OUT_NAME}"
+          rm -f "$KS_PATH" "$ALIGNED_APK"
+
           (cd dist && sha256sum "${OUT_NAME}" > "${OUT_NAME}.sha256")
           SIZE="$(du -h "dist/${OUT_NAME}" | cut -f1)"
           SHA256="$(cut -d' ' -f1 "dist/${OUT_NAME}.sha256")"
@@ -106,11 +166,13 @@ jobs:
             echo "version_code=${VERSION_CODE}"
             echo "size=${SIZE}"
             echo "sha256=${SHA256}"
+            echo "signing_mode=${SIGNING_MODE}"
           } >> "$GITHUB_OUTPUT"
           {
-            echo "### Android Debug APK 构建成功"
+            echo "### Android Release APK 构建成功"
             echo ""
             echo "- 文件名: \`${OUT_NAME}\`"
+            echo "- 签名方式: \`${SIGNING_MODE}\`"
             echo "- 版本: \`${VERSION_NAME}\` (code \`${VERSION_CODE}\`)"
             echo "- 大小: \`${SIZE}\`"
             echo "- SHA-256: \`${SHA256}\`"
@@ -120,7 +182,7 @@ jobs:
       - name: Upload APK artifact
         uses: actions/upload-artifact@v4
         with:
-          name: family-butler-debug-apk
+          name: family-butler-release-apk
           path: |
             android/dist/*.apk
             android/dist/*.sha256
@@ -142,7 +204,7 @@ jobs:
       - name: Download APK artifact
         uses: actions/download-artifact@v4
         with:
-          name: family-butler-debug-apk
+          name: family-butler-release-apk
           path: release-assets
 
       - name: Publish APK to GitHub Releases
@@ -159,27 +221,38 @@ jobs:
           VERSION_CODE: ${{ needs.build-apk.outputs.version_code }}
           APK_SIZE: ${{ needs.build-apk.outputs.size }}
           APK_SHA256: ${{ needs.build-apk.outputs.sha256 }}
+          SIGNING_MODE: ${{ needs.build-apk.outputs.signing_mode }}
         run: |
           set -euo pipefail
           BUILD_TIME="$(date -u '+%Y-%m-%d %H:%M UTC')"
           RUN_URL="https://github.com/${REPO}/actions/runs/${RUN_ID}"
           SHORT_SHA="${FULL_SHA:0:7}"
 
+          if [[ "$SIGNING_MODE" == "official" ]]; then
+            SIGN_NOTE="正式签名（GitHub Secrets Keystore）"
+            UPGRADE_NOTE=""
+          else
+            SIGN_NOTE="临时签名（未配置正式 Keystore 时自动生成）"
+            UPGRADE_NOTE=$'\n> 提示：当前为临时签名包，每次重新构建的证书不同；覆盖安装新版前请先卸载手机上的旧版。'
+          fi
+
           if [[ "$GITHUB_REF" == refs/tags/v* ]]; then
             TAG_NAME="$REF_NAME"
             TITLE="家庭 AI 管家 ${TAG_NAME}"
-            INTRO="正式版本构建（\`${TAG_NAME}\`），后端测试与 Android APK 构建均已通过。"
+            INTRO="Release 构建（\`${TAG_NAME}\`），后端测试与 Android Release APK 构建均已通过。"
           else
-            TAG_NAME="latest-debug"
-            TITLE="家庭 AI 管家 · 最新测试包（v${VERSION_NAME}）"
-            INTRO="由 \`main\` 分支自动构建并滚动更新的最新版（\`${SHORT_SHA}\`），后端测试与 Android APK 构建均已通过。"
+            TAG_NAME="latest-release"
+            TITLE="家庭 AI 管家 · 最新 Release 包（v${VERSION_NAME}）"
+            INTRO="由 \`main\` 分支自动构建并滚动更新的 Release 包（\`${SHORT_SHA}\`），后端测试与 Android Release APK 构建均已通过。"
           fi
 
           cat > release-notes.md <<EOF
           ${INTRO}
+          ${UPGRADE_NOTE}
 
           ### 安装包信息
           - 文件：\`${APK_NAME}\`
+          - 签名：${SIGN_NOTE}
           - 版本：\`${VERSION_NAME}\` (versionCode \`${VERSION_CODE}\`)
           - 大小：\`${APK_SIZE}\`
           - SHA-256：\`${APK_SHA256}\`
@@ -195,8 +268,7 @@ jobs:
 
           if gh release view "$TAG_NAME" -R "$REPO" >/dev/null 2>&1; then
             echo "Updating existing release: ${TAG_NAME}"
-            # 对于滚动测试包，同步更新 tag 指向本次构建的提交，并清理旧版本 APK 资产
-            if [[ "$TAG_NAME" == "latest-debug" ]]; then
+            if [[ "$TAG_NAME" == "latest-release" ]]; then
               gh api -X PATCH "repos/${REPO}/git/refs/tags/${TAG_NAME}" -f sha="$FULL_SHA" -F force=true >/dev/null
               OLD_ASSETS="$(gh release view "$TAG_NAME" -R "$REPO" --json assets --jq '.assets[].name')"
               while IFS= read -r asset; do
@@ -205,7 +277,6 @@ jobs:
                 fi
               done <<< "$OLD_ASSETS"
             fi
-            # 设为正式可见的 Latest Release，避免 GitHub Releases 侧栏与 /releases/latest 隐藏预发布
             gh release edit "$TAG_NAME" -R "$REPO" \
               --title "$TITLE" \
               --notes-file release-notes.md \
@@ -222,7 +293,7 @@ jobs:
               --notes-file release-notes.md
               --latest
             )
-            if [[ "$TAG_NAME" != "latest-debug" ]]; then
+            if [[ "$TAG_NAME" != "latest-release" ]]; then
               CREATE_ARGS+=(--generate-notes)
             fi
             gh "${CREATE_ARGS[@]}"
@@ -234,6 +305,7 @@ jobs:
             echo ""
             echo "- 标签: \`${TAG_NAME}\`"
             echo "- 标题: ${TITLE}"
+            echo "- 签名模式: \`${SIGNING_MODE}\`"
             echo "- 下载页面: [${RELEASE_URL}](${RELEASE_URL})"
             echo "- 文件: \`${APK_NAME}\` (\`${APK_SIZE}\`)"
           } >> "$GITHUB_STEP_SUMMARY"
