@@ -46,7 +46,7 @@ cd android
 gradle :app:assembleDebug
 ```
 
-推送到 `main`（或手动触发）后，根目录的 `.github/workflows/build-apk.yml` 会自动跑后端测试、构建带版本号的 debug APK 与 SHA-256 校验文件并上传为 Artifact，同时滚动发布到 `latest-debug` 预发布 Release 便于直接下载安装；推送 `v*` 标签且测试/构建全过时会自动发布正式 GitHub Release。更多说明见 [android/README.md](android/README.md)。
+推送到 `main`（或手动触发）后，根目录的 `.github/workflows/build-apk.yml` 会自动跑后端测试、构建带版本号的 debug APK 与 SHA-256 校验文件并上传为 Artifact，同时滚动发布到 `latest-debug` Release（设为 `Latest`，可在仓库 Releases 侧栏直接下载安装）；推送 `v*` 标签且测试/构建全过时会自动发布对应版本号的正式 GitHub Release。更多说明见 [android/README.md](android/README.md)。
 
 ## 主要功能
 

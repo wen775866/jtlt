@@ -129,7 +129,7 @@ jobs:
 
   release-apk:
     name: Publish GitHub Release
-    # 正式发布：推送 v* 标签；滚动测试包：main 分支推送或手动触发
+    # 正式发布：推送 v* 标签；滚动最新版：main 分支推送或手动触发
     if: >-
       (startsWith(github.ref, 'refs/tags/v')) ||
       (github.ref == 'refs/heads/main' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch'))
@@ -167,14 +167,12 @@ jobs:
 
           if [[ "$GITHUB_REF" == refs/tags/v* ]]; then
             TAG_NAME="$REF_NAME"
-            IS_PRERELEASE="false"
             TITLE="家庭 AI 管家 ${TAG_NAME}"
             INTRO="正式版本构建（\`${TAG_NAME}\`），后端测试与 Android APK 构建均已通过。"
           else
             TAG_NAME="latest-debug"
-            IS_PRERELEASE="true"
             TITLE="家庭 AI 管家 · 最新测试包（v${VERSION_NAME}）"
-            INTRO="由 \`main\` 分支自动构建并滚动更新的测试包（\`${SHORT_SHA}\`），后端测试与 Android APK 构建均已通过。"
+            INTRO="由 \`main\` 分支自动构建并滚动更新的最新版（\`${SHORT_SHA}\`），后端测试与 Android APK 构建均已通过。"
           fi
 
           cat > release-notes.md <<EOF
@@ -207,14 +205,12 @@ jobs:
                 fi
               done <<< "$OLD_ASSETS"
             fi
-            PRERELEASE_FLAG="--prerelease=false"
-            if [[ "$IS_PRERELEASE" == "true" ]]; then
-              PRERELEASE_FLAG="--prerelease"
-            fi
+            # 设为正式可见的 Latest Release，避免 GitHub Releases 侧栏与 /releases/latest 隐藏预发布
             gh release edit "$TAG_NAME" -R "$REPO" \
               --title "$TITLE" \
               --notes-file release-notes.md \
-              "$PRERELEASE_FLAG"
+              --prerelease=false \
+              --latest
             gh release upload "$TAG_NAME" release-assets/* -R "$REPO" --clobber
           else
             echo "Creating new release: ${TAG_NAME}"
@@ -224,10 +220,9 @@ jobs:
               --target "$FULL_SHA"
               --title "$TITLE"
               --notes-file release-notes.md
+              --latest
             )
-            if [[ "$IS_PRERELEASE" == "true" ]]; then
-              CREATE_ARGS+=(--prerelease)
-            else
+            if [[ "$TAG_NAME" != "latest-debug" ]]; then
               CREATE_ARGS+=(--generate-notes)
             fi
             gh "${CREATE_ARGS[@]}"
