@@ -887,6 +887,8 @@ fun ButlerScreen(modifier: Modifier = Modifier) {
                                                         loadAll()
                                                     } else if (json?.optString("error") == "unauthorized") {
                                                         notice = "登录已失效，请去「设置」重新绑定"
+                                                    } else if (json?.optString("error") == "forbidden") {
+                                                        notice = "只能操作自己创建或发给自己的提醒"
                                                     } else {
                                                         notice = "确认失败，请检查小主机连接"
                                                     }
@@ -912,6 +914,8 @@ fun ButlerScreen(modifier: Modifier = Modifier) {
                                                         loadAll()
                                                     } else if (json?.optString("error") == "unauthorized") {
                                                         notice = "登录已失效，请去「设置」重新绑定"
+                                                    } else if (json?.optString("error") == "forbidden") {
+                                                        notice = "只能操作自己创建或发给自己的提醒"
                                                     } else {
                                                         notice = "推迟失败，请检查小主机连接"
                                                     }
@@ -936,6 +940,8 @@ fun ButlerScreen(modifier: Modifier = Modifier) {
                                                         loadAll()
                                                     } else if (json?.optString("error") == "unauthorized") {
                                                         notice = "登录已失效，请去「设置」重新绑定"
+                                                    } else if (json?.optString("error") == "forbidden") {
+                                                        notice = "只能操作自己创建或发给自己的提醒"
                                                     } else {
                                                         notice = "操作失败，请检查小主机连接"
                                                     }
@@ -961,6 +967,8 @@ fun ButlerScreen(modifier: Modifier = Modifier) {
                                                     loadAll()
                                                 } else if (json?.optString("error") == "unauthorized") {
                                                     notice = "登录已失效，请去「设置」重新绑定"
+                                                } else if (json?.optString("error") == "forbidden") {
+                                                    notice = "只能操作自己创建或发给自己的提醒"
                                                 } else {
                                                     notice = "取消失败，请检查小主机连接"
                                                 }
@@ -1377,7 +1385,7 @@ private fun BindingCard(onBindingChanged: (Boolean, String) -> Unit = { _, _ -> 
                 ) { Text("解除绑定") }
             } else {
                 Text(
-                    "地址填小主机的局域网 IP 和端口，如 192.168.1.10:8765；" +
+                    "地址填小主机的局域网 IP 和端口，如 192.168.1.10:3000；" +
                         "配对码看小主机启动时屏幕/控制台打印的 6 位数字，" +
                         "或让管理员在他的设置里生成。",
                     color = MaterialTheme.colorScheme.onSurfaceVariant
@@ -1386,7 +1394,7 @@ private fun BindingCard(onBindingChanged: (Boolean, String) -> Unit = { _, _ -> 
                     value = address,
                     onValueChange = { address = it },
                     modifier = Modifier.fillMaxWidth(),
-                    placeholder = { Text("小主机地址，如 192.168.1.10:8765") },
+                    placeholder = { Text("小主机地址，如 192.168.1.10:3000") },
                     singleLine = true,
                     keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Uri)
                 )

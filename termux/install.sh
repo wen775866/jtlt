@@ -16,18 +16,22 @@ echo "== 1/4 安装 Node.js 和工具（第一次比较慢）=="
 pkg update -y
 pkg install -y nodejs-lts git curl || pkg install -y nodejs git curl
 node --version
+node -e 'const [M,m]=process.versions.node.split(".").map(Number); if (M<22||(M===22&&m<18)) { console.error("需要 Node.js 22.18 及以上，当前版本:", process.versions.node); process.exit(1); }'
 
 echo "== 2/4 安装后端依赖（只有 express，纯 JS 无需编译）=="
 npm install --omit=dev
 
 echo "== 3/4 准备数据目录和启动脚本 =="
 mkdir -p "$DATA_DIR" "$HOME/.termux/boot"
+APP_DIR_Q="$(printf '%q' "$APP_DIR")"
+DATA_DIR_Q="$(printf '%q' "$DATA_DIR")"
+PORT_Q="$(printf '%q' "$PORT")"
 cat > "$HOME/.termux/boot/jtlt.sh" <<EOF
 #!/data/data/com.termux/files/usr/bin/bash
 # Termux:Boot 开机自启（需另外安装 Termux:Boot 并打开一次）
 termux-wake-lock 2>/dev/null || true
-cd "$APP_DIR"
-DATA_DIR="$DATA_DIR" PORT="$PORT" bash termux/start.sh >> "$DATA_DIR/server.log" 2>&1 &
+cd $APP_DIR_Q
+DATA_DIR=$DATA_DIR_Q PORT=$PORT_Q bash termux/start.sh >> $DATA_DIR_Q/server.log 2>&1 &
 EOF
 chmod +x "$HOME/.termux/boot/jtlt.sh"
 

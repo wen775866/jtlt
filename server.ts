@@ -680,7 +680,9 @@ async function startServer() {
   const hasDist = fs.existsSync(path.join(distPath, "index.html"));
   // 生产模式（小主机/Termux）不依赖 vite 等 devDependency：
   // 有 dist 就托管网页前端，没有就只跑 API（APK 直连即可）。
-  const isProd = process.env.NODE_ENV === "production" || hasDist;
+  const isProd =
+    process.env.NODE_ENV === "production" ||
+    (hasDist && process.env.npm_lifecycle_event !== "dev");
 
   if (isProd) {
     if (hasDist) {

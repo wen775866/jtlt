@@ -182,15 +182,19 @@ export class ReminderStore {
   dueForDevice(deviceId: number, nowDate?: Date): ReminderRecord[] {
     const nowIso = nowLocalIso(nowDate ?? new Date());
     const due: ReminderRecord[] = [];
+    let dirty = false;
     for (const r of this.items.values()) {
       if (r.status !== "confirmed" && r.status !== "triggered") continue;
       if (r.trigger_at > nowIso) continue;
       const key = `${r.id}:${deviceId}:${r.trigger_at}`;
       if (this.deliveries.has(key)) continue;
-      if (r.status === "confirmed") r.status = "triggered";
+      if (r.status === "confirmed") {
+        r.status = "triggered";
+        dirty = true;
+      }
       due.push({ ...r, status: "triggered" });
     }
-    if (due.length > 0) this.changed();
+    if (dirty) this.changed();
     due.sort((a, b) => a.trigger_at.localeCompare(b.trigger_at));
     return due;
   }

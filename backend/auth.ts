@@ -112,26 +112,35 @@ export class AuthStore {
     fixedCode?: string | null,
   ): { code: string; expires: Date } {
     const usedIso = nowLocalIso();
-    for (const c of this.codes) {
-      if (c.used_at === null) c.used_at = usedIso;
-    }
+    const nowMs = Date.now();
     const code = fixedCode || String(crypto.randomInt(0, 1_000_000)).padStart(6, "0");
-    const expires = new Date(Date.now() + ttlMin * 60_000);
-    this.codes.push({
-      id: this.nextCodeId++,
-      code_hash: sha256(code),
-      created_by: createdBy,
-      created_at: usedIso,
-      expires_at: expires.getTime(),
-      used_at: null,
-    });
+    const expires = new Date(nowMs + ttlMin * 60_000);
+    // 生成新配对码时旧码立即作废，只保留当前有效码，避免 state.json 无限膨胀
+    this.codes = [
+      {
+        id: this.nextCodeId++,
+        code_hash: sha256(code),
+        created_by: createdBy,
+        created_at: usedIso,
+        expires_at: expires.getTime(),
+        used_at: null,
+      },
+    ];
     this.changed();
     return { code, expires };
   }
 
   ensureInitialCode(): { code: string; expires: Date } | null {
     if (this.devices.size > 0) return null;
-    const fixed = process.env.PAIRING_CODE?.trim() || null;
+    const rawFixed = process.env.PAIRING_CODE?.trim() || "";
+    let fixed: string | null = null;
+    if (rawFixed) {
+      if (/^\d{6}$/.test(rawFixed)) {
+        fixed = rawFixed;
+      } else {
+        console.warn("[auth] PAIRING_CODE 必须是 6 位数字，已忽略并改为随机生成");
+      }
+    }
     return this.newCode(null, INITIAL_CODE_TTL_MIN, fixed);
   }
 

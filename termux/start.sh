@@ -7,6 +7,7 @@ export PORT="${PORT:-3000}"
 export DATA_DIR="${DATA_DIR:-$HOME/jtlt-data}"
 mkdir -p "$DATA_DIR"
 termux-wake-lock 2>/dev/null || true
+node -e 'const [M,m]=process.versions.node.split(".").map(Number); if (M<22||(M===22&&m<18)) { console.error("需要 Node.js 22.18 及以上，当前版本:", process.versions.node); process.exit(1); }'
 echo "启动家庭AI管家后端，端口 $PORT，数据目录 $DATA_DIR"
 echo "停止：在本窗口按 Ctrl+C"
 exec node server.ts

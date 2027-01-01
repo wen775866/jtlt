@@ -37,4 +37,6 @@ android/keystore.properties
 
 # Backend runtime data (pairing tokens, reminders, chat)
 data/
+state.json.tmp-*
+*.corrupt-*
 *.local

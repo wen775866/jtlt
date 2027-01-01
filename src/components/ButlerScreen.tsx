@@ -179,6 +179,8 @@ export function ButlerScreen() {
       loadAll();
     } else if (res.data?.error === "unauthorized") {
       setNotice("登录已失效，请去「设置」重新绑定");
+    } else if (res.data?.error === "forbidden") {
+      setNotice("只能操作自己创建或发给自己的提醒");
     } else {
       const errMap = {
         confirm: "确认失败，请检查小主机连接",

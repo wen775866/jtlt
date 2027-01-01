@@ -50,12 +50,13 @@ jobs:
             npm install
           fi
 
-      - name: Type check & build
+      - name: Type check, build & backend smoke test
         if: steps.check.outputs.has_web == 'true'
         shell: bash
         run: |
           npm run lint
           npm run build
+          npm run test:backend
 
   server-tests:
     name: Server Tests
@@ -296,7 +297,7 @@ jobs:
       needs.build-apk.outputs.apk_name != '' &&
       ((startsWith(github.ref, 'refs/tags/v')) ||
       (github.ref == 'refs/heads/main' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch')))
-    needs: [server-tests, build-apk]
+    needs: [web-ci, server-tests, build-apk]
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:
