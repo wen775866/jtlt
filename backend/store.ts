@@ -1,8 +1,9 @@
-/** 内存存储：提醒、按设备投递队列与家庭群聊（替代原生 SQLite，兼容无原生编译环境）。 */
+/** 提醒、按设备投递队列与家庭群聊存储；状态可快照落盘（见 persist.ts），重启不丢。 */
 
 export interface ReminderRecord {
   id: number;
   creator: string;
+  creator_device_id?: number;
   target: string;
   matter: string;
   trigger_at: string;
@@ -31,10 +32,39 @@ function daysInMonth(year: number, monthIndex0: number): number {
   return new Date(year, monthIndex0 + 1, 0).getDate();
 }
 
+export interface ReminderSnapshot {
+  nextId: number;
+  items: ReminderRecord[];
+  deliveries: [string, string][];
+}
+
 export class ReminderStore {
+  private onChange?: () => void;
   private nextId = 1;
   private items = new Map<number, ReminderRecord>();
   private deliveries = new Map<string, string>(); // key: `${rid}:${deviceId}:${triggerAt}` -> acked_at
+
+  constructor(
+    snapshot?: ReminderSnapshot | null,
+    onChange?: () => void,
+  ) {
+    this.onChange = onChange;
+    if (snapshot) {
+      this.nextId = snapshot.nextId || 1;
+      for (const r of snapshot.items || []) this.items.set(r.id, r);
+      this.deliveries = new Map(snapshot.deliveries || []);
+    }
+  }
+
+  snapshot(): ReminderSnapshot {
+    return {
+      nextId: this.nextId,
+      items: Array.from(this.items.values()),
+      deliveries: Array.from(this.deliveries.entries()),
+    };
+  }
+
+  private changed(): void { this.onChange?.(); }
 
   create(
     creator: string,
@@ -43,11 +73,13 @@ export class ReminderStore {
     triggerAt: string,
     repeat: string | null = null,
     confirmed = false,
+    creatorDeviceId?: number,
   ): ReminderRecord {
     const id = this.nextId++;
     const rec: ReminderRecord = {
       id,
       creator,
+      creator_device_id: creatorDeviceId,
       target,
       matter,
       trigger_at: triggerAt,
@@ -56,6 +88,7 @@ export class ReminderStore {
       created_at: nowLocalIso(),
     };
     this.items.set(id, rec);
+    this.changed();
     return { ...rec };
   }
 
@@ -78,6 +111,7 @@ export class ReminderStore {
     if (!r) return null;
     if (r.status === "done" || r.status === "cancelled") return { ...r };
     r.status = "confirmed";
+    this.changed();
     return { ...r };
   }
 
@@ -85,6 +119,7 @@ export class ReminderStore {
     const r = this.items.get(rid);
     if (!r) return null;
     r.status = "cancelled";
+    this.changed();
     return { ...r };
   }
 
@@ -109,6 +144,7 @@ export class ReminderStore {
     }
     r.trigger_at = nextTrigger;
     r.status = "confirmed";
+    this.changed();
     return { ...r };
   }
 
@@ -118,6 +154,7 @@ export class ReminderStore {
     if (r.status === "done" || r.status === "cancelled") return { ...r };
     if (!r.repeat) {
       r.status = "done";
+      this.changed();
       return { ...r };
     }
     const t = new Date(r.trigger_at);
@@ -138,6 +175,7 @@ export class ReminderStore {
     }
     r.trigger_at = nowLocalIso(t);
     r.status = "confirmed";
+    this.changed();
     return { ...r };
   }
 
@@ -152,6 +190,7 @@ export class ReminderStore {
       if (r.status === "confirmed") r.status = "triggered";
       due.push({ ...r, status: "triggered" });
     }
+    if (due.length > 0) this.changed();
     due.sort((a, b) => a.trigger_at.localeCompare(b.trigger_at));
     return due;
   }
@@ -162,14 +201,38 @@ export class ReminderStore {
     const key = `${rid}:${deviceId}:${triggerAt ?? r.trigger_at}`;
     if (!this.deliveries.has(key)) {
       this.deliveries.set(key, nowLocalIso());
+      this.changed();
     }
     return { ...r };
   }
 }
 
+export interface ChatSnapshot {
+  nextId: number;
+  messages: ChatMessageRecord[];
+}
+
 export class ChatStore {
+  private onChange?: () => void;
   private nextId = 1;
   private messages: ChatMessageRecord[] = [];
+
+  constructor(
+    snapshot?: ChatSnapshot | null,
+    onChange?: () => void,
+  ) {
+    this.onChange = onChange;
+    if (snapshot) {
+      this.nextId = snapshot.nextId || 1;
+      this.messages = snapshot.messages || [];
+    }
+  }
+
+  snapshot(): ChatSnapshot {
+    return { nextId: this.nextId, messages: this.messages };
+  }
+
+  private changed(): void { this.onChange?.(); }
 
   send(deviceId: number, sender: string, text: string): ChatMessageRecord {
     const msg: ChatMessageRecord = {
@@ -180,6 +243,7 @@ export class ChatStore {
       created_at: nowLocalIso(),
     };
     this.messages.push(msg);
+    this.changed();
     return { ...msg };
   }
 
@@ -208,6 +272,7 @@ export class ChatStore {
     const msg = this.messages[idx];
     if (msg.device_id !== deviceId && !isAdmin) return [null, "forbidden"];
     this.messages.splice(idx, 1);
+    this.changed();
     return [{ ...msg }, null];
   }
 }

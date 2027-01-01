@@ -25,3 +25,16 @@ Thumbs.db
 # Local logs / runtime artifacts
 *.log
 *.pid
+
+# Node / frontend build
+node_modules/
+dist/
+
+# Secrets / local config (never commit real keys or passwords)
+.env
+keystore.properties
+android/keystore.properties
+
+# Backend runtime data (pairing tokens, reminders, chat)
+data/
+*.local

@@ -63,13 +63,48 @@ function toPublicDevice(d: DeviceRecord): PublicDevice {
   };
 }
 
+export interface AuthSnapshot {
+  nextDeviceId: number;
+  nextCodeId: number;
+  devices: DeviceRecord[];
+  codes: PairingCodeRecord[];
+  lockedUntilMs: number;
+}
+
 export class AuthStore {
+  private onChange?: () => void;
   private nextDeviceId = 1;
   private nextCodeId = 1;
   private devices = new Map<number, DeviceRecord>();
   private codes: PairingCodeRecord[] = [];
   private failures: number[] = [];
   private lockedUntilMs = 0;
+
+  constructor(
+    snapshot?: AuthSnapshot | null,
+    onChange?: () => void,
+  ) {
+    this.onChange = onChange;
+    if (snapshot) {
+      this.nextDeviceId = snapshot.nextDeviceId || 1;
+      this.nextCodeId = snapshot.nextCodeId || 1;
+      for (const d of snapshot.devices || []) this.devices.set(d.id, d);
+      this.codes = snapshot.codes || [];
+      this.lockedUntilMs = snapshot.lockedUntilMs || 0;
+    }
+  }
+
+  snapshot(): AuthSnapshot {
+    return {
+      nextDeviceId: this.nextDeviceId,
+      nextCodeId: this.nextCodeId,
+      devices: Array.from(this.devices.values()),
+      codes: this.codes,
+      lockedUntilMs: this.lockedUntilMs,
+    };
+  }
+
+  private changed(): void { this.onChange?.(); }
 
   private newCode(
     createdBy: number | null,
@@ -90,6 +125,7 @@ export class AuthStore {
       expires_at: expires.getTime(),
       used_at: null,
     });
+    this.changed();
     return { code, expires };
   }
 
@@ -124,6 +160,7 @@ export class AuthStore {
       if (this.failures.length >= MAX_PAIR_FAILURES) {
         this.lockedUntilMs = now + PAIR_LOCK_SECONDS * 1000;
         this.failures = [];
+        this.changed();
         return [null, "pairing_locked"];
       }
       return [null, "invalid_code"];
@@ -144,6 +181,7 @@ export class AuthStore {
       revoked_at: null,
     };
     this.devices.set(id, dev);
+    this.changed();
     return [token, toPublicDevice(dev)];
   }
 
@@ -197,6 +235,7 @@ export class AuthStore {
       return [null, "last_admin"];
     }
     d.role = role;
+    this.changed();
     return [toPublicDevice(d), null];
   }
 
@@ -207,6 +246,7 @@ export class AuthStore {
       return [null, "last_admin"];
     }
     d.revoked_at = nowLocalIso();
+    this.changed();
     return [toPublicDevice(d), null];
   }
 }

@@ -8,11 +8,14 @@ import type { NextFunction, Request, Response } from "express";
 import path from "node:path";
 import fs from "node:fs";
 import { fileURLToPath } from "node:url";
-import { createServer as createViteServer } from "vite";
+import os from "node:os";
 
 import { parseReminderText } from "./backend/parser.ts";
 import { ChatStore, ReminderStore } from "./backend/store.ts";
+import type { ChatSnapshot, ReminderSnapshot } from "./backend/store.ts";
 import { AuthStore } from "./backend/auth.ts";
+import type { AuthSnapshot } from "./backend/auth.ts";
+import { JsonStateFile } from "./backend/persist.ts";
 import { detectSystem, recommendServices } from "./backend/systemInfo.ts";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -41,9 +44,34 @@ const DELAY_KEYS: Record<string, number> = {
   days: 86400,
 };
 
-const reminderStore = new ReminderStore();
-const authStore = new AuthStore();
-const chatStore = new ChatStore();
+// 数据落盘：默认 <项目>/data/state.json，可用 DATA_DIR / DATA_FILE 改位置
+// （Termux 部署脚本把数据放在 ~/jtlt-data，更新代码不丢数据）。
+const DATA_FILE = process.env.DATA_FILE
+  ? path.resolve(process.env.DATA_FILE)
+  : path.join(
+      process.env.DATA_DIR ? path.resolve(process.env.DATA_DIR) : path.join(__dirname, "data"),
+      "state.json",
+    );
+const stateFile = new JsonStateFile(DATA_FILE);
+const savedState = stateFile.load();
+function saveState(): void {
+  try {
+    stateFile.save({
+      version: 1,
+      auth: authStore.snapshot(),
+      reminders: reminderStore.snapshot(),
+      chat: chatStore.snapshot(),
+    });
+  } catch (err) {
+    console.error("[persist] 保存数据失败:", err);
+  }
+}
+const reminderStore = new ReminderStore(
+  savedState.reminders as ReminderSnapshot | undefined,
+  saveState,
+);
+const authStore = new AuthStore(savedState.auth as AuthSnapshot | undefined, saveState);
+const chatStore = new ChatStore(savedState.chat as ChatSnapshot | undefined, saveState);
 
 type AuthedDevice = {
   id: number;
@@ -200,6 +228,11 @@ app.use((err: unknown, _req: Request, res: Response, next: NextFunction) => {
     }
   }
   next(err);
+});
+
+// 健康检查（免令牌，不含任何家庭数据）：部署脚本/家人排查连通性用
+app.get("/api/health", (_req, res) => {
+  res.json({ ok: true, service: "family-butler", port: PORT });
 });
 
 // 唯一免令牌接口：配对换令牌
@@ -471,6 +504,7 @@ app.post(
       trigger,
       repeat,
       confirmed,
+      device.id,
     );
     res.status(201).json({ ok: true, reminder: rem, need_confirm: !confirmed });
   }),
@@ -489,6 +523,26 @@ app.post(
     const rid = Number.parseInt(idRaw, 10);
     const action = String(req.params.action);
     const data = asBodyObj(req);
+
+    // 归属校验：确认/完成/取消/推迟只能操作自己创建或发给自己的提醒，管理员除外。
+    // ack 是本机投递确认，不在此列。
+    if (action !== "ack") {
+      const existing = reminderStore.get(rid);
+      if (existing && device.role !== "admin") {
+        const mine =
+          existing.creator_device_id === device.id ||
+          (existing.creator_device_id === undefined && existing.creator === device.user) ||
+          existing.target === device.user;
+        if (!mine) {
+          res.status(403).json({
+            ok: false,
+            error: "forbidden",
+            message: "只能操作自己创建或发给自己的提醒",
+          });
+          return;
+        }
+      }
+    }
 
     let rem = null;
     if (action === "ack") {
@@ -623,14 +677,27 @@ app.use("/api", (_req, res) => {
 
 async function startServer() {
   const distPath = path.join(__dirname, "dist");
-  const isProd = process.env.NODE_ENV === "production" && fs.existsSync(distPath);
+  const hasDist = fs.existsSync(path.join(distPath, "index.html"));
+  // 生产模式（小主机/Termux）不依赖 vite 等 devDependency：
+  // 有 dist 就托管网页前端，没有就只跑 API（APK 直连即可）。
+  const isProd = process.env.NODE_ENV === "production" || hasDist;
 
   if (isProd) {
-    app.use(express.static(distPath));
-    app.get("/{*splat}", (_req, res) => {
-      res.sendFile(path.join(distPath, "index.html"));
-    });
+    if (hasDist) {
+      app.use(express.static(distPath));
+      app.get("/{*splat}", (_req, res) => {
+        res.sendFile(path.join(distPath, "index.html"));
+      });
+    } else {
+      app.get("/", (_req, res) => {
+        res.type("text/plain; charset=utf-8").send(
+          "家庭AI管家后端运行中（API 模式）。请在 APK 设置里填本机局域网 IP 和端口绑定。",
+        );
+      });
+    }
   } else {
+    // 仅本地开发时动态加载 vite，生产环境没装 devDependency 也能启动
+    const { createServer: createViteServer } = await import("vite");
     const vite = await createViteServer({
       server: { middlewareMode: true },
       appType: "spa",
@@ -640,7 +707,14 @@ async function startServer() {
 
   const initial = authStore.ensureInitialCode();
   app.listen(PORT, "0.0.0.0", () => {
-    console.log(`家庭AI管家后端启动 http://0.0.0.0:${PORT}`);
+    console.log(`家庭AI管家后端启动，端口 ${PORT}，数据文件 ${DATA_FILE}`);
+    for (const addrs of Object.values(os.networkInterfaces())) {
+      for (const a of addrs || []) {
+        if (a.family === "IPv4" && !a.internal) {
+          console.log(`局域网地址 http://${a.address}:${PORT}（APK 设置里填 ${a.address}:${PORT}）`);
+        }
+      }
+    }
     if (initial) {
       const hh = String(initial.expires.getHours()).padStart(2, "0");
       const mm = String(initial.expires.getMinutes()).padStart(2, "0");

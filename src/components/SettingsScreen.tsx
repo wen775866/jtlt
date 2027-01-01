@@ -212,13 +212,13 @@ function BindingCard({
       ) : (
         <>
           <p className="text-[14px] text-m3-on-surface-variant">
-            地址填小主机的局域网 IP 和端口，如 192.168.1.10:8765；配对码看小主机启动时屏幕/控制台打印的 6 位数字，或让管理员在他的设置里生成。
+            地址填后端设备（小主机或闲置手机）的局域网 IP 和端口，如 192.168.1.10:3000；配对码看后端启动时屏幕/控制台打印的 6 位数字，或让管理员在他的设置里生成。
           </p>
           <input
             type="text"
             value={address}
             onChange={(e) => setAddress(e.target.value)}
-            placeholder="小主机地址，如 192.168.1.10:8765"
+            placeholder="后端地址，如 192.168.1.10:3000"
             className="h-11 w-full rounded-md border border-m3-outline bg-transparent px-3 text-[15px] text-m3-on-surface placeholder:text-m3-on-surface-variant focus:border-m3-primary focus:outline-none"
           />
           <input
