@@ -1,90 +1,101 @@
 import { useEffect, useRef, useState } from "react";
 import { ArrowLeft } from "lucide-react";
-import { chatTime, fromPrefs, loadPrefs } from "../api/butlerApi";
+import {
+  chatTime,
+  fromPrefs,
+  loadPrefs,
+  setReadCursor,
+  type ChatMessageRow,
+  type ConversationRow,
+} from "../api/butlerApi";
 import { InfoCard } from "./InfoCard";
 import { WeChatInputBar } from "./WeChatInputBar";
 
-interface Conversation {
+export interface OpenChatTarget {
+  key: string;
   name: string;
-  lastMessage: string;
-  time: string;
-  unread: number;
+  peerDeviceId: number | null;
 }
 
-interface ChatMsg {
-  id: number;
-  deviceId: number;
-  sender: string;
-  text: string;
-  createdAt: string;
-}
-
-export function ChatScreen() {
+export function ChatScreen({
+  bindingVersion = 0,
+  initialTarget = null,
+  onClearInitialTarget,
+}: {
+  bindingVersion?: number;
+  initialTarget?: OpenChatTarget | null;
+  onClearInitialTarget?: () => void;
+}) {
   const prefs = loadPrefs();
   const api = fromPrefs(prefs);
   const [query, setQuery] = useState("");
-  const [openName, setOpenName] = useState<string | null>(null);
-  const [familyPreview, setFamilyPreview] = useState("正在拉取…");
-  const [familyTime, setFamilyTime] = useState("");
+  const [openChat, setOpenChat] = useState<OpenChatTarget | null>(initialTarget);
+  const [conversations, setConversations] = useState<ConversationRow[]>([]);
+  const [listNotice, setListNotice] = useState<string | null>(null);
 
   useEffect(() => {
-    if (openName !== null || !api.isBound) return;
+    if (initialTarget) {
+      setOpenChat(initialTarget);
+      onClearInitialTarget?.();
+    }
+  }, [initialTarget, onClearInitialTarget]);
+
+  useEffect(() => {
+    if (openChat !== null || !api.isBound) return;
     let active = true;
-    api.chatMessages(null, 1).then(({ data, error }) => {
+    const loadList = async () => {
+      const { data, error } = await api.conversations();
       if (!active) return;
-      const arr = data?.messages;
-      if (!error && data?.error === "unauthorized") {
-        setFamilyPreview("登录已失效，请去「设置」重新绑定");
-        setFamilyTime("");
-      } else if (error || !arr) {
-        setFamilyPreview("小主机连不上，点开重试");
-      } else if (arr.length === 0) {
-        setFamilyPreview("暂无消息，点开聊聊");
-        setFamilyTime("");
+      if (!error && data?.ok && data.conversations) {
+        setConversations(data.conversations);
+        setListNotice(null);
+      } else if (!error && data?.error === "unauthorized") {
+        setListNotice("登录已失效，请去「设置」重新绑定小主机");
       } else {
-        const m = arr[arr.length - 1];
-        setFamilyPreview(`${m.sender}：${m.text}`);
-        setFamilyTime(chatTime(m.created_at));
+        setListNotice("小主机连不上，点开重试");
       }
-    });
+    };
+    void loadList();
+    const timer = setInterval(() => void loadList(), 5000);
     return () => {
       active = false;
+      clearInterval(timer);
     };
-  }, [openName, api.isBound, api.baseUrl]);
+  }, [openChat, api.isBound, api.baseUrl, bindingVersion]);
 
-  if (openName !== null) {
-    if (openName === "家庭群" && api.isBound) {
+  if (openChat !== null) {
+    if (api.isBound) {
       return (
-        <FamilyGroupScreen
+        <LiveConversationScreen
+          target={openChat}
           myDeviceId={prefs.device_id}
           myName={prefs.user}
-          onBack={() => setOpenName(null)}
+          onBack={() => setOpenChat(null)}
         />
       );
     }
     return (
       <DemoConversationScreen
-        name={openName}
+        name={openChat.name}
         banner={
-          openName === "家庭群"
+          openChat.name === "家庭群"
             ? "演示数据：还没绑定小主机。去「设置」绑定后，这里就是真群聊，消息只存在你家小主机上。"
-            : "演示会话：单聊后端还没接通，下面的消息是演示，不会真的发出去。"
+            : "演示会话：绑定小主机后即可与家人私聊。"
         }
-        onBack={() => setOpenName(null)}
+        onBack={() => setOpenChat(null)}
       />
     );
   }
 
-  const conversations: Conversation[] = [
-    api.isBound
-      ? { name: "家庭群", lastMessage: familyPreview, time: familyTime, unread: 0 }
-      : { name: "家庭群", lastMessage: "演示 · 妈妈：周末回家吃饭", time: "17:02", unread: 2 },
-    { name: "妈妈", lastMessage: "演示 · 记得带伞", time: "16:40", unread: 1 },
-    { name: "爸爸", lastMessage: "演示 · 好的", time: "昨天", unread: 0 },
+  const demoRows: ConversationRow[] = [
+    { key: "group", peer_device_id: null, name: "家庭群", last_id: 2, last_message: "演示 · 妈妈：周末回家吃饭", last_time: "2027-01-01T17:02:00" },
+    { key: "dm:demo1", peer_device_id: -1, name: "妈妈", last_id: 1, last_message: "演示 · 记得带伞", last_time: "2027-01-01T16:40:00" },
+    { key: "dm:demo2", peer_device_id: -2, name: "爸爸", last_id: 0, last_message: "演示 · 好的", last_time: "" },
   ];
 
-  const shown = conversations.filter(
-    (c) => !query.trim() || c.name.includes(query) || c.lastMessage.includes(query),
+  const source = api.isBound ? conversations : demoRows;
+  const shown = source.filter(
+    (c) => !query.trim() || c.name.includes(query) || c.last_message.includes(query),
   );
 
   return (
@@ -94,52 +105,75 @@ export function ChatScreen() {
           type="text"
           value={query}
           onChange={(e) => setQuery(e.target.value)}
-          placeholder="搜索"
-          className="h-12 w-full rounded-md border border-m3-outline bg-transparent px-3.5 text-[15px] text-m3-on-surface placeholder:text-m3-on-surface-variant focus:border-m3-primary focus:outline-none"
+          placeholder="搜索会话或消息"
+          className="h-11 w-full rounded-md border border-m3-outline bg-transparent px-3.5 text-[15px] text-m3-on-surface placeholder:text-m3-on-surface-variant focus:border-m3-primary focus:outline-none"
         />
       </div>
 
       {!api.isBound && (
-        <p className="px-4 py-1 text-[14px] text-m3-on-surface-variant">
-          还没绑定小主机，下面是演示数据。去「设置」绑定后，家庭群就是真聊天。
+        <p className="px-4 py-1 text-[13px] text-m3-on-surface-variant">
+          还没绑定小主机，下面是演示数据。去「设置」绑定后，群聊与私聊都是真实的。
         </p>
+      )}
+      {listNotice && (
+        <p className="px-4 py-1 text-[13px] text-m3-error">{listNotice}</p>
       )}
 
       {shown.length === 0 && (
-        <p className="p-4 text-[14px] text-m3-on-surface-variant">没有找到会话</p>
+        <p className="p-4 text-[14px] text-m3-on-surface-variant">
+          {api.isBound && conversations.length === 0 ? "正在拉取会话…" : "没有找到会话"}
+        </p>
       )}
 
       <div className="flex-1 overflow-y-auto">
-        {shown.map((conv) => (
-          <div key={conv.name}>
-            <button
-              type="button"
-              onClick={() => setOpenName(conv.name)}
-              className="flex w-full items-center px-4 py-3 text-left hover:bg-m3-surface-container transition-colors"
-            >
-              <div className="relative shrink-0">
-                <div className="flex h-[52px] w-[52px] items-center justify-center rounded-lg bg-m3-primary-container text-[22px] font-bold text-m3-on-primary-container">
-                  {conv.name.slice(0, 1)}
+        {shown.map((conv) => {
+          const readId = prefs.read_cursors[conv.key] ?? 0;
+          const unread = api.isBound && conv.last_id > readId;
+          return (
+            <div key={conv.key}>
+              <button
+                type="button"
+                onClick={() =>
+                  setOpenChat({
+                    key: conv.key,
+                    name: conv.name,
+                    peerDeviceId: conv.peer_device_id,
+                  })
+                }
+                className="flex w-full items-center px-4 py-3 text-left transition-colors hover:bg-m3-surface-container"
+              >
+                <div className="relative shrink-0">
+                  <div className="flex h-[50px] w-[50px] items-center justify-center rounded-lg bg-m3-primary-container text-[21px] font-bold text-m3-on-primary-container">
+                    {conv.name.slice(0, 1)}
+                  </div>
+                  {unread && (
+                    <span
+                      aria-label="有新消息"
+                      className="absolute -right-1 -top-1 h-3.5 w-3.5 rounded-full border-2 border-m3-surface bg-m3-error"
+                    />
+                  )}
                 </div>
-                {conv.unread > 0 && (
-                  <span className="absolute -right-1.5 -top-1.5 flex h-5 min-w-5 items-center justify-center rounded-full bg-m3-error px-1 text-[11px] font-semibold text-white">
-                    {conv.unread}
-                  </span>
-                )}
-              </div>
-              <div className="ml-3 min-w-0 flex-1">
-                <div className="text-[17px] font-semibold text-m3-on-surface">{conv.name}</div>
-                <div className="mt-0.5 truncate text-[14px] text-m3-on-surface-variant">
-                  {conv.lastMessage}
+                <div className="ml-3 min-w-0 flex-1">
+                  <div className="flex items-center gap-1.5">
+                    <span className="truncate text-[17px] font-semibold text-m3-on-surface">
+                      {conv.name}
+                    </span>
+                    {conv.peer_device_id === null && (
+                      <span className="text-[11px] text-m3-on-surface-variant">群聊</span>
+                    )}
+                  </div>
+                  <div className="mt-0.5 truncate text-[14px] text-m3-on-surface-variant">
+                    {conv.last_message}
+                  </div>
                 </div>
-              </div>
-              <div className="ml-2 shrink-0 text-[12px] text-m3-on-surface-variant">
-                {conv.time}
-              </div>
-            </button>
-            <div className="ml-20 h-px bg-m3-outline-variant/60" />
-          </div>
-        ))}
+                <div className="ml-2 shrink-0 text-[12px] text-m3-on-surface-variant">
+                  {chatTime(conv.last_time)}
+                </div>
+              </button>
+              <div className="ml-20 h-px bg-m3-outline-variant/60" />
+            </div>
+          );
+        })}
       </div>
     </div>
   );
@@ -148,7 +182,7 @@ export function ChatScreen() {
 function ConversationHeader({ name, onBack }: { name: string; onBack: () => void }) {
   return (
     <>
-      <div className="flex items-center px-1 py-1">
+      <div className="flex shrink-0 items-center px-1 py-1">
         <button
           type="button"
           onClick={onBack}
@@ -164,58 +198,71 @@ function ConversationHeader({ name, onBack }: { name: string; onBack: () => void
   );
 }
 
-function FamilyGroupScreen({
+function LiveConversationScreen({
+  target,
   myDeviceId,
   myName,
   onBack,
 }: {
+  target: OpenChatTarget;
   myDeviceId: number;
   myName: string;
   onBack: () => void;
 }) {
   const api = fromPrefs();
-  const [messages, setMessages] = useState<ChatMsg[]>([]);
+  const [messages, setMessages] = useState<ChatMessageRow[]>([]);
+  const [hasMore, setHasMore] = useState(false);
+  const [loadingOlder, setLoadingOlder] = useState(false);
   const [notice, setNotice] = useState<string | null>(null);
   const [loaded, setLoaded] = useState(false);
-  const [pendingDelete, setPendingDelete] = useState<ChatMsg | null>(null);
+  const [pendingDelete, setPendingDelete] = useState<ChatMessageRow | null>(null);
   const lastIdRef = useRef(0);
   const loadedRef = useRef(false);
   const bottomRef = useRef<HTMLDivElement>(null);
+  const skipAutoScrollRef = useRef(false);
 
-  const mergeMessages = (incoming: ChatMsg[]) => {
+  const applyUpdate = (incoming: ChatMessageRow[], deletedIds?: number[], prepend = false) => {
+    const delSet = deletedIds && deletedIds.length > 0 ? new Set(deletedIds) : null;
     setMessages((prev) => {
-      const known = new Set(prev.map((m) => m.id));
+      const base = delSet ? prev.filter((m) => !delSet.has(m.id)) : prev;
+      if (incoming.length === 0) return base;
+      const known = new Set(base.map((m) => m.id));
       const fresh = incoming.filter((m) => m.id > 0 && !known.has(m.id));
-      if (fresh.length === 0) return prev;
-      return [...prev, ...fresh].sort((a, b) => a.id - b.id);
+      if (fresh.length === 0) return base;
+      const merged = prepend ? [...fresh, ...base] : [...base, ...fresh];
+      return merged.sort((a, b) => a.id - b.id);
     });
+    let maxId = lastIdRef.current;
     for (const m of incoming) {
-      if (m.id > lastIdRef.current) lastIdRef.current = m.id;
+      if (m.id > maxId) maxId = m.id;
+    }
+    if (maxId > lastIdRef.current) {
+      lastIdRef.current = maxId;
+      setReadCursor(target.key, maxId);
     }
   };
 
   useEffect(() => {
     let active = true;
     let inFlight = false;
+    lastIdRef.current = 0;
+    loadedRef.current = false;
 
     const poll = async () => {
       if (inFlight || !active) return;
       inFlight = true;
       const first = !loadedRef.current;
-      const { data, error } = await api.chatMessages(first ? null : lastIdRef.current, 50);
+      const { data, error } = await api.chatMessages(
+        first ? null : lastIdRef.current,
+        50,
+        target.peerDeviceId,
+      );
       inFlight = false;
       if (!active) return;
       const arr = data?.messages;
       if (!error && arr && data?.ok) {
-        mergeMessages(
-          arr.map((m) => ({
-            id: m.id,
-            deviceId: m.device_id,
-            sender: m.sender,
-            text: m.text,
-            createdAt: m.created_at,
-          })),
-        );
+        if (first) setHasMore(Boolean(data.has_more));
+        applyUpdate(arr, data.deleted_ids, false);
         loadedRef.current = true;
         setLoaded(true);
         setNotice((cur) => (cur === "小主机连不上，新消息暂时拉不到" ? null : cur));
@@ -228,48 +275,67 @@ function FamilyGroupScreen({
       }
     };
 
-    poll();
-    const timer = setInterval(poll, 4000);
+    void poll();
+    const timer = setInterval(() => void poll(), 4000);
     return () => {
       active = false;
       clearInterval(timer);
     };
-  }, []);
+  }, [target.key, target.peerDeviceId]);
 
   useEffect(() => {
+    if (skipAutoScrollRef.current) {
+      skipAutoScrollRef.current = false;
+      return;
+    }
     bottomRef.current?.scrollIntoView({ behavior: "smooth" });
   }, [messages.length]);
 
-  const sendText = async (text: string) => {
+  const loadOlder = async () => {
+    if (loadingOlder || messages.length === 0) return;
+    setLoadingOlder(true);
+    const oldestId = messages[0].id;
+    const { data, error } = await api.chatMessages(
+      null,
+      50,
+      target.peerDeviceId,
+      oldestId,
+    );
+    setLoadingOlder(false);
+    if (!error && data?.ok && data.messages) {
+      skipAutoScrollRef.current = true;
+      setHasMore(Boolean(data.has_more));
+      applyUpdate(data.messages, data.deleted_ids, true);
+    } else {
+      setNotice("加载历史消息失败");
+    }
+  };
+
+  const sendText = async (text: string): Promise<boolean> => {
     if (text.length > 2000) {
       setNotice("消息太长了（最多 2000 字），没发出去");
-      return;
+      return false;
     }
-    const { data, error } = await api.sendChatMessage(text);
+    const { data, error } = await api.sendChatMessage(text, target.peerDeviceId);
     const msg = data?.message;
     if (!error && data?.ok && msg) {
-      mergeMessages([
-        {
-          id: msg.id,
-          deviceId: msg.device_id,
-          sender: msg.sender,
-          text: msg.text,
-          createdAt: msg.created_at,
-        },
-      ]);
+      applyUpdate([msg]);
       setNotice(null);
-    } else if (!error && data?.error === "unauthorized") {
+      return true;
+    }
+    if (!error && data?.error === "unauthorized") {
       setNotice("登录已失效，请去「设置」重新绑定小主机");
     } else if (!error && data?.error === "invalid_text") {
       setNotice("消息内容为空或太长（最多 2000 字），没发出去");
     } else if (error) {
-      setNotice(`发送失败，小主机连不上。消息没发出去：「${text}」请重新输入发送`);
+      setNotice("发送失败，小主机连不上，消息已保留在输入框");
     } else {
-      setNotice(`发送失败，请稍后重试：「${text}」`);
+      setNotice("发送失败，请稍后重试，消息已保留在输入框");
     }
+    return false;
   };
 
-  const deleteMessage = async (msg: ChatMsg) => {
+  const deleteMessage = async (msg: ChatMessageRow) => {
     setPendingDelete(null);
     const { data, error } = await api.deleteChatMessage(msg.id);
     if (!error && data?.ok) {
@@ -289,31 +355,43 @@ function FamilyGroupScreen({
 
   return (
     <div className="flex h-full flex-col">
-      <ConversationHeader name="家庭群" onBack={onBack} />
-      <div className="flex-1 overflow-y-auto p-4 space-y-3">
+      <ConversationHeader name={target.name} onBack={onBack} />
+      <div className="flex-1 space-y-3 overflow-y-auto p-4">
+        {hasMore && (
+          <div className="flex justify-center">
+            <button
+              type="button"
+              disabled={loadingOlder}
+              onClick={() => void loadOlder()}
+              className="rounded-full border border-m3-outline-variant px-4 py-1 text-[12px] text-m3-primary disabled:opacity-50"
+            >
+              {loadingOlder ? "正在加载…" : "加载更早消息"}
+            </button>
+          </div>
+        )}
         {!loaded && messages.length === 0 && (
           <p className="text-[14px] text-m3-on-surface-variant">正在拉取消息…</p>
         )}
         {loaded && messages.length === 0 && (
           <p className="text-[14px] text-m3-on-surface-variant">
-            还没有消息，发第一条吧。点击消息可以删除。
+            还没有消息，发第一条吧。点击气泡可以删除。
           </p>
         )}
         {messages.map((msg) => {
           const mine =
-            myDeviceId !== 0 ? msg.deviceId === myDeviceId : myName !== "" && msg.sender === myName;
+            myDeviceId !== 0 ? msg.device_id === myDeviceId : myName !== "" && msg.sender === myName;
           return (
             <div
               key={msg.id}
               className={`flex flex-col ${mine ? "items-end" : "items-start"}`}
             >
               <span className="text-[12px] text-m3-on-surface-variant">
-                {`${msg.sender} ${chatTime(msg.createdAt)}`.trim()}
+                {`${msg.sender} ${chatTime(msg.created_at)}`.trim()}
               </span>
               <button
                 type="button"
                 onClick={() => setPendingDelete(msg)}
-                className={`mt-0.5 max-w-[82%] rounded-[10px] px-3 py-2 text-left text-[16px] ${
+                className={`mt-0.5 max-w-[82%] break-words rounded-[10px] px-3 py-2 text-left text-[16px] ${
                   mine
                     ? "bg-m3-primary-container text-m3-on-primary-container"
                     : "bg-m3-surface-variant text-m3-on-surface"
@@ -332,7 +410,7 @@ function FamilyGroupScreen({
           <span className="flex-1 text-sm text-m3-on-surface">删除这条消息？</span>
           <button
             type="button"
-            onClick={() => deleteMessage(pendingDelete)}
+            onClick={() => void deleteMessage(pendingDelete)}
             className="rounded-full bg-m3-primary px-4 py-1.5 text-sm font-medium text-m3-on-primary"
           >
             删除
@@ -353,7 +431,7 @@ function FamilyGroupScreen({
 
       <WeChatInputBar
         onSendText={sendText}
-        onSendVoice={() => setNotice("语音功能待接通，先用文字")}
+        onSendVoice={(msg) => setNotice(msg ?? "语音功能待接通，先用文字")}
       />
     </div>
   );
@@ -377,7 +455,7 @@ function DemoConversationScreen({
   return (
     <div className="flex h-full flex-col">
       <ConversationHeader name={name} onBack={onBack} />
-      <div className="flex-1 overflow-y-auto p-4 space-y-3">
+      <div className="flex-1 space-y-3 overflow-y-auto p-4">
         <p className="text-[14px] text-m3-on-surface-variant">{banner}</p>
         <InfoCard title="AI 提醒" body="明天交电费，已提醒爸爸。" action="知道了" />
         <InfoCard title="AI 任务 · 已完成" body="购物清单已整理：鸡蛋、牛奶、青菜。" />
@@ -394,8 +472,9 @@ function DemoConversationScreen({
         onSendText={(t) => {
           setMessages((prev) => [...prev, `我（演示）：${t}`]);
           setNotice("演示模式，消息没有真的发出去");
+          return true;
         }}
-        onSendVoice={() => setNotice("语音功能待接通，先用文字")}
+        onSendVoice={(msg) => setNotice(msg ?? "语音功能待接通，先用文字")}
       />
     </div>
   );

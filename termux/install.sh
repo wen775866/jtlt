@@ -31,6 +31,9 @@ cat > "$HOME/.termux/boot/jtlt.sh" <<EOF
 # Termux:Boot 开机自启（需另外安装 Termux:Boot 并打开一次）
 termux-wake-lock 2>/dev/null || true
 cd $APP_DIR_Q
+if [ -f $DATA_DIR_Q/server.log ] && [ "\$(wc -c < $DATA_DIR_Q/server.log)" -gt 5242880 ]; then
+  tail -n 500 $DATA_DIR_Q/server.log > $DATA_DIR_Q/server.log.tmp && mv $DATA_DIR_Q/server.log.tmp $DATA_DIR_Q/server.log
+fi
 DATA_DIR=$DATA_DIR_Q PORT=$PORT_Q bash termux/start.sh >> $DATA_DIR_Q/server.log 2>&1 &
 EOF
 chmod +x "$HOME/.termux/boot/jtlt.sh"

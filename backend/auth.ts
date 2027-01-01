@@ -6,6 +6,7 @@ const INITIAL_CODE_TTL_MIN = 30;
 const ADMIN_CODE_TTL_MIN = 10;
 const MAX_PAIR_FAILURES = 5;
 const PAIR_LOCK_SECONDS = 300;
+const MAX_ACTIVE_ADMIN_CODES = 5;
 
 export interface DeviceRecord {
   id: number;
@@ -85,6 +86,16 @@ export class AuthStore {
     onChange?: () => void,
   ) {
     this.onChange = onChange;
+    if (snapshot) this.applySnapshot(snapshot);
+  }
+
+  private applySnapshot(snapshot?: AuthSnapshot | null): void {
+    this.nextDeviceId = 1;
+    this.nextCodeId = 1;
+    this.devices.clear();
+    this.codes = [];
+    this.failures = [];
+    this.lockedUntilMs = 0;
     if (snapshot) {
       this.nextDeviceId = snapshot.nextDeviceId || 1;
       this.nextCodeId = snapshot.nextCodeId || 1;
@@ -92,6 +103,11 @@ export class AuthStore {
       this.codes = snapshot.codes || [];
       this.lockedUntilMs = snapshot.lockedUntilMs || 0;
     }
+  }
+
+  replaceFromSnapshot(snapshot?: AuthSnapshot | null): void {
+    this.applySnapshot(snapshot);
+    this.changed();
   }
 
   snapshot(): AuthSnapshot {
@@ -110,22 +126,28 @@ export class AuthStore {
     createdBy: number | null,
     ttlMin: number,
     fixedCode?: string | null,
+    keepActive = false,
   ): { code: string; expires: Date } {
     const usedIso = nowLocalIso();
     const nowMs = Date.now();
     const code = fixedCode || String(crypto.randomInt(0, 1_000_000)).padStart(6, "0");
     const expires = new Date(nowMs + ttlMin * 60_000);
-    // 生成新配对码时旧码立即作废，只保留当前有效码，避免 state.json 无限膨胀
-    this.codes = [
-      {
-        id: this.nextCodeId++,
-        code_hash: sha256(code),
-        created_by: createdBy,
-        created_at: usedIso,
-        expires_at: expires.getTime(),
-        used_at: null,
-      },
-    ];
+    const rec: PairingCodeRecord = {
+      id: this.nextCodeId++,
+      code_hash: sha256(code),
+      created_by: createdBy,
+      created_at: usedIso,
+      expires_at: expires.getTime(),
+      used_at: null,
+    };
+    if (keepActive) {
+      // 允许管理员同时保留最多 5 个未过期未使用的配对码，方便多位家人同时加入
+      const active = this.codes.filter((c) => c.used_at === null && c.expires_at > nowMs);
+      this.codes = [...active.slice(-(MAX_ACTIVE_ADMIN_CODES - 1)), rec];
+    } else {
+      // 首次初始化码只保留当前有效码，避免 state.json 膨胀
+      this.codes = [rec];
+    }
     this.changed();
     return { code, expires };
   }
@@ -141,11 +163,16 @@ export class AuthStore {
         console.warn("[auth] PAIRING_CODE 必须是 6 位数字，已忽略并改为随机生成");
       }
     }
-    return this.newCode(null, INITIAL_CODE_TTL_MIN, fixed);
+    return this.newCode(null, INITIAL_CODE_TTL_MIN, fixed, false);
   }
 
   createAdminCode(adminDeviceId: number): { code: string; expires: Date } {
-    return this.newCode(adminDeviceId, ADMIN_CODE_TTL_MIN);
+    return this.newCode(adminDeviceId, ADMIN_CODE_TTL_MIN, null, true);
+  }
+
+  activeCodeCount(): number {
+    const now = Date.now();
+    return this.codes.filter((c) => c.used_at === null && c.expires_at > now).length;
   }
 
   pair(
@@ -157,13 +184,17 @@ export class AuthStore {
     if (now < this.lockedUntilMs) {
       return [null, "pairing_locked"];
     }
-    const active = [...this.codes].reverse().find((c) => c.used_at === null) ?? null;
-    const ok =
-      active !== null &&
-      safeEqualHex(active.code_hash, sha256(code)) &&
-      active.expires_at > now;
+    const candidateHash = sha256(code);
+    let matched: PairingCodeRecord | null = null;
+    for (let i = this.codes.length - 1; i >= 0; i--) {
+      const c = this.codes[i];
+      if (c.used_at === null && c.expires_at > now && safeEqualHex(c.code_hash, candidateHash)) {
+        matched = c;
+        break;
+      }
+    }
 
-    if (!ok) {
+    if (!matched) {
       this.failures = this.failures.filter((t) => now - t < PAIR_LOCK_SECONDS * 1000);
       this.failures.push(now);
       if (this.failures.length >= MAX_PAIR_FAILURES) {
@@ -176,7 +207,10 @@ export class AuthStore {
     }
 
     this.failures = [];
-    active.used_at = nowLocalIso();
+    matched.used_at = nowLocalIso();
+    // 清理已使用/过期配对码
+    this.codes = this.codes.filter((c) => c.used_at === null && c.expires_at > now);
+
     const role: "admin" | "member" = this.devices.size === 0 ? "admin" : "member";
     const token = crypto.randomBytes(32).toString("base64url");
     const id = this.nextDeviceId++;
@@ -244,6 +278,14 @@ export class AuthStore {
       return [null, "last_admin"];
     }
     d.role = role;
+    this.changed();
+    return [toPublicDevice(d), null];
+  }
+
+  rename(deviceId: number, user: string): [PublicDevice | null, string | null] {
+    const d = this.devices.get(deviceId);
+    if (!d || d.revoked_at !== null) return [null, "device_not_found"];
+    d.user = user;
     this.changed();
     return [toPublicDevice(d), null];
   }

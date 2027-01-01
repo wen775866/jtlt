@@ -6,6 +6,8 @@ import {
   loadPrefs,
   normalizeBaseUrl,
   savePrefs,
+  type AuditEntryRow,
+  type BackupMetaRow,
 } from "../api/butlerApi";
 import { InfoCard } from "./InfoCard";
 
@@ -28,7 +30,19 @@ const DEFAULT_OPTIONS: ServiceOption[] = [
   { key: "download", name: "下载机（可选）", desc: "追剧下载，可选服务", memoryGb: 0.6, recommended: false },
 ];
 
-export function SettingsScreen() {
+export function SettingsScreen({
+  largeText,
+  onToggleLargeText,
+  notifyEnabled,
+  onToggleNotify,
+  onBindingChanged,
+}: {
+  largeText: boolean;
+  onToggleLargeText: (next: boolean) => void;
+  notifyEnabled: boolean;
+  onToggleNotify: (next: boolean) => void;
+  onBindingChanged?: () => void;
+}) {
   const initial = loadPrefs();
   const [bound, setBound] = useState(Boolean(initial.base_url && initial.token));
   const [demoAdmin, setDemoAdmin] = useState(true);
@@ -48,7 +62,7 @@ export function SettingsScreen() {
       if (!active) return;
       const role = data?.me?.role ?? "";
       if (!error && data?.ok && (role === "admin" || role === "member")) {
-        savePrefs({ role });
+        savePrefs({ role, user: data.me?.user ?? initial.user });
         setBoundRole(role);
         setAuthNotice(null);
       } else if (!error && data?.error === "unauthorized") {
@@ -61,12 +75,19 @@ export function SettingsScreen() {
   }, [bound]);
 
   return (
-    <div className="h-full overflow-y-auto p-4 space-y-3">
+    <div className="h-full space-y-3 overflow-y-auto p-4">
       <h1 className="pb-1 text-[26px] font-bold text-m3-on-surface">设置</h1>
 
       {authNotice && <p className="text-[14px] text-m3-error">{authNotice}</p>}
 
-      <InfoCard title="个人设置" body="大字模式、我的提醒、关于。" />
+      <PersonalSettingsCard
+        bound={bound}
+        largeText={largeText}
+        onToggleLargeText={onToggleLargeText}
+        notifyEnabled={notifyEnabled}
+        onToggleNotify={onToggleNotify}
+        onRenamed={() => onBindingChanged?.()}
+      />
 
       <BindingCard
         onBindingChanged={(isNowBound, role) => {
@@ -76,6 +97,7 @@ export function SettingsScreen() {
             setAdminUnlocked(false);
             setAuthNotice(null);
           }
+          onBindingChanged?.();
         }}
       />
 
@@ -95,7 +117,7 @@ export function SettingsScreen() {
         (!adminUnlocked ? (
           <InfoCard
             title="管理员配置"
-            body="服务、远程访问、备份、安全等配置只在这里，避免家人乱点。"
+            body="服务方案、成员权限、备份恢复、审计日志只在这里，避免家人误操作。"
             action="进入管理员配置"
             onAction={() => setAdminUnlocked(true)}
           />
@@ -103,27 +125,126 @@ export function SettingsScreen() {
           <div className="space-y-3">
             <ServiceConfigCard />
             <MemberManageCard />
-            <InfoCard
-              title="远程访问"
-              body="Tailscale 已连接；Cloudflare Tunnel 未配置。"
-              action="配置远程访问"
-            />
-            <InfoCard
-              title="备份与恢复"
-              body="上次备份：今天 03:00，状态正常。"
-              action="立即备份"
-            />
-            <InfoCard
-              title="安全设置"
-              body="管理员密码、生物识别、设备管理、审计日志。"
-            />
-            <InfoCard
-              title="临时售后支持"
-              body="管理员生成一次性支持码，默认只读，自动过期。"
-              action="生成支持码"
-            />
+            <BackupCard onRestored={() => onBindingChanged?.()} />
+            <AuditLogCard />
+            <NetworkInfoCard />
           </div>
         ))}
+    </div>
+  );
+}
+
+function PersonalSettingsCard({
+  bound,
+  largeText,
+  onToggleLargeText,
+  notifyEnabled,
+  onToggleNotify,
+  onRenamed,
+}: {
+  bound: boolean;
+  largeText: boolean;
+  onToggleLargeText: (next: boolean) => void;
+  notifyEnabled: boolean;
+  onToggleNotify: (next: boolean) => void;
+  onRenamed: () => void;
+}) {
+  const prefs = loadPrefs();
+  const [nickname, setNickname] = useState(prefs.user);
+  const [notice, setNotice] = useState<string | null>(null);
+  const [busy, setBusy] = useState(false);
+
+  useEffect(() => {
+    setNickname(loadPrefs().user);
+  }, [bound]);
+
+  const handleNotifyToggle = async (want: boolean) => {
+    if (!want) {
+      onToggleNotify(false);
+      setNotice("已关闭浏览器系统通知（应用内到时弹窗仍会显示）");
+      return;
+    }
+    if (typeof Notification === "undefined") {
+      setNotice("当前浏览器不支持系统通知，但应用内到时弹窗仍会工作");
+      onToggleNotify(false);
+      return;
+    }
+    const perm =
+      Notification.permission === "granted"
+        ? "granted"
+        : await Notification.requestPermission();
+    if (perm === "granted") {
+      onToggleNotify(true);
+      setNotice("已开启浏览器到时通知");
+    } else {
+      onToggleNotify(false);
+      setNotice("未获得通知权限，请在浏览器设置中允许通知");
+    }
+  };
+
+  return (
+    <div className="space-y-3 rounded-xl border border-m3-outline-variant/40 bg-m3-surface-container-low p-4 shadow-sm">
+      <div className="text-[18px] font-semibold text-m3-on-surface">个人设置</div>
+
+      <label className="flex cursor-pointer items-center justify-between text-[15px] text-m3-on-surface">
+        <span>大字模式（方便长辈阅读）</span>
+        <input
+          type="checkbox"
+          checked={largeText}
+          onChange={(e) => onToggleLargeText(e.target.checked)}
+          className="h-4 w-4 accent-m3-primary"
+        />
+      </label>
+
+      <label className="flex cursor-pointer items-center justify-between text-[15px] text-m3-on-surface">
+        <span>提醒到时系统通知</span>
+        <input
+          type="checkbox"
+          checked={notifyEnabled}
+          onChange={(e) => void handleNotifyToggle(e.target.checked)}
+          className="h-4 w-4 accent-m3-primary"
+        />
+      </label>
+
+      {bound && prefs.device_id > 0 && (
+        <div className="flex gap-2 pt-1">
+          <input
+            type="text"
+            value={nickname}
+            onChange={(e) => setNickname(e.target.value)}
+            placeholder="修改我的昵称"
+            className="h-10 flex-1 rounded-md border border-m3-outline bg-transparent px-3 text-[14px] text-m3-on-surface focus:border-m3-primary focus:outline-none"
+          />
+          <button
+            type="button"
+            disabled={busy || !nickname.trim()}
+            onClick={async () => {
+              setBusy(true);
+              const { data, error } = await fromPrefs().renameDevice(
+                prefs.device_id,
+                nickname.trim(),
+              );
+              setBusy(false);
+              if (!error && data?.ok && data.device) {
+                savePrefs({ user: data.device.user });
+                setNotice(`昵称已改为「${data.device.user}」`);
+                onRenamed();
+              } else {
+                setNotice("修改昵称失败，请检查小主机连接");
+              }
+            }}
+            className="rounded-full border border-m3-outline px-4 py-1.5 text-sm font-medium text-m3-primary disabled:opacity-50"
+          >
+            改名
+          </button>
+        </div>
+      )}
+
+      <div className="text-[12px] text-m3-on-surface-variant">
+        家庭 AI 管家 v0.3.1 · 所有提醒和聊天仅保存在家里设备上，不经第三方平台。
+      </div>
+
+      {notice && <p className="text-[13px] text-m3-on-surface-variant">{notice}</p>}
     </div>
   );
 }
@@ -148,7 +269,7 @@ function BindingCard({
   const isBound = Boolean(boundBase && boundToken);
 
   return (
-    <div className="rounded-xl border border-m3-outline-variant/40 bg-m3-surface-container-low p-4 shadow-sm space-y-2.5">
+    <div className="space-y-2.5 rounded-xl border border-m3-outline-variant/40 bg-m3-surface-container-low p-4 shadow-sm">
       <div className="text-[18px] font-semibold text-m3-on-surface">绑定小主机</div>
 
       {isBound ? (
@@ -168,7 +289,11 @@ function BindingCard({
                   setBusy(false);
                   if (!error && data?.ok && data.code) {
                     setFamilyCode(data.code);
-                    setNotice("把配对码告诉家人，10 分钟内绑定，一次有效");
+                    const countHint =
+                      data.active_count && data.active_count > 1
+                        ? `（当前共有 ${data.active_count} 个有效配对码）`
+                        : "";
+                    setNotice(`把配对码告诉家人，10 分钟内绑定，一次有效${countHint}`);
                   } else if (data?.error === "unauthorized") {
                     setFamilyCode(null);
                     setNotice("登录已失效，请先解除绑定再重新绑定");
@@ -302,6 +427,8 @@ function MemberManageCard() {
   const [devices, setDevices] = useState<DeviceRow[] | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
   const [confirmRevokeId, setConfirmRevokeId] = useState(0);
+  const [renamingId, setRenamingId] = useState(0);
+  const [renameText, setRenameText] = useState("");
   const [busy, setBusy] = useState(false);
 
   const reload = () => {
@@ -325,12 +452,12 @@ function MemberManageCard() {
   }, [api.isBound]);
 
   return (
-    <div className="rounded-xl border border-m3-outline-variant/40 bg-m3-surface-container-low p-4 shadow-sm space-y-2.5">
+    <div className="space-y-2.5 rounded-xl border border-m3-outline-variant/40 bg-m3-surface-container-low p-4 shadow-sm">
       <div className="text-[18px] font-semibold text-m3-on-surface">成员与权限</div>
 
       {!api.isBound ? (
         <p className="text-[14px] text-m3-on-surface-variant">
-          演示：绑定小主机后，这里显示已绑定的家人设备，管理员可改角色、移除设备；邀请家人用上面绑定卡生成的配对码。
+          演示：绑定小主机后，这里显示已绑定的家人设备，管理员可改昵称、改角色、移除设备。
         </p>
       ) : devices === null ? (
         <p className="text-[14px] text-m3-on-surface-variant">{notice ?? "正在拉取设备列表…"}</p>
@@ -348,64 +475,117 @@ function MemberManageCard() {
                 <div className="text-[13px] text-m3-on-surface-variant">
                   {dev.device_name} · 绑定于 {dev.created_at.slice(0, 10)}
                 </div>
-                {!revoked && dev.id !== myId && (
+                {!revoked && renamingId === dev.id && (
+                  <div className="flex gap-2 pt-1">
+                    <input
+                      type="text"
+                      value={renameText}
+                      onChange={(e) => setRenameText(e.target.value)}
+                      placeholder="新昵称"
+                      className="h-9 flex-1 rounded-md border border-m3-outline bg-m3-surface px-2.5 text-[14px]"
+                    />
+                    <button
+                      type="button"
+                      disabled={busy || !renameText.trim()}
+                      onClick={async () => {
+                        setBusy(true);
+                        const { data, error } = await api.renameDevice(dev.id, renameText.trim());
+                        setBusy(false);
+                        setRenamingId(0);
+                        if (!error && data?.ok) {
+                          setNotice("已修改昵称");
+                          if (dev.id === myId && data.device) savePrefs({ user: data.device.user });
+                        } else {
+                          setNotice("修改昵称失败");
+                        }
+                        reload();
+                      }}
+                      className="rounded-full bg-m3-primary px-3 py-1 text-xs font-medium text-m3-on-primary disabled:opacity-50"
+                    >
+                      保存
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setRenamingId(0)}
+                      className="rounded-full border border-m3-outline px-3 py-1 text-xs text-m3-primary"
+                    >
+                      取消
+                    </button>
+                  </div>
+                )}
+                {!revoked && (
                   <div className="flex flex-wrap gap-2 pt-1">
                     <button
                       type="button"
                       disabled={busy}
-                      onClick={async () => {
-                        setBusy(true);
-                        const target = dev.role === "admin" ? "member" : "admin";
-                        const { data, error } = await api.setDeviceRole(dev.id, target);
-                        setBusy(false);
-                        if (!error && data?.ok) setNotice("已改角色");
-                        else if (data?.error === "unauthorized") setNotice("登录已失效，请重新绑定");
-                        else if (data?.error === "last_admin") setNotice("这是最后一个管理员，不能降级");
-                        else setNotice("改角色失败，检查小主机连接");
-                        reload();
+                      onClick={() => {
+                        setRenamingId(dev.id);
+                        setRenameText(dev.user);
                       }}
-                      className="rounded-full border border-m3-outline px-4 py-1.5 text-sm font-medium text-m3-primary disabled:opacity-50"
+                      className="rounded-full border border-m3-outline px-3.5 py-1 text-sm font-medium text-m3-primary disabled:opacity-50"
                     >
-                      {dev.role === "admin" ? "降为成员" : "升为管理员"}
+                      改昵称
                     </button>
-
-                    {confirmRevokeId === dev.id ? (
+                    {dev.id !== myId && (
                       <>
                         <button
                           type="button"
                           disabled={busy}
                           onClick={async () => {
                             setBusy(true);
-                            const { data, error } = await api.revokeDevice(dev.id);
+                            const target = dev.role === "admin" ? "member" : "admin";
+                            const { data, error } = await api.setDeviceRole(dev.id, target);
                             setBusy(false);
-                            setConfirmRevokeId(0);
-                            if (!error && data?.ok) setNotice("已移除，该设备令牌已失效");
+                            if (!error && data?.ok) setNotice("已改角色");
                             else if (data?.error === "unauthorized") setNotice("登录已失效，请重新绑定");
-                            else if (data?.error === "last_admin") setNotice("这是最后一个管理员，不能移除");
-                            else setNotice("移除失败，检查小主机连接");
+                            else if (data?.error === "last_admin") setNotice("这是最后一个管理员，不能降级");
+                            else setNotice("改角色失败，检查小主机连接");
                             reload();
                           }}
-                          className="rounded-full bg-m3-primary px-4 py-1.5 text-sm font-medium text-m3-on-primary disabled:opacity-50"
+                          className="rounded-full border border-m3-outline px-3.5 py-1 text-sm font-medium text-m3-primary disabled:opacity-50"
                         >
-                          确认移除
+                          {dev.role === "admin" ? "降为成员" : "升为管理员"}
                         </button>
-                        <button
-                          type="button"
-                          onClick={() => setConfirmRevokeId(0)}
-                          className="rounded-full border border-m3-outline px-4 py-1.5 text-sm font-medium text-m3-primary"
-                        >
-                          取消
-                        </button>
+
+                        {confirmRevokeId === dev.id ? (
+                          <>
+                            <button
+                              type="button"
+                              disabled={busy}
+                              onClick={async () => {
+                                setBusy(true);
+                                const { data, error } = await api.revokeDevice(dev.id);
+                                setBusy(false);
+                                setConfirmRevokeId(0);
+                                if (!error && data?.ok) setNotice("已移除，该设备令牌已失效");
+                                else if (data?.error === "unauthorized") setNotice("登录已失效，请重新绑定");
+                                else if (data?.error === "last_admin") setNotice("这是最后一个管理员，不能移除");
+                                else setNotice("移除失败，检查小主机连接");
+                                reload();
+                              }}
+                              className="rounded-full bg-m3-primary px-3.5 py-1 text-sm font-medium text-m3-on-primary disabled:opacity-50"
+                            >
+                              确认移除
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => setConfirmRevokeId(0)}
+                              className="rounded-full border border-m3-outline px-3.5 py-1 text-sm font-medium text-m3-primary"
+                            >
+                              取消
+                            </button>
+                          </>
+                        ) : (
+                          <button
+                            type="button"
+                            disabled={busy}
+                            onClick={() => setConfirmRevokeId(dev.id)}
+                            className="rounded-full border border-m3-outline px-3.5 py-1 text-sm font-medium text-m3-error disabled:opacity-50"
+                          >
+                            移除
+                          </button>
+                        )}
                       </>
-                    ) : (
-                      <button
-                        type="button"
-                        disabled={busy}
-                        onClick={() => setConfirmRevokeId(dev.id)}
-                        className="rounded-full border border-m3-outline px-4 py-1.5 text-sm font-medium text-m3-primary disabled:opacity-50"
-                      >
-                        移除设备
-                      </button>
                     )}
                   </div>
                 )}
@@ -439,6 +619,7 @@ function ServiceConfigCard() {
   ]);
   const [totalMemory, setTotalMemory] = useState(8.0);
   const [tierName, setTierName] = useState("均衡档（演示）");
+  const [savedAt, setSavedAt] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
   const [pendingInstallConfirm, setPendingInstallConfirm] = useState(false);
   const [busy, setBusy] = useState(false);
@@ -469,7 +650,12 @@ function ServiceConfigCard() {
           })),
         );
       }
-      if (recSet.size > 0) setCheckedKeys(Array.from(recSet));
+      if (data.saved_selected && data.saved_selected.length > 0) {
+        setCheckedKeys(data.saved_selected);
+        setSavedAt(data.saved_updated_at ?? null);
+      } else if (recSet.size > 0) {
+        setCheckedKeys(Array.from(recSet));
+      }
       setNotice(data.advice || null);
     } else if (data?.error === "unauthorized") {
       setNotice("登录已失效，请去上方重新绑定");
@@ -479,7 +665,7 @@ function ServiceConfigCard() {
   };
 
   useEffect(() => {
-    detect();
+    void detect();
   }, [api.isBound]);
 
   const reserved = totalMemory * 0.2;
@@ -491,11 +677,16 @@ function ServiceConfigCard() {
   const overLimit = used > usable;
 
   return (
-    <div className="rounded-xl border border-m3-outline-variant/40 bg-m3-surface-container-low p-4 shadow-sm space-y-2">
+    <div className="space-y-2 rounded-xl border border-m3-outline-variant/40 bg-m3-surface-container-low p-4 shadow-sm">
       <div className="text-[18px] font-semibold text-m3-on-surface">服务与配置检测</div>
       <div className="text-[14px] text-m3-on-surface-variant">
         已检测：{totalMemory.toFixed(1)}GB 内存 · {tierName}
       </div>
+      {savedAt && (
+        <div className="text-[12px] text-m3-primary">
+          已保存方案：{savedAt.replace("T", " ").slice(0, 16)}
+        </div>
+      )}
 
       <div className="h-2 w-full overflow-hidden rounded-full bg-m3-surface-variant">
         <div
@@ -514,10 +705,7 @@ function ServiceConfigCard() {
         {options.map((option) => {
           const checked = checkedKeys.includes(option.key);
           return (
-            <label
-              key={option.key}
-              className="flex cursor-pointer items-start gap-2.5 py-0.5"
-            >
+            <label key={option.key} className="flex cursor-pointer items-start gap-2.5 py-0.5">
               <input
                 type="checkbox"
                 checked={checked}
@@ -555,22 +743,27 @@ function ServiceConfigCard() {
             disabled={busy}
             onClick={async () => {
               setBusy(true);
-              const { data, error } = await api.adminAction("install_service", true);
+              const { data, error } = await api.adminAction("install_service", true, checkedKeys);
               setBusy(false);
               setPendingInstallConfirm(false);
               if (!error && data?.ok) {
-                setNotice("已提交安装请求（后端暂未接入自动 Docker 执行器）");
+                setSavedAt(data.updated_at ?? null);
+                setNotice(
+                  `已保存 ${data.selected?.length ?? checkedKeys.length} 项服务方案到后端配置（待对接自动 Docker 部署）`,
+                );
+              } else if (data?.error === "over_budget") {
+                setNotice("所选服务超出安全内存预算，请取消部分服务后再保存");
               } else if (data?.error === "unauthorized") {
                 setNotice("登录已失效，请重新绑定");
               } else if (data?.error === "admin_only") {
-                setNotice("只有管理员能执行安装操作");
+                setNotice("只有管理员能保存服务配置");
               } else {
-                setNotice("提交失败，请检查小主机连接");
+                setNotice("保存失败，请检查小主机连接");
               }
             }}
             className="rounded-full bg-m3-primary px-5 py-2 text-sm font-medium text-m3-on-primary disabled:opacity-50"
           >
-            确认提交
+            确认保存
           </button>
           <button
             type="button"
@@ -586,33 +779,35 @@ function ServiceConfigCard() {
           disabled={overLimit || busy || checkedKeys.length === 0}
           onClick={async () => {
             if (!api.isBound) {
-              setNotice("演示视角：请先绑定小主机后再提交服务配置");
+              setNotice("演示视角：请先绑定小主机后再保存服务方案");
               return;
             }
             setBusy(true);
-            const { data, error } = await api.adminAction("install_service", false);
+            const { data, error } = await api.adminAction("install_service", false, checkedKeys);
             setBusy(false);
             if (!error && data?.need === "confirm") {
               setPendingInstallConfirm(true);
-              setNotice(data.message || "确认要提交安装吗？");
+              setNotice(data.message || "确认要保存所选服务方案吗？");
+            } else if (data?.error === "over_budget") {
+              setNotice("所选服务超出安全内存预算");
             } else if (data?.error === "unauthorized") {
               setNotice("登录已失效，请重新绑定");
             } else if (data?.error === "admin_only") {
-              setNotice("只有管理员能执行安装操作");
+              setNotice("只有管理员能保存服务配置");
             } else {
               setNotice("请求失败，请检查小主机连接");
             }
           }}
           className="w-full rounded-full bg-m3-primary py-2.5 text-sm font-medium text-m3-on-primary disabled:opacity-50"
         >
-          {overLimit ? "资源不足，不能安装" : "安装所选服务"}
+          {overLimit ? "资源不足，不能保存" : "保存所选服务方案"}
         </button>
       )}
 
       <button
         type="button"
         disabled={busy}
-        onClick={detect}
+        onClick={() => void detect()}
         className="w-full rounded-full border border-m3-outline py-2.5 text-sm font-medium text-m3-primary disabled:opacity-50"
       >
         {busy ? "检测中…" : "重新检测配置"}
@@ -620,5 +815,234 @@ function ServiceConfigCard() {
 
       {notice && <p className="text-[13px] text-m3-on-surface-variant">{notice}</p>}
     </div>
+  );
+}
+
+function BackupCard({ onRestored }: { onRestored: () => void }) {
+  const api = fromPrefs();
+  const [backups, setBackups] = useState<BackupMetaRow[]>([]);
+  const [confirmRestore, setConfirmRestore] = useState<string | null>(null);
+  const [notice, setNotice] = useState<string | null>(null);
+  const [busy, setBusy] = useState(false);
+
+  const reload = async () => {
+    if (!api.isBound) return;
+    const { data, error } = await api.listBackups();
+    if (!error && data?.ok && data.backups) {
+      setBackups(data.backups);
+    } else if (!error && data?.error === "unauthorized") {
+      setNotice("登录已失效，请重新绑定");
+    } else {
+      setNotice("拉取备份列表失败");
+    }
+  };
+
+  useEffect(() => {
+    void reload();
+  }, [api.isBound]);
+
+  return (
+    <div className="space-y-2.5 rounded-xl border border-m3-outline-variant/40 bg-m3-surface-container-low p-4 shadow-sm">
+      <div className="text-[18px] font-semibold text-m3-on-surface">备份与恢复</div>
+      <p className="text-[13px] text-m3-on-surface-variant">
+        备份保存在小主机数据目录 backups/ 下，恢复前会自动保留一份当前快照。
+      </p>
+
+      {!api.isBound ? (
+        <p className="text-[13px] text-m3-on-surface-variant">绑定小主机后可手动创建、下载和恢复备份。</p>
+      ) : (
+        <>
+          <div className="flex gap-2">
+            <button
+              type="button"
+              disabled={busy}
+              onClick={async () => {
+                setBusy(true);
+                const { data, error } = await api.createBackup();
+                setBusy(false);
+                if (!error && data?.ok && data.backup) {
+                  setNotice(`已创建备份：${data.backup.name}`);
+                  void reload();
+                } else {
+                  setNotice("备份失败，请检查小主机磁盘空间与连接");
+                }
+              }}
+              className="flex-1 rounded-full bg-m3-primary py-2 text-sm font-medium text-m3-on-primary disabled:opacity-50"
+            >
+              立即备份
+            </button>
+            <button
+              type="button"
+              disabled={busy}
+              onClick={() => void reload()}
+              className="rounded-full border border-m3-outline px-4 py-2 text-sm font-medium text-m3-primary"
+            >
+              刷新
+            </button>
+          </div>
+
+          {backups.length === 0 ? (
+            <p className="text-[13px] text-m3-on-surface-variant">暂无备份文件。</p>
+          ) : (
+            <div className="space-y-2">
+              {backups.slice(0, 8).map((b) => (
+                <div key={b.name} className="space-y-1 border-b border-m3-outline-variant/50 pb-2 last:border-b-0">
+                  <div className="truncate text-[13px] font-medium text-m3-on-surface">{b.name}</div>
+                  <div className="text-[12px] text-m3-on-surface-variant">
+                    {(b.size_bytes / 1024).toFixed(1)} KB · {b.created_at.slice(0, 16).replace("T", " ")}
+                  </div>
+                  <div className="flex flex-wrap gap-2 pt-0.5">
+                    <button
+                      type="button"
+                      disabled={busy}
+                      onClick={async () => {
+                        const res = await api.downloadBackup(b.name);
+                        setNotice(res.ok ? "已开始下载备份" : "下载失败");
+                      }}
+                      className="rounded-full border border-m3-outline px-3 py-1 text-xs text-m3-primary"
+                    >
+                      下载
+                    </button>
+                    {confirmRestore === b.name ? (
+                      <>
+                        <button
+                          type="button"
+                          disabled={busy}
+                          onClick={async () => {
+                            setBusy(true);
+                            const { data, error } = await api.restoreBackup(b.name);
+                            setBusy(false);
+                            setConfirmRestore(null);
+                            if (!error && data?.ok) {
+                              setNotice(`已从 ${b.name} 恢复，安全备份：${data.safety_backup}`);
+                              onRestored();
+                              void reload();
+                            } else {
+                              setNotice("恢复失败，请检查备份文件是否完整");
+                            }
+                          }}
+                          className="rounded-full bg-m3-primary px-3 py-1 text-xs text-m3-on-primary"
+                        >
+                          确认恢复
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => setConfirmRestore(null)}
+                          className="rounded-full border border-m3-outline px-3 py-1 text-xs text-m3-primary"
+                        >
+                          取消
+                        </button>
+                      </>
+                    ) : (
+                      <button
+                        type="button"
+                        disabled={busy}
+                        onClick={() => setConfirmRestore(b.name)}
+                        className="rounded-full border border-m3-outline px-3 py-1 text-xs text-m3-primary"
+                      >
+                        恢复
+                      </button>
+                    )}
+                    <button
+                      type="button"
+                      disabled={busy}
+                      onClick={async () => {
+                        setBusy(true);
+                        const { data, error } = await api.deleteBackup(b.name);
+                        setBusy(false);
+                        if (!error && data?.ok) {
+                          setNotice(`已删除 ${b.name}`);
+                          void reload();
+                        } else {
+                          setNotice("删除失败");
+                        }
+                      }}
+                      className="rounded-full border border-m3-outline px-3 py-1 text-xs text-m3-error"
+                    >
+                      删除
+                    </button>
+                  </div>
+                </div>
+              ))}
+            </div>
+          )}
+        </>
+      )}
+      {notice && <p className="text-[13px] text-m3-on-surface-variant">{notice}</p>}
+    </div>
+  );
+}
+
+function AuditLogCard() {
+  const api = fromPrefs();
+  const [entries, setEntries] = useState<AuditEntryRow[]>([]);
+  const [notice, setNotice] = useState<string | null>(null);
+
+  const reload = async () => {
+    if (!api.isBound) return;
+    const { data, error } = await api.auditLogs();
+    if (!error && data?.ok && data.entries) {
+      setEntries(data.entries);
+      setNotice(null);
+    } else {
+      setNotice("审计日志拉取失败");
+    }
+  };
+
+  useEffect(() => {
+    void reload();
+  }, [api.isBound]);
+
+  return (
+    <div className="space-y-2 rounded-xl border border-m3-outline-variant/40 bg-m3-surface-container-low p-4 shadow-sm">
+      <div className="flex items-center justify-between">
+        <div className="text-[18px] font-semibold text-m3-on-surface">安全审计日志</div>
+        {api.isBound && (
+          <button
+            type="button"
+            onClick={() => void reload()}
+            className="text-xs font-medium text-m3-primary"
+          >
+            刷新
+          </button>
+        )}
+      </div>
+      {!api.isBound ? (
+        <p className="text-[13px] text-m3-on-surface-variant">
+          绑定小主机后，配对、改角色、踢人、改名、备份恢复等关键操作都会记录在这里。
+        </p>
+      ) : entries.length === 0 ? (
+        <p className="text-[13px] text-m3-on-surface-variant">{notice ?? "暂无记录。"}</p>
+      ) : (
+        <div className="max-h-56 space-y-1.5 overflow-y-auto pr-1">
+          {entries.slice(0, 30).map((e) => (
+            <div key={e.id} className="border-b border-m3-outline-variant/40 pb-1.5 text-[12px] last:border-b-0">
+              <div className="text-m3-on-surface">{e.detail}</div>
+              <div className="text-m3-on-surface-variant">
+                {e.actor_name} · {e.created_at.replace("T", " ").slice(0, 16)}
+              </div>
+            </div>
+          ))}
+        </div>
+      )}
+    </div>
+  );
+}
+
+function NetworkInfoCard() {
+  const api = fromPrefs();
+  const [healthText, setHealthText] = useState("尚未检测");
+
+  return (
+    <InfoCard
+      title="连接与远程访问"
+      body={`当前地址：${api.isBound ? api.baseUrl : "未绑定"}\n健康状态：${healthText}\n建议只在家里局域网或 Tailscale 私网使用，不要把端口直接暴露到公网。`}
+      action={api.isBound ? "检测连通性" : null}
+      onAction={() => {
+        api.health().then(({ data, error }) => {
+          setHealthText(!error && data?.ok ? "正常在线" : "连不上后端");
+        });
+      }}
+    />
   );
 }

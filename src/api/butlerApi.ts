@@ -13,6 +13,55 @@ export interface BindingPrefs {
   user: string;
   role: string;
   device_id: number;
+  large_text: boolean;
+  notify_enabled: boolean;
+  read_cursors: Record<string, number>;
+}
+
+export interface ReminderItem {
+  id: number;
+  creator: string;
+  creator_device_id?: number;
+  target: string;
+  matter: string;
+  trigger_at: string;
+  repeat?: string | null;
+  status: string;
+  created_at?: string;
+}
+
+export interface ConversationRow {
+  key: string;
+  peer_device_id: number | null;
+  name: string;
+  role?: string;
+  last_id: number;
+  last_message: string;
+  last_time: string;
+}
+
+export interface ChatMessageRow {
+  id: number;
+  device_id: number;
+  to_device_id?: number | null;
+  sender: string;
+  text: string;
+  created_at: string;
+}
+
+export interface BackupMetaRow {
+  name: string;
+  size_bytes: number;
+  created_at: string;
+}
+
+export interface AuditEntryRow {
+  id: number;
+  action: string;
+  actor_id: number | null;
+  actor_name: string;
+  detail: string;
+  created_at: string;
 }
 
 const STORAGE_KEY = "butler_prefs_v1";
@@ -20,7 +69,18 @@ const STORAGE_KEY = "butler_prefs_v1";
 export function loadPrefs(): BindingPrefs {
   try {
     const raw = localStorage.getItem(STORAGE_KEY);
-    if (!raw) return { base_url: "", token: "", user: "", role: "", device_id: 0 };
+    if (!raw) {
+      return {
+        base_url: "",
+        token: "",
+        user: "",
+        role: "",
+        device_id: 0,
+        large_text: false,
+        notify_enabled: false,
+        read_cursors: {},
+      };
+    }
     const parsed = JSON.parse(raw) as Partial<BindingPrefs>;
     return {
       base_url: typeof parsed.base_url === "string" ? parsed.base_url : "",
@@ -28,9 +88,24 @@ export function loadPrefs(): BindingPrefs {
       user: typeof parsed.user === "string" ? parsed.user : "",
       role: typeof parsed.role === "string" ? parsed.role : "",
       device_id: typeof parsed.device_id === "number" ? parsed.device_id : 0,
+      large_text: Boolean(parsed.large_text),
+      notify_enabled: Boolean(parsed.notify_enabled),
+      read_cursors:
+        parsed.read_cursors && typeof parsed.read_cursors === "object" && !Array.isArray(parsed.read_cursors)
+          ? (parsed.read_cursors as Record<string, number>)
+          : {},
     };
   } catch {
-    return { base_url: "", token: "", user: "", role: "", device_id: 0 };
+    return {
+      base_url: "",
+      token: "",
+      user: "",
+      role: "",
+      device_id: 0,
+      large_text: false,
+      notify_enabled: false,
+      read_cursors: {},
+    };
   }
 }
 
@@ -44,9 +119,31 @@ export function savePrefs(prefs: Partial<BindingPrefs>): BindingPrefs {
   return next;
 }
 
+export function setReadCursor(key: string, lastId: number): void {
+  const prefs = loadPrefs();
+  const cur = prefs.read_cursors[key] ?? 0;
+  if (lastId > cur) {
+    savePrefs({ read_cursors: { ...prefs.read_cursors, [key]: lastId } });
+  }
+}
+
 export function clearPrefs(): void {
+  const prefs = loadPrefs();
   try {
-    localStorage.removeItem(STORAGE_KEY);
+    // 解除绑定时保留大字模式等本机显示偏好，仅清除绑定身份与已读游标
+    localStorage.setItem(
+      STORAGE_KEY,
+      JSON.stringify({
+        base_url: "",
+        token: "",
+        user: "",
+        role: "",
+        device_id: 0,
+        large_text: prefs.large_text,
+        notify_enabled: prefs.notify_enabled,
+        read_cursors: {},
+      }),
+    );
   } catch {
     // ignore
   }
@@ -164,6 +261,10 @@ export class ButlerApi {
     return rawRequest<T>(this.baseUrl, this.token, method, path, body);
   }
 
+  health() {
+    return rawRequest<{ service?: string; port?: number }>(this.baseUrl, "", "GET", "/api/health");
+  }
+
   status() {
     return this.req<{
       system?: {
@@ -179,20 +280,11 @@ export class ButlerApi {
 
   reminders(status: string | null = null) {
     const q = status ? `?status=${encodeURIComponent(status)}` : "";
-    return this.req<{
-      reminders?: Array<{
-        id: number;
-        target: string;
-        matter: string;
-        trigger_at: string;
-        repeat?: string | null;
-        status: string;
-      }>;
-    }>("GET", `/api/reminders${q}`);
+    return this.req<{ reminders?: ReminderItem[] }>("GET", `/api/reminders${q}`);
   }
 
   dueReminders() {
-    return this.req("GET", "/api/reminders/due");
+    return this.req<{ due?: ReminderItem[] }>("GET", "/api/reminders/due");
   }
 
   ackReminder(id: number, triggerAt?: string | null) {
@@ -203,8 +295,30 @@ export class ButlerApi {
 
   createReminderByText(text: string) {
     return this.req<{
-      reminder?: { id: number; target: string; matter: string; trigger_at: string };
+      reminder?: ReminderItem;
+      result?: { action?: string; keyword?: string; delay?: Record<string, number>; trigger_at?: string | null };
     }>("POST", "/api/reminders", { text });
+  }
+
+  createReminder(payload: {
+    target: string;
+    matter: string;
+    trigger_at: string;
+    repeat?: string | null;
+    confirmed?: boolean;
+  }) {
+    return this.req<{ reminder?: ReminderItem }>("POST", "/api/reminders", {
+      ...payload,
+      repeat: payload.repeat || null,
+      confirmed: payload.confirmed ?? true,
+    });
+  }
+
+  updateReminder(
+    id: number,
+    payload: { target?: string; matter?: string; trigger_at?: string; repeat?: string | null },
+  ) {
+    return this.req<{ reminder?: ReminderItem }>("PATCH", `/api/reminders/${id}`, payload);
   }
 
   confirmReminder(id: number) {
@@ -233,39 +347,101 @@ export class ButlerApi {
       mem_total_gb?: number;
       tier_name?: string;
       recommended?: string[];
+      saved_selected?: string[] | null;
+      saved_updated_at?: string | null;
       catalog?: Record<string, { name: string; mem_gb: number; note?: string }>;
       advice?: string;
     }>("POST", "/api/services/recommend", body);
   }
 
-  adminAction(action: string, confirmed: boolean) {
-    return this.req("POST", "/api/admin/action", { action, confirmed });
+  adminAction(action: string, confirmed: boolean, selected?: string[]) {
+    const body: Record<string, unknown> = { action, confirmed };
+    if (selected) body.selected = selected;
+    return this.req<{ status?: string; selected?: string[]; updated_at?: string }>(
+      "POST",
+      "/api/admin/action",
+      body,
+    );
   }
 
-  chatMessages(sinceId: number | null, limit = 50) {
+  auditLogs() {
+    return this.req<{ entries?: AuditEntryRow[] }>("GET", "/api/admin/audit");
+  }
+
+  listBackups() {
+    return this.req<{ backups?: BackupMetaRow[] }>("GET", "/api/admin/backups");
+  }
+
+  createBackup() {
+    return this.req<{ backup?: BackupMetaRow }>("POST", "/api/admin/backups", {});
+  }
+
+  restoreBackup(name: string) {
+    return this.req<{ restored?: string; safety_backup?: string }>(
+      "POST",
+      `/api/admin/backups/${encodeURIComponent(name)}/restore`,
+      {},
+    );
+  }
+
+  deleteBackup(name: string) {
+    return this.req<{ deleted?: string }>(
+      "DELETE",
+      `/api/admin/backups/${encodeURIComponent(name)}`,
+    );
+  }
+
+  async downloadBackup(name: string): Promise<{ ok: boolean; error?: string }> {
+    if (!this.isBound || !isAllowedBaseUrl(this.baseUrl)) {
+      return { ok: false, error: "not_bound" };
+    }
+    try {
+      const resp = await fetch(
+        `${this.baseUrl}/api/admin/backups/${encodeURIComponent(name)}/download`,
+        { headers: { Authorization: `Bearer ${this.token}` } },
+      );
+      if (!resp.ok) return { ok: false, error: `http_${resp.status}` };
+      const blob = await resp.blob();
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement("a");
+      a.href = url;
+      a.download = name;
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      URL.revokeObjectURL(url);
+      return { ok: true };
+    } catch {
+      return { ok: false, error: "network_error" };
+    }
+  }
+
+  conversations() {
+    return this.req<{ conversations?: ConversationRow[] }>("GET", "/api/chat/conversations");
+  }
+
+  chatMessages(
+    sinceId: number | null,
+    limit = 50,
+    peerId: number | null = null,
+    beforeId: number | null = null,
+  ) {
     const clamped = Math.max(1, Math.min(200, limit));
-    const q = sinceId !== null ? `?limit=${clamped}&since_id=${sinceId}` : `?limit=${clamped}`;
+    const params = new URLSearchParams({ limit: String(clamped) });
+    if (sinceId !== null) params.set("since_id", String(sinceId));
+    if (beforeId !== null) params.set("before_id", String(beforeId));
+    if (peerId !== null) params.set("peer_id", String(peerId));
     return this.req<{
-      messages?: Array<{
-        id: number;
-        device_id: number;
-        sender: string;
-        text: string;
-        created_at: string;
-      }>;
-    }>("GET", `/api/chat/messages${q}`);
+      messages?: ChatMessageRow[];
+      has_more?: boolean;
+      deleted_ids?: number[];
+    }>("GET", `/api/chat/messages?${params.toString()}`);
   }
 
-  sendChatMessage(text: string) {
-    return this.req<{
-      message?: {
-        id: number;
-        device_id: number;
-        sender: string;
-        text: string;
-        created_at: string;
-      };
-    }>("POST", "/api/chat/messages", { text });
+  sendChatMessage(text: string, toDeviceId: number | null = null) {
+    const body: Record<string, unknown> = { text };
+    if (toDeviceId !== null) body.to_device_id = toDeviceId;
+    return this.req<{ message?: ChatMessageRow }>("POST", "/api/chat/messages", body);
   }
 
   deleteChatMessage(id: number) {
@@ -273,7 +449,7 @@ export class ButlerApi {
   }
 
   createPairingCode() {
-    return this.req<{ code?: string }>("POST", "/api/pairing-code", {});
+    return this.req<{ code?: string; active_count?: number }>("POST", "/api/pairing-code", {});
   }
 
   family() {
@@ -302,6 +478,14 @@ export class ButlerApi {
 
   setDeviceRole(id: number, role: "admin" | "member") {
     return this.req("POST", `/api/devices/${id}/role`, { role });
+  }
+
+  renameDevice(id: number, user: string) {
+    return this.req<{ device?: { id: number; user: string; role: string } }>(
+      "POST",
+      `/api/devices/${id}/rename`,
+      { user },
+    );
   }
 
   revokeDevice(id: number) {

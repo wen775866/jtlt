@@ -1,7 +1,7 @@
 /**
  * 家庭AI管家 Express 后端服务（由原 server/app.py 迁移至 Node.js + TypeScript）。
  * 端口：process.env.PORT || 3000，绑定 0.0.0.0。
- * 鉴权：除 POST /api/pair 外，所有 /api/* 均须带 Authorization: Bearer <令牌>。
+ * 鉴权：除 GET /api/health 和 POST /api/pair 外，所有 /api/* 均须带 Authorization: Bearer <令牌>。
  */
 import express from "express";
 import type { NextFunction, Request, Response } from "express";
@@ -11,18 +11,32 @@ import { fileURLToPath } from "node:url";
 import os from "node:os";
 
 import { parseReminderText } from "./backend/parser.ts";
-import { ChatStore, ReminderStore } from "./backend/store.ts";
-import type { ChatSnapshot, ReminderSnapshot } from "./backend/store.ts";
+import {
+  AuditStore,
+  ChatStore,
+  dmChannel,
+  messageChannel,
+  nowLocalIso,
+  ReminderStore,
+} from "./backend/store.ts";
+import type { AuditSnapshot, ChatSnapshot, ReminderSnapshot } from "./backend/store.ts";
 import { AuthStore } from "./backend/auth.ts";
 import type { AuthSnapshot } from "./backend/auth.ts";
 import { JsonStateFile } from "./backend/persist.ts";
-import { detectSystem, recommendServices } from "./backend/systemInfo.ts";
+import type { PersistedState, SavedServiceConfig } from "./backend/persist.ts";
+import { detectSystem, recommendServices, SERVICES } from "./backend/systemInfo.ts";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const PORT = Number.parseInt(process.env.PORT || "3000", 10) || 3000;
 const MAX_BODY_BYTES = 1024 * 1024;
 const ASR_AUDIO_DIR = process.env.ASR_AUDIO_DIR || "";
 const ASR_MODEL_DIR = process.env.ASR_MODEL_DIR || "";
+const ALLOWED_CORS_ORIGINS = new Set(
+  (process.env.CORS_ORIGINS || "")
+    .split(",")
+    .map((s) => s.trim())
+    .filter(Boolean),
+);
 
 const ADMIN_CONFIRM_ACTIONS = new Set([
   "restart_service",
@@ -36,7 +50,14 @@ const FORBIDDEN_ACTIONS = new Set([
   "open_remote_entry",
   "run_shell",
 ]);
-const REMINDER_STATUSES = new Set(["pending", "confirmed", "triggered", "done", "cancelled"]);
+const REMINDER_STATUSES = new Set([
+  "pending",
+  "confirmed",
+  "triggered",
+  "done",
+  "cancelled",
+  "history",
+]);
 const DELAY_KEYS: Record<string, number> = {
   seconds: 1,
   minutes: 60,
@@ -54,24 +75,35 @@ const DATA_FILE = process.env.DATA_FILE
     );
 const stateFile = new JsonStateFile(DATA_FILE);
 const savedState = stateFile.load();
+let savedConfig: SavedServiceConfig | undefined = savedState.config;
+
+let batchSaving = false;
+function currentStateSnapshot(): PersistedState {
+  return {
+    version: 1,
+    auth: authStore.snapshot(),
+    reminders: reminderStore.snapshot(),
+    chat: chatStore.snapshot(),
+    audit: auditStore.snapshot(),
+    config: savedConfig,
+  };
+}
 function saveState(): void {
+  if (batchSaving) return;
   try {
-    stateFile.save({
-      version: 1,
-      auth: authStore.snapshot(),
-      reminders: reminderStore.snapshot(),
-      chat: chatStore.snapshot(),
-    });
+    stateFile.save(currentStateSnapshot());
   } catch (err) {
     console.error("[persist] 保存数据失败:", err);
   }
 }
+
 const reminderStore = new ReminderStore(
   savedState.reminders as ReminderSnapshot | undefined,
   saveState,
 );
 const authStore = new AuthStore(savedState.auth as AuthSnapshot | undefined, saveState);
 const chatStore = new ChatStore(savedState.chat as ChatSnapshot | undefined, saveState);
+const auditStore = new AuditStore(savedState.audit as AuditSnapshot | undefined, saveState);
 
 type AuthedDevice = {
   id: number;
@@ -116,7 +148,7 @@ function validateTriggerAt(value: unknown): string {
 }
 
 function validateRepeat(value: unknown): string | null {
-  if (value === undefined || value === null) return null;
+  if (value === undefined || value === null || value === "") return null;
   if (
     typeof value !== "string" ||
     !/^(daily|weekly|monthly(:([1-9]|[12]\d|3[01]))?)$/.test(value)
@@ -152,6 +184,18 @@ function validateDelay(value: unknown): Record<string, number> {
     throw new BadRequest("invalid_delay");
   }
   return result;
+}
+
+function canManageReminder(
+  existing: { creator_device_id?: number; creator: string; target: string },
+  device: AuthedDevice,
+): boolean {
+  if (device.role === "admin") return true;
+  return (
+    existing.creator_device_id === device.id ||
+    (existing.creator_device_id === undefined && existing.creator === device.user) ||
+    existing.target === device.user
+  );
 }
 
 function getDevice(req: Request): AuthedDevice | null {
@@ -214,6 +258,22 @@ function wrap(fn: (req: Request, res: Response) => void) {
 const app = express();
 app.use(express.json({ limit: MAX_BODY_BYTES }));
 
+// 可选白名单 CORS（仅在显式配置 CORS_ORIGINS 时开启，绝不使用通配符 *）
+app.use((req, res, next) => {
+  const origin = req.headers.origin;
+  if (origin && ALLOWED_CORS_ORIGINS.has(origin)) {
+    res.setHeader("Access-Control-Allow-Origin", origin);
+    res.setHeader("Vary", "Origin");
+    res.setHeader("Access-Control-Allow-Methods", "GET,POST,PUT,PATCH,DELETE,OPTIONS");
+    res.setHeader("Access-Control-Allow-Headers", "Authorization,Content-Type");
+    if (req.method === "OPTIONS") {
+      res.status(204).end();
+      return;
+    }
+  }
+  next();
+});
+
 // 处理 body-parser 的 JSON 错误 / 413 错误
 app.use((err: unknown, _req: Request, res: Response, next: NextFunction) => {
   if (err && typeof err === "object") {
@@ -235,7 +295,7 @@ app.get("/api/health", (_req, res) => {
   res.json({ ok: true, service: "family-butler", port: PORT });
 });
 
-// 唯一免令牌接口：配对换令牌
+// 唯一免令牌业务接口：配对换令牌
 app.post(
   "/api/pair",
   wrap((req, res) => {
@@ -260,6 +320,12 @@ app.post(
       });
       return;
     }
+    auditStore.log(
+      "pair_device",
+      result.id,
+      result.user,
+      `绑定设备：${result.device_name}（${result.role === "admin" ? "管理员" : "成员"}）`,
+    );
     res.json({
       ok: true,
       token,
@@ -276,10 +342,12 @@ app.post(
     const device = requireAuth(req, res);
     if (!device || !requireAdmin(device, res)) return;
     const { code, expires } = authStore.createAdminCode(device.id);
+    auditStore.log("create_pairing_code", device.id, device.user, "生成家人配对码（10 分钟有效）");
     res.json({
       ok: true,
       code,
       expires_at: expires.toISOString(),
+      active_count: authStore.activeCodeCount(),
       message: "把配对码告诉家人，10 分钟内在设置里绑定，一次有效",
     });
   }),
@@ -324,10 +392,46 @@ app.post(
     if (!/^\d+$/.test(rawId)) throw new BadRequest("invalid_device_id");
     const id = Number.parseInt(rawId, 10);
     const [dev, err] = authStore.setRole(id, role);
-    if (err) {
-      res.status(err === "last_admin" ? 409 : 404).json({ ok: false, error: err });
+    if (err || !dev) {
+      res.status(err === "last_admin" ? 409 : 404).json({ ok: false, error: err || "device_not_found" });
       return;
     }
+    auditStore.log(
+      "change_role",
+      device.id,
+      device.user,
+      `将 ${dev.user}（#${dev.id}）角色设为${role === "admin" ? "管理员" : "成员"}`,
+    );
+    res.json({ ok: true, device: dev });
+  }),
+);
+
+app.post(
+  "/api/devices/:id/rename",
+  wrap((req, res) => {
+    const device = requireAuth(req, res);
+    if (!device) return;
+    const rawId = String(req.params.id);
+    if (!/^\d+$/.test(rawId)) throw new BadRequest("invalid_device_id");
+    const id = Number.parseInt(rawId, 10);
+    if (device.role !== "admin" && device.id !== id) {
+      res.status(403).json({ ok: false, error: "forbidden", message: "只能修改自己的昵称" });
+      return;
+    }
+    const data = asBodyObj(req);
+    const user = requireStr(data, "user", 50, true)!.trim();
+    const prev = authStore.getDevice(id);
+    const [dev, err] = authStore.rename(id, user);
+    if (err || !dev) {
+      res.status(404).json({ ok: false, error: err || "device_not_found" });
+      return;
+    }
+    auditStore.log(
+      "rename_device",
+      device.id,
+      device.user,
+      `修改昵称：${prev?.user ?? ""} -> ${dev.user}（#${dev.id}）`,
+    );
     res.json({ ok: true, device: dev });
   }),
 );
@@ -341,10 +445,11 @@ app.post(
     if (!/^\d+$/.test(rawId)) throw new BadRequest("invalid_device_id");
     const id = Number.parseInt(rawId, 10);
     const [dev, err] = authStore.revoke(id);
-    if (err) {
-      res.status(err === "last_admin" ? 409 : 404).json({ ok: false, error: err });
+    if (err || !dev) {
+      res.status(err === "last_admin" ? 409 : 404).json({ ok: false, error: err || "device_not_found" });
       return;
     }
+    auditStore.log("revoke_device", device.id, device.user, `移除设备：${dev.user}（${dev.device_name}）`);
     res.json({ ok: true, device: dev });
   }),
 );
@@ -358,10 +463,11 @@ app.delete(
     if (!/^\d+$/.test(rawId)) throw new BadRequest("invalid_device_id");
     const id = Number.parseInt(rawId, 10);
     const [dev, err] = authStore.revoke(id);
-    if (err) {
-      res.status(err === "last_admin" ? 409 : 404).json({ ok: false, error: err });
+    if (err || !dev) {
+      res.status(err === "last_admin" ? 409 : 404).json({ ok: false, error: err || "device_not_found" });
       return;
     }
+    auditStore.log("revoke_device", device.id, device.user, `移除设备：${dev.user}（${dev.device_name}）`);
     res.json({ ok: true, device: dev });
   }),
 );
@@ -382,32 +488,91 @@ app.get(
   }),
 );
 
+// 会话列表：家庭群 + 已绑定家人的私聊摘要
+app.get(
+  "/api/chat/conversations",
+  wrap((req, res) => {
+    const device = requireAuth(req, res);
+    if (!device) return;
+    const groupLast = chatStore.lastMessage("group");
+    const list: Array<{
+      key: string;
+      peer_device_id: number | null;
+      name: string;
+      role?: string;
+      last_id: number;
+      last_message: string;
+      last_time: string;
+    }> = [
+      {
+        key: "group",
+        peer_device_id: null,
+        name: "家庭群",
+        last_id: groupLast?.id ?? 0,
+        last_message: groupLast ? `${groupLast.sender}：${groupLast.text}` : "暂无消息，点开聊聊",
+        last_time: groupLast?.created_at ?? "",
+      },
+    ];
+    for (const m of authStore.listFamily()) {
+      if (m.id === device.id) continue;
+      const ch = dmChannel(device.id, m.id);
+      const last = chatStore.lastMessage(ch);
+      list.push({
+        key: `dm:${m.id}`,
+        peer_device_id: m.id,
+        name: m.user,
+        role: m.role,
+        last_id: last?.id ?? 0,
+        last_message: last ? `${last.sender}：${last.text}` : "发条私聊消息",
+        last_time: last?.created_at ?? "",
+      });
+    }
+    res.json({ ok: true, conversations: list });
+  }),
+);
+
 app.get(
   "/api/chat/messages",
   wrap((req, res) => {
     const device = requireAuth(req, res);
     if (!device) return;
     let sinceId: number | null = null;
+    let beforeId: number | null = null;
     let limit = 50;
+    let channel = "group";
+
+    if (req.query.peer_id !== undefined && req.query.peer_id !== "") {
+      const rawPeer = String(req.query.peer_id);
+      if (!/^\d+$/.test(rawPeer)) throw new BadRequest("invalid_peer_id");
+      const peerId = Number.parseInt(rawPeer, 10);
+      if (peerId === device.id) throw new BadRequest("invalid_peer_id");
+      const peer = authStore.getDevice(peerId);
+      if (!peer) {
+        res.status(404).json({ ok: false, error: "peer_not_found" });
+        return;
+      }
+      channel = dmChannel(device.id, peerId);
+    }
+
     if (req.query.since_id !== undefined) {
       const raw = String(req.query.since_id);
-      if (!/^\d+$/.test(raw)) {
-        throw new BadRequest("invalid_since_id");
-      }
+      if (!/^\d+$/.test(raw)) throw new BadRequest("invalid_since_id");
       sinceId = Number.parseInt(raw, 10);
+    }
+    if (req.query.before_id !== undefined) {
+      const raw = String(req.query.before_id);
+      if (!/^\d+$/.test(raw)) throw new BadRequest("invalid_before_id");
+      beforeId = Number.parseInt(raw, 10);
     }
     if (req.query.limit !== undefined) {
       const raw = String(req.query.limit);
-      if (!/^\d+$/.test(raw)) {
-        throw new BadRequest("invalid_limit");
-      }
+      if (!/^\d+$/.test(raw)) throw new BadRequest("invalid_limit");
       const parsed = Number.parseInt(raw, 10);
-      if (parsed < 1 || parsed > 200) {
-        throw new BadRequest("invalid_limit");
-      }
+      if (parsed < 1 || parsed > 200) throw new BadRequest("invalid_limit");
       limit = parsed;
     }
-    res.json({ ok: true, messages: chatStore.list(sinceId, limit) });
+    const { messages, hasMore, deletedIds } = chatStore.list(sinceId, limit, channel, beforeId);
+    res.json({ ok: true, messages, has_more: hasMore, deleted_ids: deletedIds });
   }),
 );
 
@@ -418,7 +583,20 @@ app.post(
     if (!device) return;
     const data = asBodyObj(req);
     const text = requireStr(data, "text", 2000, true)!;
-    const msg = chatStore.send(device.id, device.user, text.trim());
+    let toDeviceId: number | null = null;
+    if (data.to_device_id !== undefined && data.to_device_id !== null) {
+      if (typeof data.to_device_id !== "number" || !Number.isInteger(data.to_device_id) || data.to_device_id <= 0) {
+        throw new BadRequest("invalid_to_device_id");
+      }
+      if (data.to_device_id === device.id) throw new BadRequest("invalid_to_device_id");
+      const peer = authStore.getDevice(data.to_device_id);
+      if (!peer || peer.revoked_at !== null) {
+        res.status(404).json({ ok: false, error: "peer_not_found" });
+        return;
+      }
+      toDeviceId = peer.id;
+    }
+    const msg = chatStore.send(device.id, device.user, text.trim(), toDeviceId);
     res.status(201).json({ ok: true, message: msg });
   }),
 );
@@ -431,10 +609,22 @@ app.delete(
     const rawId = String(req.params.id);
     if (!/^\d+$/.test(rawId)) throw new BadRequest("not_found", 404);
     const id = Number.parseInt(rawId, 10);
+    const existing = chatStore.get(id);
+    if (existing && messageChannel(existing) !== "group") {
+      const isParticipant =
+        existing.device_id === device.id || existing.to_device_id === device.id;
+      if (!isParticipant && device.role !== "admin") {
+        res.status(403).json({ ok: false, error: "forbidden" });
+        return;
+      }
+    }
     const [msg, err] = chatStore.delete(id, device.id, device.role === "admin");
-    if (err) {
-      res.status(err === "forbidden" ? 403 : 404).json({ ok: false, error: err });
+    if (err || !msg) {
+      res.status(err === "forbidden" ? 403 : 404).json({ ok: false, error: err || "not_found" });
       return;
+    }
+    if (msg.device_id !== device.id) {
+      auditStore.log("delete_other_chat", device.id, device.user, `删除了 ${msg.sender} 的消息（#${msg.id}）`);
     }
     res.json({ ok: true, message: msg });
   }),
@@ -469,7 +659,7 @@ app.get(
   wrap((req, res) => {
     const device = requireAuth(req, res);
     if (!device) return;
-    res.json({ ok: true, due: reminderStore.dueForDevice(device.id) });
+    res.json({ ok: true, due: reminderStore.dueForDevice(device.id, undefined, device.user) });
   }),
 );
 
@@ -510,6 +700,55 @@ app.post(
   }),
 );
 
+// 编辑提醒（创建人、目标对象或管理员）
+const handleUpdateReminder = wrap((req, res) => {
+  const device = requireAuth(req, res);
+  if (!device) return;
+  const idRaw = String(req.params.id);
+  if (!/^\d+$/.test(idRaw)) {
+    res.status(404).json({ ok: false, error: "not_found" });
+    return;
+  }
+  const rid = Number.parseInt(idRaw, 10);
+  const existing = reminderStore.get(rid);
+  if (!existing) {
+    res.status(404).json({ ok: false, error: "reminder_not_found" });
+    return;
+  }
+  if (!canManageReminder(existing, device)) {
+    res.status(403).json({
+      ok: false,
+      error: "forbidden",
+      message: "只能操作自己创建或发给自己的提醒",
+    });
+    return;
+  }
+  const data = asBodyObj(req);
+  const patch: {
+    target?: string;
+    matter?: string;
+    trigger_at?: string;
+    repeat?: string | null;
+  } = {};
+  if (data.target !== undefined) {
+    const t = requireStr(data, "target", 50, true)!.trim();
+    patch.target = t;
+  }
+  if (data.matter !== undefined) {
+    patch.matter = requireStr(data, "matter", 500, true)!.trim();
+  }
+  if (data.trigger_at !== undefined) {
+    patch.trigger_at = validateTriggerAt(data.trigger_at);
+  }
+  if (data.repeat !== undefined) {
+    patch.repeat = validateRepeat(data.repeat);
+  }
+  const updated = reminderStore.update(rid, patch);
+  res.json({ ok: true, reminder: updated });
+});
+app.patch("/api/reminders/:id", handleUpdateReminder);
+app.put("/api/reminders/:id", handleUpdateReminder);
+
 app.post(
   "/api/reminders/:id/:action",
   wrap((req, res) => {
@@ -528,19 +767,13 @@ app.post(
     // ack 是本机投递确认，不在此列。
     if (action !== "ack") {
       const existing = reminderStore.get(rid);
-      if (existing && device.role !== "admin") {
-        const mine =
-          existing.creator_device_id === device.id ||
-          (existing.creator_device_id === undefined && existing.creator === device.user) ||
-          existing.target === device.user;
-        if (!mine) {
-          res.status(403).json({
-            ok: false,
-            error: "forbidden",
-            message: "只能操作自己创建或发给自己的提醒",
-          });
-          return;
-        }
+      if (existing && !canManageReminder(existing, device)) {
+        res.status(403).json({
+          ok: false,
+          error: "forbidden",
+          message: "只能操作自己创建或发给自己的提醒",
+        });
+        return;
       }
     }
 
@@ -588,7 +821,12 @@ app.get(
     if (req.query.mem_gb !== undefined) {
       mem = validateMemGb(Number(req.query.mem_gb));
     }
-    res.json({ ok: true, ...recommendServices(mem) });
+    res.json({
+      ok: true,
+      ...recommendServices(mem),
+      saved_selected: savedConfig?.selected_services ?? null,
+      saved_updated_at: savedConfig?.updated_at ?? null,
+    });
   }),
 );
 
@@ -607,7 +845,12 @@ app.post(
       }
       selected = data.selected as string[];
     }
-    res.json({ ok: true, ...recommendServices(mem, selected) });
+    res.json({
+      ok: true,
+      ...recommendServices(mem, selected),
+      saved_selected: savedConfig?.selected_services ?? null,
+      saved_updated_at: savedConfig?.updated_at ?? null,
+    });
   }),
 );
 
@@ -628,15 +871,171 @@ app.post(
     }
     if (!requireAdmin(device, res)) return;
     if (!ADMIN_CONFIRM_ACTIONS.has(action)) throw new BadRequest("unknown_action");
+
+    let selectedServices: string[] | null = null;
+    if (action === "install_service" && data.selected !== undefined && data.selected !== null) {
+      if (
+        !Array.isArray(data.selected) ||
+        !data.selected.every((s) => typeof s === "string")
+      ) {
+        throw new BadRequest("invalid_selected");
+      }
+      const unique = Array.from(new Set(data.selected as string[]));
+      const unknown = unique.filter((s) => !(s in SERVICES));
+      if (unknown.length > 0) throw new BadRequest("unknown_service");
+      const rec = recommendServices(null, unique);
+      if (rec.over_budget) {
+        res.status(400).json({
+          ok: false,
+          error: "over_budget",
+          message: "所选服务超出安全内存预算，请取消部分服务后再保存",
+        });
+        return;
+      }
+      selectedServices = unique;
+    }
+
     if (!data.confirmed) {
       res.json({
         ok: false,
         need: "confirm",
-        message: `确认要执行 ${action} 吗？`,
+        message:
+          action === "install_service" && selectedServices
+            ? `确认保存并提交这 ${selectedServices.length} 项服务配置吗？`
+            : `确认要执行 ${action} 吗？`,
       });
       return;
     }
+
+    if (action === "install_service" && selectedServices) {
+      savedConfig = {
+        selected_services: selectedServices,
+        updated_at: nowLocalIso(),
+      };
+      saveState();
+      auditStore.log(
+        "save_service_config",
+        device.id,
+        device.user,
+        `保存服务方案：${selectedServices.join(", ")}`,
+      );
+      res.json({
+        ok: true,
+        action,
+        status: "saved_plan",
+        selected: selectedServices,
+        updated_at: savedConfig.updated_at,
+      });
+      return;
+    }
+
+    auditStore.log("admin_action", device.id, device.user, `确认动作：${action}`);
     res.json({ ok: true, action, status: "accepted" });
+  }),
+);
+
+// 管理员审计日志
+app.get(
+  "/api/admin/audit",
+  wrap((req, res) => {
+    const device = requireAuth(req, res);
+    if (!device || !requireAdmin(device, res)) return;
+    res.json({ ok: true, entries: auditStore.list(100) });
+  }),
+);
+
+// 管理员数据备份与恢复
+app.get(
+  "/api/admin/backups",
+  wrap((req, res) => {
+    const device = requireAuth(req, res);
+    if (!device || !requireAdmin(device, res)) return;
+    res.json({ ok: true, backups: stateFile.listBackups() });
+  }),
+);
+
+app.post(
+  "/api/admin/backups",
+  wrap((req, res) => {
+    const device = requireAuth(req, res);
+    if (!device || !requireAdmin(device, res)) return;
+    const backup = stateFile.createBackup(currentStateSnapshot());
+    auditStore.log("create_backup", device.id, device.user, `手动备份：${backup.name}`);
+    res.status(201).json({ ok: true, backup });
+  }),
+);
+
+app.get(
+  "/api/admin/backups/:name/download",
+  wrap((req, res) => {
+    const device = requireAuth(req, res);
+    if (!device || !requireAdmin(device, res)) return;
+    const name = String(req.params.name);
+    const fullPath = stateFile.resolveBackupPath(name);
+    if (!fullPath || !fs.existsSync(fullPath)) {
+      res.status(404).json({ ok: false, error: "backup_not_found" });
+      return;
+    }
+    res.download(fullPath, name);
+  }),
+);
+
+app.post(
+  "/api/admin/backups/:name/restore",
+  wrap((req, res) => {
+    const device = requireAuth(req, res);
+    if (!device || !requireAdmin(device, res)) return;
+    const name = String(req.params.name);
+    if (!stateFile.resolveBackupPath(name)) {
+      res.status(400).json({ ok: false, error: "invalid_backup_name" });
+      return;
+    }
+    let snapshot: PersistedState | null = null;
+    try {
+      snapshot = stateFile.readBackup(name);
+    } catch {
+      res.status(400).json({ ok: false, error: "invalid_backup_format" });
+      return;
+    }
+    if (!snapshot) {
+      res.status(404).json({ ok: false, error: "backup_not_found" });
+      return;
+    }
+    // 恢复前先自动留一份当前快照，防止误恢复
+    const safety = stateFile.createBackup(currentStateSnapshot(), "pre");
+    batchSaving = true;
+    try {
+      authStore.replaceFromSnapshot(snapshot.auth as AuthSnapshot | undefined);
+      reminderStore.replaceFromSnapshot(snapshot.reminders as ReminderSnapshot | undefined);
+      chatStore.replaceFromSnapshot(snapshot.chat as ChatSnapshot | undefined);
+      auditStore.replaceFromSnapshot(snapshot.audit as AuditSnapshot | undefined);
+      savedConfig = snapshot.config;
+    } finally {
+      batchSaving = false;
+    }
+    auditStore.log("restore_backup", device.id, device.user, `从 ${name} 恢复（已预留 ${safety.name}）`);
+    saveState();
+    res.json({ ok: true, restored: name, safety_backup: safety.name });
+  }),
+);
+
+app.delete(
+  "/api/admin/backups/:name",
+  wrap((req, res) => {
+    const device = requireAuth(req, res);
+    if (!device || !requireAdmin(device, res)) return;
+    const name = String(req.params.name);
+    if (!stateFile.resolveBackupPath(name)) {
+      res.status(400).json({ ok: false, error: "invalid_backup_name" });
+      return;
+    }
+    const deleted = stateFile.deleteBackup(name);
+    if (!deleted) {
+      res.status(404).json({ ok: false, error: "backup_not_found" });
+      return;
+    }
+    auditStore.log("delete_backup", device.id, device.user, `删除备份：${name}`);
+    res.json({ ok: true, deleted: name });
   }),
 );
 

@@ -1,54 +1,46 @@
 import { useEffect, useState } from "react";
-import { fromPrefs } from "../api/butlerApi";
+import { Plus } from "lucide-react";
+import { fromPrefs, loadPrefs, type ReminderItem } from "../api/butlerApi";
 import { InfoCard } from "./InfoCard";
 import { WeChatInputBar } from "./WeChatInputBar";
 
-interface Reminder {
-  title: string;
-  detail: string;
-  id: number | null;
-  status: string;
-}
+type FilterTab = "active" | "mine" | "family" | "history";
 
-const DEMO_REMINDERS: Reminder[] = [
-  { title: "提醒妈妈吃药", detail: "今晚 20:00", id: null, status: "confirmed" },
-  { title: "交电费", detail: "明天", id: null, status: "confirmed" },
-  { title: "妈妈生日", detail: "下周六", id: null, status: "confirmed" },
-  { title: "学校家长会", detail: "周五 15:00", id: null, status: "confirmed" },
-  {
-    title: "系统提醒",
-    detail: "相册备份昨晚失败，管理员可在设置里处理",
-    id: null,
-    status: "confirmed",
-  },
+const DEMO_REMINDERS: ReminderItem[] = [
+  { id: -1, creator: "妈妈", target: "妈妈", matter: "吃药", trigger_at: "2027-01-01T20:00:00", status: "confirmed" },
+  { id: -2, creator: "爸爸", target: "全家", matter: "交电费", trigger_at: "2027-01-02T09:00:00", status: "confirmed" },
+  { id: -3, creator: "爸爸", target: "孩子", matter: "家长会", trigger_at: "2027-01-03T15:00:00", status: "confirmed" },
 ];
 
-function parseReminderRow(r: {
-  id: number;
-  target: string;
-  matter: string;
-  trigger_at: string;
-  repeat?: string | null;
-  status?: string;
-}): Reminder {
-  const status = r.status ?? "confirmed";
-  const tags: string[] = [];
-  if (r.repeat) tags.push("重复");
-  if (status === "triggered") tags.push("已到时");
-  if (status === "pending") tags.push("待确认");
-  const timeText = r.trigger_at.replace("T", " ").slice(0, 16);
-  return {
-    title: `提醒${r.target}${r.matter}`,
-    detail: tags.length === 0 ? timeText : `${timeText} · ${tags.join(" · ")}`,
-    id: r.id,
-    status,
-  };
+const REPEAT_OPTIONS = [
+  { value: "", label: "不重复" },
+  { value: "daily", label: "每天" },
+  { value: "weekly", label: "每周" },
+  { value: "monthly", label: "每月" },
+];
+
+function repeatLabel(rep?: string | null): string | null {
+  if (!rep) return null;
+  if (rep === "daily") return "每天";
+  if (rep === "weekly") return "每周";
+  if (rep.startsWith("monthly")) return "每月";
+  return "重复";
 }
 
-export function ButlerScreen() {
-  const api = fromPrefs();
-  const [reminders, setReminders] = useState<Reminder[]>(api.isBound ? [] : DEMO_REMINDERS);
+function toLocalDatetimeInput(iso?: string | null): string {
+  if (iso && iso.length >= 16) return iso.slice(0, 16);
+  const d = new Date(Date.now() + 3600_000);
+  const pad = (n: number) => String(n).padStart(2, "0");
+  return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}T${pad(d.getHours())}:${pad(d.getMinutes())}`;
+}
+
+export function ButlerScreen({ bindingVersion = 0 }: { bindingVersion?: number }) {
+  const prefs = loadPrefs();
+  const api = fromPrefs(prefs);
+  const [filter, setFilter] = useState<FilterTab>("active");
+  const [reminders, setReminders] = useState<ReminderItem[]>(api.isBound ? [] : DEMO_REMINDERS);
   const [remindersLoaded, setRemindersLoaded] = useState(!api.isBound);
+  const [familyNames, setFamilyNames] = useState<string[]>(["我", "全家", "妈妈", "爸爸", "孩子"]);
   const [statusText, setStatusText] = useState(
     api.isBound
       ? "正在检测小主机状态…"
@@ -56,11 +48,28 @@ export function ButlerScreen() {
   );
   const [pendingConfirm, setPendingConfirm] = useState<string | null>(null);
   const [pendingId, setPendingId] = useState<number | null>(null);
+  const [matchedAction, setMatchedAction] = useState<{
+    action: "postpone" | "cancel";
+    reminder: ReminderItem;
+    delayMinutes?: number;
+  } | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
 
-  const loadAll = () => {
-    if (!api.isBound) return;
+  // 新建/编辑提醒弹窗表单
+  const [formOpen, setFormOpen] = useState(false);
+  const [editing, setEditing] = useState<ReminderItem | null>(null);
+  const [formTarget, setFormTarget] = useState("我");
+  const [formMatter, setFormMatter] = useState("");
+  const [formTime, setFormTime] = useState(toLocalDatetimeInput());
+  const [formRepeat, setFormRepeat] = useState("");
+
+  const loadAll = (tab: FilterTab = filter) => {
+    if (!api.isBound) {
+      setReminders(tab === "history" ? [] : DEMO_REMINDERS);
+      setRemindersLoaded(true);
+      return;
+    }
     api.status().then(({ data, error }) => {
       if (!error && data?.ok) {
         const sys = data.system;
@@ -85,14 +94,26 @@ export function ButlerScreen() {
       }
     });
 
-    api.reminders(null).then(({ data, error }) => {
+    api.family().then(({ data, error }) => {
+      if (!error && data?.ok && data.family) {
+        const names = Array.from(
+          new Set(["我", "全家", ...data.family.map((m) => m.user)]),
+        );
+        setFamilyNames(names);
+      }
+    });
+
+    const queryStatus = tab === "history" ? "history" : null;
+    api.reminders(queryStatus).then(({ data, error }) => {
       const arr = data?.reminders;
       if (!error && data?.ok && arr) {
-        setReminders(
-          arr
-            .filter((r) => ["pending", "confirmed", "triggered"].includes(r.status))
-            .map(parseReminderRow),
-        );
+        if (tab === "history") {
+          setReminders(arr);
+        } else {
+          setReminders(
+            arr.filter((r) => ["pending", "confirmed", "triggered"].includes(r.status)),
+          );
+        }
         setRemindersLoaded(true);
         setNotice((cur) =>
           cur === "小主机连不上，请检查局域网或远程连接" ? null : cur,
@@ -108,22 +129,117 @@ export function ButlerScreen() {
   };
 
   useEffect(() => {
-    loadAll();
-  }, [api.isBound, api.baseUrl]);
+    loadAll(filter);
+  }, [api.isBound, api.baseUrl, filter, bindingVersion]);
 
-  const sendText = async (text: string) => {
+  const openCreateForm = () => {
+    setEditing(null);
+    setFormTarget("我");
+    setFormMatter("");
+    setFormTime(toLocalDatetimeInput());
+    setFormRepeat("");
+    setFormOpen(true);
+  };
+
+  const openEditForm = (r: ReminderItem) => {
+    setEditing(r);
+    setFormTarget(r.target);
+    setFormMatter(r.matter);
+    setFormTime(toLocalDatetimeInput(r.trigger_at));
+    setFormRepeat(r.repeat?.startsWith("monthly") ? "monthly" : r.repeat || "");
+    setFormOpen(true);
+  };
+
+  const submitForm = async () => {
+    const matter = formMatter.trim();
+    if (!matter || !formTime) {
+      setNotice("请填写提醒内容和时间");
+      return;
+    }
+    const triggerAt = formTime.length === 16 ? `${formTime}:00` : formTime;
+    const repeat =
+      formRepeat === "monthly"
+        ? `monthly:${new Date(triggerAt).getDate() || 1}`
+        : formRepeat || null;
+
+    if (!api.isBound) {
+      if (editing) {
+        setReminders((prev) =>
+          prev.map((r) =>
+            r.id === editing.id
+              ? { ...r, target: formTarget, matter, trigger_at: triggerAt, repeat }
+              : r,
+          ),
+        );
+      } else {
+        setReminders((prev) => [
+          {
+            id: -Date.now(),
+            creator: "我",
+            target: formTarget,
+            matter,
+            trigger_at: triggerAt,
+            repeat,
+            status: "confirmed",
+          },
+          ...prev,
+        ]);
+      }
+      setFormOpen(false);
+      setNotice(editing ? "已更新（演示）" : "已添加（演示）");
+      return;
+    }
+
+    setBusy(true);
+    const res = editing
+      ? await api.updateReminder(editing.id, {
+          target: formTarget,
+          matter,
+          trigger_at: triggerAt,
+          repeat,
+        })
+      : await api.createReminder({
+          target: formTarget,
+          matter,
+          trigger_at: triggerAt,
+          repeat,
+          confirmed: true,
+        });
+    setBusy(false);
+
+    if (!res.error && res.data?.ok) {
+      setFormOpen(false);
+      setNotice(editing ? "提醒已更新" : "提醒已添加并生效");
+      loadAll(filter);
+    } else if (res.data?.error === "unauthorized") {
+      setNotice("登录已失效，请去「设置」重新绑定");
+    } else if (res.data?.error === "forbidden") {
+      setNotice("只能操作自己创建或发给自己的提醒");
+    } else {
+      setNotice("保存失败，请检查时间和网络");
+    }
+  };
+
+  const sendText = async (text: string): Promise<boolean> => {
+    setMatchedAction(null);
     if (!api.isBound) {
       setPendingConfirm(text);
-      return;
+      return true;
     }
     const { data, error } = await api.createReminderByText(text);
     if (error) {
       setNotice("发送失败，小主机连不上");
-    } else if (data?.error === "unauthorized") {
+      return false;
+    }
+    if (data?.error === "unauthorized") {
       setNotice("登录已失效，请去「设置」重新绑定小主机");
-    } else if (data?.need === "ask_time") {
-      setNotice(data.question || "什么时候提醒？");
-    } else if (data?.ok) {
+      return false;
+    }
+    if (data?.need === "ask_time") {
+      setNotice(data.question || "什么时候提醒？也可以点右上角「新建」直接选时间");
+      return true;
+    }
+    if (data?.ok) {
       const r = data.reminder;
       setPendingId(r?.id ?? null);
       setPendingConfirm(
@@ -132,65 +248,107 @@ export function ButlerScreen() {
           .slice(0, 16)}`,
       );
       setNotice(null);
-    } else if (data?.need === "postpone") {
-      setNotice("这是推迟指令，请直接点下方对应提醒的「推迟」按钮");
-    } else if (data?.need === "cancel") {
-      setNotice("这是取消指令，请直接点下方对应提醒的「取消」按钮");
-    } else {
-      setNotice("这句我没听懂，换个说法试试，比如：明天早上提醒妈妈吃药");
+      return true;
     }
+    if (data?.need === "postpone" || data?.need === "cancel") {
+      const kw = (data.result?.keyword ?? "").trim();
+      const hit = reminders.find(
+        (r) =>
+          ["pending", "confirmed", "triggered"].includes(r.status) &&
+          (kw ? `${r.target}${r.matter}`.includes(kw) : text.includes(r.matter)),
+      );
+      if (hit) {
+        const d = data.result?.delay;
+        const mins = d
+          ? (d.minutes ?? 0) + (d.hours ?? 0) * 60 + (d.days ?? 0) * 1440
+          : 10;
+        setMatchedAction({
+          action: data.need,
+          reminder: hit,
+          delayMinutes: mins > 0 ? mins : 10,
+        });
+        setNotice(null);
+      } else {
+        setNotice(
+          data.need === "postpone"
+            ? "这是推迟指令，请直接点下方对应提醒的「推迟」按钮"
+            : "这是取消指令，请直接点下方对应提醒的「取消」按钮",
+        );
+      }
+      return true;
+    }
+    setNotice("这句我没听懂，换个说法（如：明天早上提醒妈妈吃药），或点右上角「新建」");
+    return true;
   };
 
   const runReminderAction = async (
     label: "confirm" | "postpone" | "complete" | "cancel",
-    reminder: Reminder,
-    index: number,
+    reminder: ReminderItem,
+    delayMinutes = 10,
   ) => {
-    const id = reminder.id;
-    if (id === null) {
-      setReminders((prev) => {
-        const next = [...prev];
-        if (label === "confirm") next[index] = { ...reminder, status: "confirmed" };
-        else if (label === "postpone")
-          next[index] = { ...reminder, detail: `${reminder.detail} · 已推迟10分钟` };
-        else next.splice(index, 1);
-        return next;
-      });
+    if (reminder.id < 0) {
+      setReminders((prev) =>
+        prev
+          .map((r) => {
+            if (r.id !== reminder.id) return r;
+            if (label === "confirm") return { ...r, status: "confirmed" };
+            if (label === "postpone") return { ...r, trigger_at: r.trigger_at };
+            return null;
+          })
+          .filter((x): x is ReminderItem => x !== null),
+      );
       return;
     }
     setBusy(true);
     const res =
       label === "confirm"
-        ? await api.confirmReminder(id)
+        ? await api.confirmReminder(reminder.id)
         : label === "postpone"
-          ? await api.postponeReminder(id, 10)
+          ? await api.postponeReminder(reminder.id, delayMinutes)
           : label === "complete"
-            ? await api.completeReminder(id)
-            : await api.cancelReminder(id);
+            ? await api.completeReminder(reminder.id)
+            : await api.cancelReminder(reminder.id);
     setBusy(false);
     if (!res.error && res.data?.ok) {
       const msgMap = {
         confirm: "已确认提醒",
-        postpone: "已推迟 10 分钟",
+        postpone: `已推迟 ${delayMinutes} 分钟`,
         complete: "已完成",
         cancel: "已取消",
       };
+      setMatchedAction(null);
       setNotice(msgMap[label]);
-      loadAll();
+      loadAll(filter);
     } else if (res.data?.error === "unauthorized") {
       setNotice("登录已失效，请去「设置」重新绑定");
     } else if (res.data?.error === "forbidden") {
       setNotice("只能操作自己创建或发给自己的提醒");
     } else {
-      const errMap = {
-        confirm: "确认失败，请检查小主机连接",
-        postpone: "推迟失败，请检查小主机连接",
-        complete: "操作失败，请检查小主机连接",
-        cancel: "取消失败，请检查小主机连接",
-      };
-      setNotice(errMap[label]);
+      setNotice("操作失败，请检查小主机连接");
     }
   };
+
+  const shownReminders = reminders.filter((r) => {
+    if (filter === "history" || filter === "active") return true;
+    if (filter === "family") return r.target === "全家";
+    // "mine": 发给我、我创建的、或者 target === "我"
+    const isCreator =
+      prefs.device_id !== 0
+        ? r.creator_device_id === prefs.device_id
+        : Boolean(prefs.user && r.creator === prefs.user);
+    return (
+      r.target === prefs.user ||
+      r.target === "我" ||
+      isCreator
+    );
+  });
+
+  const tabs: Array<{ key: FilterTab; label: string }> = [
+    { key: "active", label: "待处理" },
+    { key: "mine", label: "我的" },
+    { key: "family", label: "全家" },
+    { key: "history", label: "历史" },
+  ];
 
   return (
     <div className="flex h-full flex-col">
@@ -199,71 +357,233 @@ export function ButlerScreen() {
           title="系统状态"
           body={statusText}
           action={api.isBound ? "刷新" : null}
-          onAction={loadAll}
+          onAction={() => loadAll(filter)}
         />
 
-        <h2 className="mt-4 mb-2 text-[20px] font-bold text-m3-on-surface">近期提醒</h2>
+        <div className="mt-4 mb-2 flex items-center justify-between">
+          <h2 className="text-[20px] font-bold text-m3-on-surface">提醒</h2>
+          <button
+            type="button"
+            onClick={openCreateForm}
+            className="flex items-center gap-1 rounded-full bg-m3-primary px-3.5 py-1.5 text-sm font-medium text-m3-on-primary"
+          >
+            <Plus className="h-4 w-4" />
+            新建
+          </button>
+        </div>
 
-        <div className="flex-1 overflow-y-auto space-y-2.5 pr-0.5">
-          {api.isBound && !remindersLoaded && (
-            <p className="text-[14px] text-m3-on-surface-variant">正在拉取提醒…</p>
-          )}
-          {api.isBound && remindersLoaded && reminders.length === 0 && (
-            <p className="text-[14px] text-m3-on-surface-variant">
-              暂无待处理的提醒，发句话就能添加。
-            </p>
-          )}
-
-          {reminders.map((reminder, index) => (
-            <div
-              key={`${reminder.id ?? "demo"}-${index}`}
-              className="rounded-xl border border-m3-outline-variant/40 bg-m3-surface-container-low p-3.5 shadow-sm"
+        <div className="mb-2.5 flex gap-1.5">
+          {tabs.map((t) => (
+            <button
+              key={t.key}
+              type="button"
+              onClick={() => setFilter(t.key)}
+              className={`rounded-full px-3.5 py-1 text-[13px] font-medium transition-colors ${
+                filter === t.key
+                  ? "bg-m3-secondary-container text-m3-on-primary-container"
+                  : "bg-m3-surface-container text-m3-on-surface-variant"
+              }`}
             >
-              <div className="font-semibold text-m3-on-surface">{reminder.title}</div>
-              <div className="mt-0.5 text-[14px] text-m3-on-surface-variant">
-                {reminder.detail}
+              {t.label}
+            </button>
+          ))}
+        </div>
+
+        <div className="flex-1 space-y-2.5 overflow-y-auto pr-0.5">
+          {formOpen && (
+            <div className="space-y-2.5 rounded-xl border border-m3-primary/40 bg-m3-surface-container p-4 shadow-sm">
+              <div className="text-[16px] font-semibold text-m3-on-surface">
+                {editing ? "编辑提醒" : "新建提醒"}
               </div>
-              <div className="mt-1 flex items-center gap-1">
-                {reminder.status === "pending" ? (
-                  <button
-                    type="button"
-                    disabled={busy}
-                    onClick={() => runReminderAction("confirm", reminder, index)}
-                    className="rounded-full px-3 py-1.5 text-sm font-medium text-m3-primary hover:bg-m3-primary-container/50 disabled:opacity-50"
-                  >
-                    确认
-                  </button>
-                ) : (
-                  <>
+              <div>
+                <label className="mb-1 block text-[12px] text-m3-on-surface-variant">
+                  提醒谁
+                </label>
+                <div className="flex flex-wrap gap-1.5">
+                  {familyNames.map((n) => (
                     <button
+                      key={n}
                       type="button"
-                      disabled={busy}
-                      onClick={() => runReminderAction("postpone", reminder, index)}
-                      className="rounded-full px-3 py-1.5 text-sm font-medium text-m3-primary hover:bg-m3-primary-container/50 disabled:opacity-50"
+                      onClick={() => setFormTarget(n)}
+                      className={`rounded-full px-3 py-1 text-[13px] ${
+                        formTarget === n
+                          ? "bg-m3-primary text-m3-on-primary"
+                          : "border border-m3-outline-variant bg-m3-surface text-m3-on-surface"
+                      }`}
                     >
-                      推迟
+                      {n}
                     </button>
-                    <button
-                      type="button"
-                      disabled={busy}
-                      onClick={() => runReminderAction("complete", reminder, index)}
-                      className="rounded-full px-3 py-1.5 text-sm font-medium text-m3-primary hover:bg-m3-primary-container/50 disabled:opacity-50"
-                    >
-                      完成
-                    </button>
-                  </>
-                )}
+                  ))}
+                </div>
+              </div>
+              <input
+                type="text"
+                value={formMatter}
+                onChange={(e) => setFormMatter(e.target.value)}
+                placeholder="提醒内容，如：吃降压药"
+                className="h-10 w-full rounded-md border border-m3-outline bg-m3-surface px-3 text-[15px] text-m3-on-surface focus:border-m3-primary focus:outline-none"
+              />
+              <input
+                type="datetime-local"
+                value={formTime}
+                onChange={(e) => setFormTime(e.target.value)}
+                className="h-10 w-full rounded-md border border-m3-outline bg-m3-surface px-3 text-[15px] text-m3-on-surface focus:border-m3-primary focus:outline-none"
+              />
+              <select
+                value={formRepeat}
+                onChange={(e) => setFormRepeat(e.target.value)}
+                className="h-10 w-full rounded-md border border-m3-outline bg-m3-surface px-3 text-[15px] text-m3-on-surface focus:border-m3-primary focus:outline-none"
+              >
+                {REPEAT_OPTIONS.map((o) => (
+                  <option key={o.value} value={o.value}>
+                    {o.label}
+                  </option>
+                ))}
+              </select>
+              <div className="flex gap-2 pt-1">
                 <button
                   type="button"
                   disabled={busy}
-                  onClick={() => runReminderAction("cancel", reminder, index)}
-                  className="rounded-full px-3 py-1.5 text-sm font-medium text-m3-primary hover:bg-m3-primary-container/50 disabled:opacity-50"
+                  onClick={() => void submitForm()}
+                  className="rounded-full bg-m3-primary px-5 py-2 text-sm font-medium text-m3-on-primary disabled:opacity-50"
+                >
+                  {editing ? "保存修改" : "确认添加"}
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setFormOpen(false)}
+                  className="rounded-full border border-m3-outline px-5 py-2 text-sm font-medium text-m3-primary"
                 >
                   取消
                 </button>
               </div>
             </div>
-          ))}
+          )}
+
+          {api.isBound && !remindersLoaded && (
+            <p className="text-[14px] text-m3-on-surface-variant">正在拉取提醒…</p>
+          )}
+          {remindersLoaded && shownReminders.length === 0 && (
+            <p className="text-[14px] text-m3-on-surface-variant">
+              {filter === "history"
+                ? "暂无已完成或已取消的提醒记录。"
+                : "暂无待处理的提醒，发句话或点「新建」就能添加。"}
+            </p>
+          )}
+
+          {shownReminders.map((reminder) => {
+            const tags: string[] = [];
+            const rep = repeatLabel(reminder.repeat);
+            if (rep) tags.push(rep);
+            if (reminder.status === "triggered") tags.push("已到时");
+            if (reminder.status === "pending") tags.push("待确认");
+            if (reminder.status === "done") tags.push("已完成");
+            if (reminder.status === "cancelled") tags.push("已取消");
+            const timeText = reminder.trigger_at.replace("T", " ").slice(0, 16);
+            const isActive = ["pending", "confirmed", "triggered"].includes(reminder.status);
+
+            return (
+              <div
+                key={reminder.id}
+                className="rounded-xl border border-m3-outline-variant/40 bg-m3-surface-container-low p-3.5 shadow-sm"
+              >
+                <div className="font-semibold text-m3-on-surface">
+                  提醒{reminder.target}{reminder.matter}
+                </div>
+                <div className="mt-0.5 text-[13px] text-m3-on-surface-variant">
+                  {tags.length === 0 ? timeText : `${timeText} · ${tags.join(" · ")}`}
+                </div>
+                <div className="mt-0.5 text-[12px] text-m3-on-surface-variant/80">
+                  {reminder.creator} → {reminder.target}
+                </div>
+                {isActive && (
+                  <div className="mt-1.5 flex flex-wrap items-center gap-1">
+                    {reminder.status === "pending" ? (
+                      <button
+                        type="button"
+                        disabled={busy}
+                        onClick={() => void runReminderAction("confirm", reminder)}
+                        className="rounded-full px-3 py-1 text-sm font-medium text-m3-primary hover:bg-m3-primary-container/50 disabled:opacity-50"
+                      >
+                        确认
+                      </button>
+                    ) : (
+                      <>
+                        <button
+                          type="button"
+                          disabled={busy}
+                          onClick={() => void runReminderAction("postpone", reminder)}
+                          className="rounded-full px-3 py-1 text-sm font-medium text-m3-primary hover:bg-m3-primary-container/50 disabled:opacity-50"
+                        >
+                          推迟10分
+                        </button>
+                        <button
+                          type="button"
+                          disabled={busy}
+                          onClick={() => void runReminderAction("complete", reminder)}
+                          className="rounded-full px-3 py-1 text-sm font-medium text-m3-primary hover:bg-m3-primary-container/50 disabled:opacity-50"
+                        >
+                          完成
+                        </button>
+                      </>
+                    )}
+                    <button
+                      type="button"
+                      disabled={busy}
+                      onClick={() => openEditForm(reminder)}
+                      className="rounded-full px-3 py-1 text-sm font-medium text-m3-primary hover:bg-m3-primary-container/50 disabled:opacity-50"
+                    >
+                      编辑
+                    </button>
+                    <button
+                      type="button"
+                      disabled={busy}
+                      onClick={() => void runReminderAction("cancel", reminder)}
+                      className="rounded-full px-3 py-1 text-sm font-medium text-m3-error hover:bg-m3-error/10 disabled:opacity-50"
+                    >
+                      取消
+                    </button>
+                  </div>
+                )}
+              </div>
+            );
+          })}
+
+          {matchedAction && (
+            <div className="rounded-xl border border-m3-primary/40 bg-m3-surface-container p-4 shadow-sm">
+              <div className="text-[16px] font-semibold text-m3-on-surface">
+                {matchedAction.action === "postpone" ? "确认推迟提醒" : "确认取消提醒"}
+              </div>
+              <p className="mt-1 text-[14px] text-m3-on-surface">
+                {`提醒${matchedAction.reminder.target}${matchedAction.reminder.matter}`}
+              </p>
+              <div className="mt-3 flex gap-2">
+                <button
+                  type="button"
+                  disabled={busy}
+                  onClick={() =>
+                    void runReminderAction(
+                      matchedAction.action,
+                      matchedAction.reminder,
+                      matchedAction.delayMinutes ?? 10,
+                    )
+                  }
+                  className="rounded-full bg-m3-primary px-5 py-2 text-sm font-medium text-m3-on-primary disabled:opacity-50"
+                >
+                  {matchedAction.action === "postpone"
+                    ? `推迟 ${matchedAction.delayMinutes ?? 10} 分钟`
+                    : "确认取消"}
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setMatchedAction(null)}
+                  className="rounded-full border border-m3-outline px-5 py-2 text-sm font-medium text-m3-primary"
+                >
+                  算了
+                </button>
+              </div>
+            </div>
+          )}
 
           {pendingConfirm && (
             <div className="rounded-xl border border-m3-primary/30 bg-m3-surface-container p-4 shadow-sm">
@@ -275,10 +595,6 @@ export function ButlerScreen() {
                   disabled={busy}
                   onClick={async () => {
                     if (pendingId === null) {
-                      setReminders((prev) => [
-                        { title: pendingConfirm, detail: "已确认（演示）", id: null, status: "confirmed" },
-                        ...prev,
-                      ]);
                       setPendingConfirm(null);
                       return;
                     }
@@ -289,7 +605,7 @@ export function ButlerScreen() {
                       setPendingConfirm(null);
                       setPendingId(null);
                       setNotice("提醒已确认生效");
-                      loadAll();
+                      loadAll(filter);
                     } else if (data?.error === "unauthorized") {
                       setNotice("登录已失效，请去「设置」重新绑定");
                     } else {
@@ -315,7 +631,7 @@ export function ButlerScreen() {
                       setPendingConfirm(null);
                       setPendingId(null);
                       setNotice("已放弃这条提醒");
-                      loadAll();
+                      loadAll(filter);
                     } else if (data?.error === "unauthorized") {
                       setNotice("登录已失效，请去「设置」重新绑定");
                     } else {
@@ -330,15 +646,20 @@ export function ButlerScreen() {
             </div>
           )}
 
-          <p className="pt-1 text-[14px] text-m3-on-surface-variant">
-            {notice ?? "有什么需要提醒的，请发送语音或文本"}
+          <p className="pt-1 text-[13px] text-m3-on-surface-variant">
+            {notice ?? "例：明天早上提醒妈妈吃药 / 每天晚上九点提醒全家锁门"}
           </p>
         </div>
       </div>
 
       <WeChatInputBar
+        placeholder="说一句话设提醒，如：半小时后提醒我关火"
         onSendText={sendText}
-        onSendVoice={() => setNotice("语音功能待接通，先用文字")}
+        onSendVoice={(msg) => setNotice(msg ?? "语音功能待接通，先用文字")}
+        quickActions={[
+          { label: "手动新建提醒", onClick: openCreateForm },
+          { label: "查看历史记录", onClick: () => setFilter("history") },
+        ]}
       />
     </div>
   );

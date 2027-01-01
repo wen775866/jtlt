@@ -1,8 +1,10 @@
 package com.familybutler.app.net
 
+import org.json.JSONArray
 import org.json.JSONObject
 import java.io.OutputStreamWriter
 import java.net.HttpURLConnection
+import java.net.URLEncoder
 import java.net.URL
 
 /**
@@ -12,7 +14,7 @@ class ButlerApi(
     baseUrl: String,
     private val token: String = ""
 ) {
-    private val baseUrl: String = normalizeBaseUrl(baseUrl)
+    val baseUrl: String = normalizeBaseUrl(baseUrl)
     val isBound: Boolean get() = baseUrl.isNotBlank() && token.isNotBlank()
 
     private fun request(
@@ -25,15 +27,19 @@ class ButlerApi(
         rawRequest(baseUrl, token, method, path, body, onResult)
     }
 
+    /** 健康检查（免令牌） */
+    fun health(onResult: (JSONObject?, String?) -> Unit) =
+        rawRequest(baseUrl, "", "GET", "/api/health", null, onResult)
+
     /** 系统状态：CPU/内存/磁盘 + 待触发提醒数 + 本设备身份 */
     fun status(onResult: (JSONObject?, String?) -> Unit) =
         request("GET", "/api/status", null, onResult)
 
-    /** 提醒列表，status 传 confirmed/pending/triggered/done，null 为全部未取消 */
+    /** 提醒列表，status 传 confirmed/pending/triggered/done/history，null 为全部未取消 */
     fun reminders(status: String?, onResult: (JSONObject?, String?) -> Unit) =
         request("GET", "/api/reminders" + (status?.let { "?status=$it" } ?: ""), null, onResult)
 
-    /** 本设备到时未确认的提醒（按设备独立投递，支持离线补发） */
+    /** 本设备到时未确认的提醒（按目标对象投递，支持离线补发） */
     fun dueReminders(onResult: (JSONObject?, String?) -> Unit) =
         request("GET", "/api/reminders/due", null, onResult)
 
@@ -47,6 +53,39 @@ class ButlerApi(
 
     fun createReminderByText(text: String, onResult: (JSONObject?, String?) -> Unit) =
         request("POST", "/api/reminders", JSONObject().put("text", text), onResult)
+
+    fun createReminder(
+        target: String,
+        matter: String,
+        triggerAt: String,
+        repeat: String? = null,
+        confirmed: Boolean = true,
+        onResult: (JSONObject?, String?) -> Unit
+    ) {
+        val body = JSONObject()
+            .put("target", target)
+            .put("matter", matter)
+            .put("trigger_at", triggerAt)
+            .put("confirmed", confirmed)
+        if (!repeat.isNullOrBlank()) body.put("repeat", repeat)
+        request("POST", "/api/reminders", body, onResult)
+    }
+
+    fun updateReminder(
+        id: Long,
+        target: String,
+        matter: String,
+        triggerAt: String,
+        repeat: String? = null,
+        onResult: (JSONObject?, String?) -> Unit
+    ) {
+        val body = JSONObject()
+            .put("target", target)
+            .put("matter", matter)
+            .put("trigger_at", triggerAt)
+            .put("repeat", repeat ?: JSONObject.NULL)
+        request("PATCH", "/api/reminders/$id", body, onResult)
+    }
 
     fun confirmReminder(id: Long, onResult: (JSONObject?, String?) -> Unit) =
         request("POST", "/api/reminders/$id/confirm", JSONObject(), onResult)
@@ -65,24 +104,62 @@ class ButlerApi(
                           onResult: (JSONObject?, String?) -> Unit) {
         val body = JSONObject()
         memGb?.let { body.put("mem_gb", it) }
-        selected?.let { body.put("selected", org.json.JSONArray(it)) }
+        selected?.let { body.put("selected", JSONArray(it)) }
         request("POST", "/api/services/recommend", body, onResult)
     }
 
-    fun adminAction(action: String, confirmed: Boolean,
-                    onResult: (JSONObject?, String?) -> Unit) =
-        request("POST", "/api/admin/action",
-            JSONObject().put("action", action).put("confirmed", confirmed), onResult)
+    fun adminAction(
+        action: String,
+        confirmed: Boolean,
+        selected: List<String>? = null,
+        onResult: (JSONObject?, String?) -> Unit
+    ) {
+        val body = JSONObject().put("action", action).put("confirmed", confirmed)
+        selected?.let { body.put("selected", JSONArray(it)) }
+        request("POST", "/api/admin/action", body, onResult)
+    }
 
-    fun chatMessages(sinceId: Long?, limit: Int = 50,
-                     onResult: (JSONObject?, String?) -> Unit) {
+    fun auditLogs(onResult: (JSONObject?, String?) -> Unit) =
+        request("GET", "/api/admin/audit", null, onResult)
+
+    fun listBackups(onResult: (JSONObject?, String?) -> Unit) =
+        request("GET", "/api/admin/backups", null, onResult)
+
+    fun createBackup(onResult: (JSONObject?, String?) -> Unit) =
+        request("POST", "/api/admin/backups", JSONObject(), onResult)
+
+    fun restoreBackup(name: String, onResult: (JSONObject?, String?) -> Unit) =
+        request("POST", "/api/admin/backups/${URLEncoder.encode(name, "UTF-8")}/restore", JSONObject(), onResult)
+
+    fun deleteBackup(name: String, onResult: (JSONObject?, String?) -> Unit) =
+        request("DELETE", "/api/admin/backups/${URLEncoder.encode(name, "UTF-8")}", null, onResult)
+
+    fun conversations(onResult: (JSONObject?, String?) -> Unit) =
+        request("GET", "/api/chat/conversations", null, onResult)
+
+    fun chatMessages(
+        sinceId: Long?,
+        limit: Int = 50,
+        peerId: Long? = null,
+        beforeId: Long? = null,
+        onResult: (JSONObject?, String?) -> Unit
+    ) {
         val query = StringBuilder("?limit=").append(limit.coerceIn(1, 200))
         if (sinceId != null) query.append("&since_id=").append(sinceId)
+        if (beforeId != null) query.append("&before_id=").append(beforeId)
+        if (peerId != null) query.append("&peer_id=").append(peerId)
         request("GET", "/api/chat/messages$query", null, onResult)
     }
 
-    fun sendChatMessage(text: String, onResult: (JSONObject?, String?) -> Unit) =
-        request("POST", "/api/chat/messages", JSONObject().put("text", text), onResult)
+    fun sendChatMessage(
+        text: String,
+        toDeviceId: Long? = null,
+        onResult: (JSONObject?, String?) -> Unit
+    ) {
+        val body = JSONObject().put("text", text)
+        if (toDeviceId != null) body.put("to_device_id", toDeviceId)
+        request("POST", "/api/chat/messages", body, onResult)
+    }
 
     fun deleteChatMessage(id: Long, onResult: (JSONObject?, String?) -> Unit) =
         request("DELETE", "/api/chat/messages/$id", null, onResult)
@@ -101,6 +178,9 @@ class ButlerApi(
 
     fun setDeviceRole(id: Long, role: String, onResult: (JSONObject?, String?) -> Unit) =
         request("POST", "/api/devices/$id/role", JSONObject().put("role", role), onResult)
+
+    fun renameDevice(id: Long, user: String, onResult: (JSONObject?, String?) -> Unit) =
+        request("POST", "/api/devices/$id/rename", JSONObject().put("user", user), onResult)
 
     fun revokeDevice(id: Long, onResult: (JSONObject?, String?) -> Unit) =
         request("POST", "/api/devices/$id/revoke", JSONObject(), onResult)

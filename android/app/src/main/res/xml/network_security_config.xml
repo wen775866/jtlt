@@ -1,0 +1,10 @@
+<?xml version="1.0" encoding="utf-8"?>
+<network-security-config>
+    <!-- 局域网/Tailscale IP 无法在 XML 中按 CIDR 枚举，因此保留 HTTP 许可；
+         公网地址禁止明文 HTTP 的强校验由 ButlerApi.isAllowedBaseUrl() 在代码层强制执行。 -->
+    <base-config cleartextTrafficPermitted="true">
+        <trust-anchors>
+            <certificates src="system" />
+        </trust-anchors>
+    </base-config>
+</network-security-config>
