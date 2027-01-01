@@ -1,0 +1,212 @@
+/** 设备令牌鉴权：一次性配对码 -> 设备令牌，角色由令牌决定。 */
+import crypto from "node:crypto";
+import { nowLocalIso } from "./store.ts";
+
+const INITIAL_CODE_TTL_MIN = 30;
+const ADMIN_CODE_TTL_MIN = 10;
+const MAX_PAIR_FAILURES = 5;
+const PAIR_LOCK_SECONDS = 300;
+
+export interface DeviceRecord {
+  id: number;
+  token_hash: string;
+  device_name: string;
+  user: string;
+  role: "admin" | "member";
+  created_at: string;
+  revoked_at: string | null;
+}
+
+export interface PublicDevice {
+  id: number;
+  device_name: string;
+  user: string;
+  role: "admin" | "member";
+  created_at: string;
+  revoked_at: string | null;
+}
+
+export interface FamilyMemberRow {
+  id: number;
+  user: string;
+  role: "admin" | "member";
+}
+
+interface PairingCodeRecord {
+  id: number;
+  code_hash: string;
+  created_by: number | null;
+  created_at: string;
+  expires_at: number; // epoch ms
+  used_at: string | null;
+}
+
+function sha256(value: string): string {
+  return crypto.createHash("sha256").update(value).digest("hex");
+}
+
+function safeEqualHex(a: string, b: string): boolean {
+  const bufA = Buffer.from(a, "hex");
+  const bufB = Buffer.from(b, "hex");
+  if (bufA.length !== bufB.length) return false;
+  return crypto.timingSafeEqual(bufA, bufB);
+}
+
+function toPublicDevice(d: DeviceRecord): PublicDevice {
+  return {
+    id: d.id,
+    device_name: d.device_name,
+    user: d.user,
+    role: d.role,
+    created_at: d.created_at,
+    revoked_at: d.revoked_at,
+  };
+}
+
+export class AuthStore {
+  private nextDeviceId = 1;
+  private nextCodeId = 1;
+  private devices = new Map<number, DeviceRecord>();
+  private codes: PairingCodeRecord[] = [];
+  private failures: number[] = [];
+  private lockedUntilMs = 0;
+
+  private newCode(
+    createdBy: number | null,
+    ttlMin: number,
+    fixedCode?: string | null,
+  ): { code: string; expires: Date } {
+    const usedIso = nowLocalIso();
+    for (const c of this.codes) {
+      if (c.used_at === null) c.used_at = usedIso;
+    }
+    const code = fixedCode || String(crypto.randomInt(0, 1_000_000)).padStart(6, "0");
+    const expires = new Date(Date.now() + ttlMin * 60_000);
+    this.codes.push({
+      id: this.nextCodeId++,
+      code_hash: sha256(code),
+      created_by: createdBy,
+      created_at: usedIso,
+      expires_at: expires.getTime(),
+      used_at: null,
+    });
+    return { code, expires };
+  }
+
+  ensureInitialCode(): { code: string; expires: Date } | null {
+    if (this.devices.size > 0) return null;
+    const fixed = process.env.PAIRING_CODE || null;
+    return this.newCode(null, INITIAL_CODE_TTL_MIN, fixed);
+  }
+
+  createAdminCode(adminDeviceId: number): { code: string; expires: Date } {
+    return this.newCode(adminDeviceId, ADMIN_CODE_TTL_MIN);
+  }
+
+  pair(
+    code: string,
+    deviceName: string,
+    user: string,
+  ): [string | null, PublicDevice | string] {
+    const now = Date.now();
+    if (now < this.lockedUntilMs) {
+      return [null, "pairing_locked"];
+    }
+    const active = [...this.codes].reverse().find((c) => c.used_at === null) ?? null;
+    const ok =
+      active !== null &&
+      safeEqualHex(active.code_hash, sha256(code)) &&
+      active.expires_at > now;
+
+    if (!ok) {
+      this.failures = this.failures.filter((t) => now - t < PAIR_LOCK_SECONDS * 1000);
+      this.failures.push(now);
+      if (this.failures.length >= MAX_PAIR_FAILURES) {
+        this.lockedUntilMs = now + PAIR_LOCK_SECONDS * 1000;
+        this.failures = [];
+        return [null, "pairing_locked"];
+      }
+      return [null, "invalid_code"];
+    }
+
+    this.failures = [];
+    active.used_at = nowLocalIso();
+    const role: "admin" | "member" = this.devices.size === 0 ? "admin" : "member";
+    const token = crypto.randomBytes(32).toString("base64url");
+    const id = this.nextDeviceId++;
+    const dev: DeviceRecord = {
+      id,
+      token_hash: sha256(token),
+      device_name: deviceName,
+      user,
+      role,
+      created_at: nowLocalIso(),
+      revoked_at: null,
+    };
+    this.devices.set(id, dev);
+    return [token, toPublicDevice(dev)];
+  }
+
+  authenticate(token: string): Omit<PublicDevice, "revoked_at"> | null {
+    if (!token) return null;
+    const hash = sha256(token);
+    for (const d of this.devices.values()) {
+      if (d.revoked_at === null && safeEqualHex(d.token_hash, hash)) {
+        return {
+          id: d.id,
+          device_name: d.device_name,
+          user: d.user,
+          role: d.role,
+          created_at: d.created_at,
+        };
+      }
+    }
+    return null;
+  }
+
+  getDevice(deviceId: number): PublicDevice | null {
+    const d = this.devices.get(deviceId);
+    return d ? toPublicDevice(d) : null;
+  }
+
+  listDevices(): PublicDevice[] {
+    return Array.from(this.devices.values())
+      .sort((a, b) => a.id - b.id)
+      .map(toPublicDevice);
+  }
+
+  listFamily(): FamilyMemberRow[] {
+    return Array.from(this.devices.values())
+      .filter((d) => d.revoked_at === null)
+      .sort((a, b) => a.id - b.id)
+      .map((d) => ({ id: d.id, user: d.user, role: d.role }));
+  }
+
+  private activeAdminCount(): number {
+    let n = 0;
+    for (const d of this.devices.values()) {
+      if (d.role === "admin" && d.revoked_at === null) n++;
+    }
+    return n;
+  }
+
+  setRole(deviceId: number, role: "admin" | "member"): [PublicDevice | null, string | null] {
+    const d = this.devices.get(deviceId);
+    if (!d || d.revoked_at !== null) return [null, "device_not_found"];
+    if (d.role === "admin" && role !== "admin" && this.activeAdminCount() <= 1) {
+      return [null, "last_admin"];
+    }
+    d.role = role;
+    return [toPublicDevice(d), null];
+  }
+
+  revoke(deviceId: number): [PublicDevice | null, string | null] {
+    const d = this.devices.get(deviceId);
+    if (!d || d.revoked_at !== null) return [null, "device_not_found"];
+    if (d.role === "admin" && this.activeAdminCount() <= 1) {
+      return [null, "last_admin"];
+    }
+    d.revoked_at = nowLocalIso();
+    return [toPublicDevice(d), null];
+  }
+}
