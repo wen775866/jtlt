@@ -929,8 +929,15 @@ app.post(
       return;
     }
 
-    auditStore.log("admin_action", device.id, device.user, `确认动作：${action}`);
-    res.json({ ok: true, action, status: "accepted" });
+    // restart_service / uninstall_service / kick_member / 无 selected 的
+    // install_service 尚未真正实现，明确返回未实现，不假装成功。
+    auditStore.log("admin_action_not_implemented", device.id, device.user, `未实现动作：${action}`);
+    res.status(501).json({
+      ok: false,
+      action,
+      status: "not_implemented",
+      message: "该动作尚未实现，未执行任何操作",
+    });
   }),
 );
 
