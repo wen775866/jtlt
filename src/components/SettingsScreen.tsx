@@ -45,7 +45,7 @@ export function SettingsScreen({
 }) {
   const initial = loadPrefs();
   const [bound, setBound] = useState(Boolean(initial.base_url && initial.token));
-  const [demoAdmin, setDemoAdmin] = useState(true);
+  const [demoAdmin, setDemoAdmin] = useState(false);
   const [boundRole, setBoundRole] = useState(initial.role);
   const [authNotice, setAuthNotice] = useState<string | null>(null);
   const [adminUnlocked, setAdminUnlocked] = useState(false);
