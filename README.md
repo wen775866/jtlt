@@ -77,3 +77,11 @@ npm run test:backend   # 后端冒烟测试：配对/提醒/群聊/重启持久�
   Termux 与小主机同一套，重启不丢数据。
 - **配置检测与服务推荐**：检测 CPU/内存/磁盘，按档推荐服务组合。
 - **语音转文字接口预留**：需单独配置模型目录与引擎，未配置时明确返回未就绪。
+
+## 部署方式三：Windows 小主机装双系统
+
+已有 Windows 的小主机可以装 Debian 双系统再跑后端：
+用刷机工具 `jtlt-flasher.exe`（Release 的 `flasher-latest`，
+源码在 `windows-flasher/`）制作 Linux 启动盘，装好 Debian 后
+一条命令装后端。完整流程（备份、BitLocker、压缩分区、绑定 APK）
+见 [linux/README.md](linux/README.md)，安装脚本是 `linux/install.sh`。
