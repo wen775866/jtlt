@@ -1238,7 +1238,7 @@ fun SettingsScreen(
                 !(prefs.getString("token", "") ?: "").isBlank()
         )
     }
-    var demoAdmin by remember { mutableStateOf(true) }
+    var demoAdmin by remember { mutableStateOf(false) }
     var boundRole by remember { mutableStateOf(prefs.getString("role", "") ?: "") }
     var authNotice by remember { mutableStateOf<String?>(null) }
     val isAdmin = if (bound) boundRole == "admin" else demoAdmin
