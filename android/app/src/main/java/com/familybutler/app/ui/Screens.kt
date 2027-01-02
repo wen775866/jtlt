@@ -999,10 +999,10 @@ private fun LiveConversationScreen(
             onBack,
             // 只有私聊（有对方设备 id）才给通话入口，家庭群没有
             onVoiceCall = if (peerDeviceId != null && peerDeviceId > 0L) {
-                { activeCallMedia = "audio" }
+                { stopVoice(); activeCallMedia = "audio" }
             } else null,
             onVideoCall = if (peerDeviceId != null && peerDeviceId > 0L) {
-                { activeCallMedia = "video" }
+                { stopVoice(); activeCallMedia = "video" }
             } else null
         )
         LazyColumn(

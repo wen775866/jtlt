@@ -25,9 +25,65 @@ function friendlyMicError(e: unknown): RecorderError {
     return new RecorderError("没找到可用的麦克风，请检查设备后重试");
   }
   if (name === "NotReadableError" || name === "AbortError") {
-    return new RecorderError("麦克风打不开，可能被其他应用占用，请关掉占用它的应用后重试");
+    return new RecorderError(
+      "麦克风打不开，可能被其他应用/标签页占用、被系统禁用或蓝牙耳机异常，请检查后重试",
+    );
   }
   return new RecorderError("录音启动失败，请检查麦克风后重试");
+}
+
+function isRetryableMicError(e: unknown): boolean {
+  const name = e instanceof Error ? e.name : "";
+  return (
+    name === "NotReadableError" ||
+    name === "AbortError" ||
+    name === "OverconstrainedError"
+  );
+}
+
+function stopMediaStream(stream: MediaStream | null): void {
+  stream?.getTracks().forEach((t) => {
+    try {
+      t.stop();
+    } catch {
+      // ignore
+    }
+  });
+}
+
+function waitMs(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+async function openMicWithFallback(preferred: MediaTrackConstraints): Promise<MediaStream> {
+  try {
+    return await navigator.mediaDevices.getUserMedia({ audio: preferred });
+  } catch (e) {
+    if (!isRetryableMicError(e)) throw e;
+  }
+  await waitMs(200);
+  try {
+    return await navigator.mediaDevices.getUserMedia({ audio: true });
+  } catch (e2) {
+    if (!isRetryableMicError(e2) || !navigator.mediaDevices.enumerateDevices) throw e2;
+    let lastErr: unknown = e2;
+    try {
+      const devices = await navigator.mediaDevices.enumerateDevices();
+      for (const d of devices) {
+        if (d.kind !== "audioinput" || !d.deviceId || d.deviceId === "default") continue;
+        try {
+          return await navigator.mediaDevices.getUserMedia({
+            audio: { deviceId: { exact: d.deviceId } },
+          });
+        } catch (de) {
+          lastErr = de;
+        }
+      }
+    } catch {
+      // enumerateDevices 失败时抛出原始错误
+    }
+    throw lastErr;
+  }
 }
 
 export function recorderSupportError(): string | null {
@@ -53,6 +109,7 @@ export class WavRecorder {
   private chunks: Float32Array[] = [];
   private inputSampleRate = TARGET_SAMPLE_RATE;
   private startedAt = 0;
+  private cancelled = false;
 
   get recording(): boolean {
     return this.ctx !== null;
@@ -66,22 +123,38 @@ export class WavRecorder {
     const unsupported = recorderSupportError();
     if (unsupported) throw new RecorderError(unsupported);
     if (this.recording) return;
+    this.cancelled = false;
 
     let stream: MediaStream;
     try {
-      stream = await navigator.mediaDevices.getUserMedia({
-        audio: { echoCancellation: true, noiseSuppression: true, channelCount: 1 },
+      stream = await openMicWithFallback({
+        echoCancellation: true,
+        noiseSuppression: true,
+        channelCount: 1,
       });
     } catch (e) {
+      if (this.cancelled) return;
       throw friendlyMicError(e);
     }
 
+    // 等待权限/打开设备期间已被取消或卸载：立即释放麦克风，绝不泄漏占用
+    if (this.cancelled) {
+      stopMediaStream(stream);
+      return;
+    }
+
+    let ctx: AudioContext | null = null;
     try {
       const AC =
         window.AudioContext ||
         (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
-      const ctx = new AC();
+      ctx = new AC();
       if (ctx.state === "suspended") await ctx.resume();
+      if (this.cancelled) {
+        stopMediaStream(stream);
+        void ctx.close().catch(() => undefined);
+        return;
+      }
       const source = ctx.createMediaStreamSource(stream);
       // ScriptProcessor 兼容性最好；4096 帧一包，20 秒上限下开销可忽略
       const processor = ctx.createScriptProcessor(4096, 1, 1);
@@ -102,13 +175,15 @@ export class WavRecorder {
       this.inputSampleRate = ctx.sampleRate || TARGET_SAMPLE_RATE;
       this.startedAt = Date.now();
     } catch (e) {
-      stream.getTracks().forEach((t) => t.stop());
+      stopMediaStream(stream);
+      if (ctx) void ctx.close().catch(() => undefined);
       throw e instanceof RecorderError ? e : new RecorderError("录音启动失败，请检查麦克风后重试");
     }
   }
 
   /** 结束录音并返回 WAV；没在录时返回 null。 */
   async stop(): Promise<VoiceRecording | null> {
+    this.cancelled = true;
     if (!this.ctx) return null;
     const chunks = this.chunks;
     const inputRate = this.inputSampleRate;
@@ -120,6 +195,7 @@ export class WavRecorder {
   }
 
   cancel(): void {
+    this.cancelled = true;
     this.chunks = [];
     this.teardown();
   }

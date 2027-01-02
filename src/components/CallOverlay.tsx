@@ -146,6 +146,7 @@ export function CallOverlay({ bindingVersion = 0 }: { bindingVersion?: number })
   const hangingRef = useRef(false);
   const answeringRef = useRef(false);
   const switchingCameraRef = useRef(false);
+  const mediaGenRef = useRef(0);
 
   const heartbeatTimerRef = useRef<ReturnType<typeof setInterval> | null>(null);
   const elapsedTimerRef = useRef<ReturnType<typeof setInterval> | null>(null);
@@ -296,6 +297,7 @@ export function CallOverlay({ bindingVersion = 0 }: { bindingVersion?: number })
   // ---------- 资源清理 / 状态收尾 ----------
 
   const teardownMedia = () => {
+    mediaGenRef.current += 1;
     stopRingtone();
     stopCallTimers();
     if (pcRef.current) {
@@ -393,12 +395,12 @@ export function CallOverlay({ bindingVersion = 0 }: { bindingVersion?: number })
     if (device === "mic") {
       if (isDenied) return "麦克风权限被拒绝，请在浏览器地址栏允许权限后重试";
       if (isMissing) return "没找到可用的麦克风";
-      if (isBusy) return "麦克风被其他应用占用，关掉占用它的应用后重试";
+      if (isBusy) return "麦克风打不开，可能被其他应用/标签页占用、被系统禁用或蓝牙耳机异常，请检查后重试";
       return "打不开麦克风，请检查浏览器权限后重试";
     }
     if (isDenied) return "摄像头/麦克风权限被拒绝，请在浏览器地址栏允许权限后重试";
     if (isMissing) return "没找到可用的摄像头或麦克风";
-    if (isBusy) return "摄像头/麦克风打不开，可能正被其他应用占用或被系统禁用，关掉占用它的应用后重试";
+    if (isBusy) return "摄像头/麦克风打不开，可能正被其他应用/标签页占用或被系统禁用，请检查后重试";
     return "打不开摄像头/麦克风，请检查浏览器权限后重试";
   };
 
@@ -414,6 +416,8 @@ export function CallOverlay({ bindingVersion = 0 }: { bindingVersion?: number })
 
   const acquireMedia = async (media: CallMedia): Promise<MediaStream> => {
     if (!mediaDevicesAvailable()) throw new Error(SECURE_CONTEXT_MSG);
+    const gen = ++mediaGenRef.current;
+    const isStale = () => gen !== mediaGenRef.current;
     const audioPref: MediaTrackConstraints = {
       echoCancellation: true,
       noiseSuppression: true,
@@ -427,7 +431,46 @@ export function CallOverlay({ bindingVersion = 0 }: { bindingVersion?: number })
         name === "OverconstrainedError"
       );
     };
+    const openAudioStream = async (): Promise<MediaStream> => {
+      try {
+        return await navigator.mediaDevices.getUserMedia({ audio: audioPref, video: false });
+      } catch (e) {
+        if (!isRetryable(e)) throw e;
+      }
+      await sleep(200);
+      if (isStale()) throw new DOMException("Aborted", "AbortError");
+      try {
+        return await navigator.mediaDevices.getUserMedia({ audio: true, video: false });
+      } catch (e2) {
+        if (!isRetryable(e2) || !navigator.mediaDevices.enumerateDevices) throw e2;
+        let lastErr: unknown = e2;
+        try {
+          const devices = await navigator.mediaDevices.enumerateDevices();
+          for (const d of devices) {
+            if (isStale()) throw new DOMException("Aborted", "AbortError");
+            if (d.kind !== "audioinput" || !d.deviceId || d.deviceId === "default") continue;
+            try {
+              return await navigator.mediaDevices.getUserMedia({
+                audio: { deviceId: { exact: d.deviceId } },
+                video: false,
+              });
+            } catch (de) {
+              lastErr = de;
+            }
+          }
+        } catch (enumErr) {
+          if (enumErr instanceof DOMException && enumErr.name === "AbortError" && isStale()) {
+            throw enumErr;
+          }
+        }
+        throw lastErr;
+      }
+    };
     const finishStream = (stream: MediaStream): MediaStream => {
+      if (isStale()) {
+        stopStream(stream);
+        throw new Error("通话已取消");
+      }
       localStreamRef.current = stream;
       facingRef.current = "user";
       patchUi({ muted: false, cameraOff: false, facing: "user" });
@@ -437,15 +480,10 @@ export function CallOverlay({ bindingVersion = 0 }: { bindingVersion?: number })
 
     if (media === "audio") {
       try {
-        return finishStream(await navigator.mediaDevices.getUserMedia({ audio: audioPref, video: false }));
+        return finishStream(await openAudioStream());
       } catch (e) {
-        if (!isRetryable(e)) throw new Error(mediaErrorText("mic", e));
-        await sleep(200);
-        try {
-          return finishStream(await navigator.mediaDevices.getUserMedia({ audio: true, video: false }));
-        } catch (e2) {
-          throw new Error(mediaErrorText("mic", e2));
-        }
+        if (isStale()) throw new Error("通话已取消");
+        throw new Error(mediaErrorText("mic", e));
       }
     }
 
@@ -458,6 +496,7 @@ export function CallOverlay({ bindingVersion = 0 }: { bindingVersion?: number })
         }),
       );
     } catch (e) {
+      if (isStale()) throw new Error("通话已取消");
       const name = e instanceof DOMException ? e.name : "";
       if (name === "NotAllowedError" || name === "SecurityError") {
         throw new Error(mediaErrorText("both", e));
@@ -466,32 +505,41 @@ export function CallOverlay({ bindingVersion = 0 }: { bindingVersion?: number })
 
     // 2) 放宽视频约束后短延迟重试（兼容刚释放硬件或不支持 720p/facingMode 的驱动）
     await sleep(250);
+    if (isStale()) throw new Error("通话已取消");
     try {
       return finishStream(
         await navigator.mediaDevices.getUserMedia({ audio: audioPref, video: true }),
       );
     } catch (e) {
+      if (isStale()) throw new Error("通话已取消");
       const name = e instanceof DOMException ? e.name : "";
       if (name === "NotAllowedError" || name === "SecurityError") {
         throw new Error(mediaErrorText("both", e));
       }
     }
 
-    // 3) 分步采集：先开麦克风再开摄像头，兼容不能同时打开的驱动，也能精准定位哪个设备失败
+    // 3) 分步采集：稍等让上一步彻底释放后，先开麦克风（含备用设备回退）再开摄像头
+    await sleep(200);
+    if (isStale()) throw new Error("通话已取消");
     let audioStream: MediaStream;
     try {
-      audioStream = await navigator.mediaDevices.getUserMedia({ audio: audioPref, video: false });
+      audioStream = await openAudioStream();
     } catch (micErr) {
-      if (!isRetryable(micErr)) throw new Error(mediaErrorText("mic", micErr));
-      try {
-        audioStream = await navigator.mediaDevices.getUserMedia({ audio: true, video: false });
-      } catch (micErr2) {
-        throw new Error(mediaErrorText("mic", micErr2));
-      }
+      if (isStale()) throw new Error("通话已取消");
+      throw new Error(mediaErrorText("mic", micErr));
+    }
+    if (isStale()) {
+      stopStream(audioStream);
+      throw new Error("通话已取消");
     }
 
     try {
       const videoStream = await navigator.mediaDevices.getUserMedia({ audio: false, video: true });
+      if (isStale()) {
+        stopStream(audioStream);
+        stopStream(videoStream);
+        throw new Error("通话已取消");
+      }
       const combined = new MediaStream([
         ...audioStream.getTracks(),
         ...videoStream.getTracks(),
@@ -499,6 +547,7 @@ export function CallOverlay({ bindingVersion = 0 }: { bindingVersion?: number })
       return finishStream(combined);
     } catch (camErr) {
       stopStream(audioStream);
+      if (isStale()) throw new Error("通话已取消");
       const err = new Error(mediaErrorText("cam", camErr)) as Error & { cameraOnly?: boolean };
       err.cameraOnly = true;
       throw err;

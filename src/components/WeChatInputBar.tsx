@@ -52,6 +52,7 @@ export function WeChatInputBar({
   const recorderRef = useRef<WavRecorder | null>(null);
   const pressingRef = useRef(false);
   const startingRef = useRef(false);
+  const mountedRef = useRef(true);
   const timerRef = useRef<ReturnType<typeof setInterval> | null>(null);
   const prefillNonceRef = useRef(0);
 
@@ -68,13 +69,16 @@ export function WeChatInputBar({
     }
   }, [prefill]);
 
-  useEffect(
-    () => () => {
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      pressingRef.current = false;
       if (timerRef.current) clearInterval(timerRef.current);
       recorderRef.current?.cancel();
-    },
-    [],
-  );
+      recorderRef.current = null;
+    };
+  }, []);
 
   const handleSend = async () => {
     const trimmed = text.trim();
@@ -137,11 +141,11 @@ export function WeChatInputBar({
       return;
     }
     startingRef.current = false;
-    if (!pressingRef.current) {
-      // 还在等麦克风权限时已经松手：太短，直接丢弃
+    if (!mountedRef.current || !pressingRef.current) {
+      // 还在等麦克风权限时已经松手或离开页面：立即释放，不提示误报
       recorderRef.current = null;
       recorder.cancel();
-      reportVoiceError("说话时间太短，请按住多说一会儿再松开");
+      if (mountedRef.current) reportVoiceError("说话时间太短，请按住多说一会儿再松开");
       return;
     }
     setRecording(true);

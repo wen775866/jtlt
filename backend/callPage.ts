@@ -314,12 +314,12 @@ export const CALL_PAGE_HTML = `<!DOCTYPE html>
     if (dev === "mic") {
       if (isDenied) return "没有麦克风权限，请在系统或浏览器设置里允许后重试";
       if (isMissing) return "没找到可用的麦克风设备";
-      if (isBusy) return "麦克风正被其他应用占用，请关掉占用它的应用后重试";
+      if (isBusy) return "麦克风打不开，可能被其他应用/标签页占用、被系统禁用或蓝牙耳机异常，请检查后重试";
       return "打开麦克风失败，请检查设备后重试";
     }
     if (isDenied) return "没有麦克风/摄像头权限，请在系统或浏览器设置里允许后重试";
     if (isMissing) return "没找到可用的麦克风或摄像头设备";
-    if (isBusy) return "麦克风/摄像头打不开，可能正被其他应用占用或被系统禁用，请关掉占用它的应用后重试";
+    if (isBusy) return "麦克风/摄像头打不开，可能正被其他应用/标签页占用或被系统禁用，请检查后重试";
     return "打开麦克风/摄像头失败，请检查设备后重试";
   }
 
@@ -340,7 +340,22 @@ export const CALL_PAGE_HTML = `<!DOCTYPE html>
     return new Promise(function (resolve) { setTimeout(resolve, ms); });
   }
 
+  function isRetryableMediaErr(err) {
+    var name = err && err.name ? err.name : "";
+    return name === "NotReadableError" || name === "AbortError" || name === "OverconstrainedError";
+  }
+
+  function isMediaCancelled() {
+    return finished || closed;
+  }
+
   function finishLocalStream(stream) {
+    if (isMediaCancelled()) {
+      stopTracks(stream);
+      var cancelErr = new Error("通话已取消");
+      cancelErr.name = "AbortError";
+      throw cancelErr;
+    }
     localStream = stream;
     if (media === "video") {
       el.localVideo.srcObject = stream;
@@ -350,9 +365,47 @@ export const CALL_PAGE_HTML = `<!DOCTYPE html>
     return stream;
   }
 
+  function tryAudioDeviceList(devices, idx, lastErr) {
+    if (isMediaCancelled()) {
+      var cancelErr = new Error("通话已取消");
+      cancelErr.name = "AbortError";
+      return Promise.reject(cancelErr);
+    }
+    if (idx >= devices.length) return Promise.reject(lastErr);
+    var d = devices[idx];
+    if (!d || d.kind !== "audioinput" || !d.deviceId || d.deviceId === "default") {
+      return tryAudioDeviceList(devices, idx + 1, lastErr);
+    }
+    return navigator.mediaDevices.getUserMedia({
+      audio: { deviceId: { exact: d.deviceId } },
+      video: false
+    }).catch(function (err) {
+      return tryAudioDeviceList(devices, idx + 1, err);
+    });
+  }
+
+  function openAudio() {
+    return navigator.mediaDevices.getUserMedia({ audio: true, video: false }).catch(function (err) {
+      if (!isRetryableMediaErr(err) || isMediaCancelled()) throw err;
+      return delayMs(200).then(function () {
+        if (isMediaCancelled()) throw err;
+        return navigator.mediaDevices.getUserMedia({ audio: true, video: false });
+      }).catch(function (err2) {
+        if (!isRetryableMediaErr(err2) || isMediaCancelled() || !navigator.mediaDevices.enumerateDevices) {
+          throw err2;
+        }
+        return navigator.mediaDevices.enumerateDevices().then(function (devices) {
+          return tryAudioDeviceList(devices || [], 0, err2);
+        }, function () {
+          throw err2;
+        });
+      });
+    });
+  }
+
   function getLocalMedia() {
     if (media !== "video") {
-      return navigator.mediaDevices.getUserMedia({ audio: true, video: false })
+      return openAudio()
         .then(finishLocalStream)
         .catch(function (err) { throw markMediaErr(err, "mic"); });
     }
@@ -361,29 +414,49 @@ export const CALL_PAGE_HTML = `<!DOCTYPE html>
       audio: true,
       video: { facingMode: "user" }
     }).then(finishLocalStream).catch(function (err) {
+      if (isMediaCancelled()) throw err;
       var name = err && err.name ? err.name : "";
       if (name === "NotAllowedError" || name === "SecurityError") {
         throw markMediaErr(err, "both");
       }
       // 2) 短延迟后放宽视频约束重试（避免上一通刚关、驱动尚未释放）
       return delayMs(250).then(function () {
+        if (isMediaCancelled()) throw err;
         return navigator.mediaDevices.getUserMedia({ audio: true, video: true });
       }).then(finishLocalStream).catch(function (err2) {
+        if (isMediaCancelled()) throw err2;
         var name2 = err2 && err2.name ? err2.name : "";
         if (name2 === "NotAllowedError" || name2 === "SecurityError") {
           throw markMediaErr(err2, "both");
         }
-        // 3) 分步打开麦克风和摄像头，兼容不能同时打开的机型并精准区分故障设备
-        return navigator.mediaDevices.getUserMedia({ audio: true, video: false })
+        // 3) 稍等后分步打开麦克风（含备用设备回退）和摄像头
+        return delayMs(200).then(function () {
+          if (isMediaCancelled()) throw err2;
+          return openAudio();
+        })
           .catch(function (micErr) { throw markMediaErr(micErr, "mic"); })
           .then(function (audioStream) {
+            if (isMediaCancelled()) {
+              stopTracks(audioStream);
+              var ce = new Error("通话已取消");
+              ce.name = "AbortError";
+              throw ce;
+            }
             return navigator.mediaDevices.getUserMedia({ audio: false, video: true })
               .then(function (videoStream) {
+                if (isMediaCancelled()) {
+                  stopTracks(audioStream);
+                  stopTracks(videoStream);
+                  var ce2 = new Error("通话已取消");
+                  ce2.name = "AbortError";
+                  throw ce2;
+                }
                 var tracks = audioStream.getTracks().concat(videoStream.getTracks());
                 return finishLocalStream(new MediaStream(tracks));
               })
               .catch(function (camErr) {
                 stopTracks(audioStream);
+                if (isMediaCancelled()) throw camErr;
                 throw markMediaErr(camErr, "cam");
               });
           });

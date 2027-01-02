@@ -4,6 +4,8 @@
     <uses-permission android:name="android.permission.INTERNET" />
     <!-- 按住说话录音（聊天语音 / 管家语音设提醒），运行时再向用户申请 -->
     <uses-permission android:name="android.permission.RECORD_AUDIO" />
+    <!-- WebView 通话（WebRTC）音频模式/回声消除需要此权限，避免部分机型麦克风初始化失败 -->
+    <uses-permission android:name="android.permission.MODIFY_AUDIO_SETTINGS" />
     <!-- 视频通话摄像头，运行时再向用户申请；无摄像头的设备也能装（语音通话可用） -->
     <uses-permission android:name="android.permission.CAMERA" />
     <uses-feature android:name="android.hardware.camera" android:required="false" />

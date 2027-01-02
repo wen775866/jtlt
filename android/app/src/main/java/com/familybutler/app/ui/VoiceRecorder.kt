@@ -30,32 +30,64 @@ class WavRecorder(private val maxSeconds: Int) {
     @SuppressLint("MissingPermission")
     fun start(): Boolean {
         if (recording) return true
+        // 等上一轮录音线程完全 release AudioRecord，避免快速连按或刚切场景时自己占用自己
+        val prev = thread
+        if (prev != null) {
+            try { prev.join(1000) } catch (_: Exception) { }
+            thread = null
+        }
         val minBuf = AudioRecord.getMinBufferSize(
             SAMPLE_RATE, AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT
         )
         if (minBuf <= 0) return false
-        val record = try {
-            AudioRecord(
-                MediaRecorder.AudioSource.MIC,
-                SAMPLE_RATE,
-                AudioFormat.CHANNEL_IN_MONO,
-                AudioFormat.ENCODING_PCM_16BIT,
-                maxOf(minBuf, SAMPLE_RATE) // 至少 0.5 秒缓冲
-            )
-        } catch (_: Exception) {
-            return false
+        val bufSize = maxOf(minBuf, SAMPLE_RATE) // 至少 0.5 秒缓冲
+
+        fun createInitialized(): AudioRecord? {
+            var r: AudioRecord? = null
+            return try {
+                r = AudioRecord(
+                    MediaRecorder.AudioSource.MIC,
+                    SAMPLE_RATE,
+                    AudioFormat.CHANNEL_IN_MONO,
+                    AudioFormat.ENCODING_PCM_16BIT,
+                    bufSize
+                )
+                if (r.state == AudioRecord.STATE_INITIALIZED) r
+                else {
+                    r.release()
+                    null
+                }
+            } catch (_: Exception) {
+                try { r?.release() } catch (_: Exception) { }
+                null
+            }
         }
-        if (record.state != AudioRecord.STATE_INITIALIZED) {
+
+        val record = createInitialized() ?: run {
+            // AudioFlinger 刚释放时偶发短暂未就绪，稍等重试一次
+            try { Thread.sleep(200) } catch (_: Exception) { }
+            createInitialized()
+        } ?: return false
+
+        try {
+            record.startRecording()
+            if (record.recordingState != AudioRecord.RECORDSTATE_RECORDING) {
+                try { record.stop() } catch (_: Exception) { }
+                record.release()
+                return false
+            }
+        } catch (_: Exception) {
+            try { record.stop() } catch (_: Exception) { }
             record.release()
             return false
         }
+
         synchronized(pcmLock) { pcm = ByteArrayOutputStream() }
         recording = true
         thread = Thread {
             val maxBytes = maxSeconds * SAMPLE_RATE * 2 // PCM16 单声道每秒 2*采样率字节
             val buf = ByteArray(4096)
             try {
-                record.startRecording()
                 while (recording) {
                     val n = record.read(buf, 0, buf.size)
                     if (n > 0) {
@@ -76,7 +108,7 @@ class WavRecorder(private val maxSeconds: Int) {
                 // 录音中断就用已录到的部分
             } finally {
                 try { record.stop() } catch (_: Exception) { }
-                record.release()
+                try { record.release() } catch (_: Exception) { }
                 recording = false
             }
         }.apply { start() }
