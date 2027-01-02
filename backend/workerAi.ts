@@ -5,7 +5,8 @@
  *
  * 配置存 DATA_DIR/worker-ai.json（权限 0600，不进 state.json、不进备份、
  * 不进仓库）；也可用环境变量 CF_AI_ACCOUNT_ID / CF_AI_API_TOKEN /
- * CF_AI_MODEL 预置（环境变量优先，适合刷机配置预填）。
+ * CF_AI_MODEL 预置（刷机配置预填）。环境变量只是种子：管理员在 APK/网页
+ * 保存过一次后以配置文件为准，这样预置的 Worker AI 也能在设置里改/关。
  * API token 请用最小权限：只给 Workers AI（Account > Workers AI > Edit/Read），
  * 不要给域名/DNS 等其他权限。
  */
@@ -34,31 +35,31 @@ function emptyConfig(): WorkerAiConfig {
 }
 
 export function loadWorkerAiConfig(dataDir: string): WorkerAiConfig {
-  let cfg = emptyConfig();
   try {
     const raw = JSON.parse(fs.readFileSync(configPath(dataDir), "utf8")) as Partial<WorkerAiConfig>;
-    cfg = {
+    // 管理员保存过的配置为准：刷机预置的环境变量不能盖掉设置里的改/关
+    return {
       enabled: raw.enabled === true,
       account_id: typeof raw.account_id === "string" ? raw.account_id.trim() : "",
       api_token: typeof raw.api_token === "string" ? raw.api_token.trim() : "",
       model: typeof raw.model === "string" && raw.model.trim() ? raw.model.trim() : SUGGESTED_MODEL,
     };
   } catch {
-    // 没配置文件/损坏都按未配置处理，不阻止后端启动
+    // 没配置文件/损坏不阻止后端启动，继续看环境变量预置
   }
-  // 环境变量预置（刷机 firstboot 写入 /etc/jtlt.env 时走这里），优先于文件
+  // 环境变量预置（刷机 firstboot 写入 /etc/jtlt.env 时走这里），仅作种子
   const envAccount = (process.env.CF_AI_ACCOUNT_ID || "").trim();
   const envToken = (process.env.CF_AI_API_TOKEN || "").trim();
   const envModel = (process.env.CF_AI_MODEL || "").trim();
   if (envAccount || envToken) {
-    cfg = {
+    return {
       enabled: process.env.CF_AI_ENABLED !== "0",
-      account_id: envAccount || cfg.account_id,
-      api_token: envToken || cfg.api_token,
-      model: envModel || cfg.model,
+      account_id: envAccount,
+      api_token: envToken,
+      model: envModel || SUGGESTED_MODEL,
     };
   }
-  return cfg;
+  return emptyConfig();
 }
 
 export function saveWorkerAiConfig(dataDir: string, cfg: WorkerAiConfig): void {

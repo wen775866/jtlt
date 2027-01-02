@@ -1683,6 +1683,20 @@ try {
       assert(off.json.worker_ai.ready === false, "worker ai can be disabled");
       const offChat = await api("POST", "/api/ai/chat", adminToken, { text: "你好" });
       assert(offChat.status === 503, "disabled worker ai chat returns 503");
+      // 刷机预置的环境变量只是种子：管理员已停用，重启后不能被环境变量重新打开
+      await stop(proc);
+      process.env.CF_AI_ACCOUNT_ID = "env-acc";
+      process.env.CF_AI_API_TOKEN = "env-token";
+      proc = start();
+      await waitHealth();
+      const seededOff = await api("GET", "/api/admin/worker-ai", adminToken);
+      assert(
+        seededOff.json.worker_ai.ready === false &&
+        seededOff.json.worker_ai.account_id === "acc123",
+        "saved worker ai config wins over env seed after restart",
+      );
+      delete process.env.CF_AI_ACCOUNT_ID;
+      delete process.env.CF_AI_API_TOKEN;
     } finally {
       mock.close();
       delete process.env.WORKER_AI_API_BASE;

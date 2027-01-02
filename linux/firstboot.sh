@@ -133,7 +133,8 @@ if [ -n "${CF_TUNNEL_TOKEN:-}" ]; then
     rm -f "$TMP_DEB"
   fi
   if command -v cloudflared >/dev/null 2>&1; then
-    # token 只写进 0600 的 systemd 环境文件，不出现在进程命令行/日志
+    # token 只写进 0600 的 systemd 环境文件，cloudflared 自己读 TUNNEL_TOKEN
+    # 环境变量；不要写 --token ${TUNNEL_TOKEN}，展开后会出现在 ps 进程命令行里
     install -m 600 /dev/null /etc/jtlt-cloudflared.env
     printf 'TUNNEL_TOKEN=%s\n' "$CF_TUNNEL_TOKEN" > /etc/jtlt-cloudflared.env
     chmod 600 /etc/jtlt-cloudflared.env
@@ -146,7 +147,7 @@ Wants=network-online.target
 [Service]
 Type=simple
 EnvironmentFile=/etc/jtlt-cloudflared.env
-ExecStart=/usr/bin/cloudflared tunnel --no-autoupdate run --token ${TUNNEL_TOKEN}
+ExecStart=/usr/bin/cloudflared tunnel --no-autoupdate run
 Restart=on-failure
 RestartSec=5
 NoNewPrivileges=true
