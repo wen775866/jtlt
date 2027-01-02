@@ -1178,15 +1178,20 @@ function UpdateCheckCard() {
           setBusy(false);
           if (!error && data?.ok) {
             const current = data.current_version || "未知";
-            const latest = data.latest_version || "未知";
-            const lines = [
-              `后端当前版本：${current}`,
-              `最新版本：${latest}`,
-              data.update_available
-                ? "有新版本可用，请按部署说明更新小主机后端"
-                : "已经是最新版本",
-            ];
+            const latest = data.latest_version || "";
+            const lines = [`后端当前版本：${current}`];
+            if (latest) {
+              lines.push(`最新版本：${latest}`);
+              lines.push(
+                data.update_available
+                  ? "有新版本可用，请按部署说明更新小主机后端"
+                  : "已经是最新版本",
+              );
+            } else if (data.update_available) {
+              lines.push("有新版本可用，请按部署说明更新小主机后端");
+            }
             if (data.message) lines.push(data.message);
+            else if (!latest && !data.update_available) lines.push("暂时没查到最新版本信息");
             setResult(lines.join("\n"));
           } else {
             setResult(`检查更新失败：${chineseError(data, error, "请检查小主机连接后重试")}`);

@@ -129,7 +129,7 @@ export function CallOverlay({ bindingVersion = 0 }: { bindingVersion?: number })
   const pendingIceRef = useRef<RTCIceCandidateInit[]>([]);
   const pendingOfferRef = useRef<unknown>(null);
   /** 信令先于来电事件到达时按通话 id 暂存，成为当前通话后回放。 */
-  const stashedSignalsRef = useRef(new Map<number, CallEvent[]>());
+  const stashedSignalsRef = useRef(new Map<string, CallEvent[]>());
   const remoteDescSetRef = useRef(false);
   const iceServersRef = useRef<RTCIceServer[] | null>(null);
   const seqRef = useRef(0);
@@ -272,7 +272,7 @@ export function CallOverlay({ bindingVersion = 0 }: { bindingVersion?: number })
     elapsedTimerRef.current = setInterval(tick, 1000);
   };
 
-  const startHeartbeat = (callId: number) => {
+  const startHeartbeat = (callId: string) => {
     if (heartbeatTimerRef.current) return;
     heartbeatTimerRef.current = setInterval(() => {
       if (callRef.current?.id !== callId) return;
@@ -406,7 +406,7 @@ export function CallOverlay({ bindingVersion = 0 }: { bindingVersion?: number })
   };
 
   const sendSignal = async (
-    callId: number,
+    callId: string,
     kind: "offer" | "answer" | "ice",
     payload: unknown,
   ): Promise<boolean> => {
@@ -433,7 +433,7 @@ export function CallOverlay({ bindingVersion = 0 }: { bindingVersion?: number })
     }
   };
 
-  const setupPeerConnection = async (callId: number): Promise<RTCPeerConnection> => {
+  const setupPeerConnection = async (callId: string): Promise<RTCPeerConnection> => {
     const iceServers = await getIceServers();
     const pc = new RTCPeerConnection({ iceServers });
     pcRef.current = pc;
@@ -490,7 +490,7 @@ export function CallOverlay({ bindingVersion = 0 }: { bindingVersion?: number })
     return pc;
   };
 
-  const handleOffer = async (callId: number, payload: unknown) => {
+  const handleOffer = async (callId: string, payload: unknown) => {
     const pc = pcRef.current;
     if (!pc || answeringRef.current) {
       pendingOfferRef.current = payload;
@@ -523,9 +523,14 @@ export function CallOverlay({ bindingVersion = 0 }: { bindingVersion?: number })
     if (callRef.current?.id !== callId) {
       // 还没成为当前通话（或已结束）：未结束的先暂存，回放时再处理
       if (event.call.state !== "ended") {
-        const list = stashedSignalsRef.current.get(callId) ?? [];
-        list.push(event);
-        stashedSignalsRef.current.set(callId, list);
+        const map = stashedSignalsRef.current;
+        if (!map.has(callId) && map.size >= 32) {
+          const oldest = map.keys().next().value;
+          if (oldest !== undefined) map.delete(oldest);
+        }
+        const list = map.get(callId) ?? [];
+        if (list.length < 64) list.push(event);
+        map.set(callId, list);
       }
       return;
     }
@@ -571,7 +576,7 @@ export function CallOverlay({ bindingVersion = 0 }: { bindingVersion?: number })
     }
   };
 
-  const replayStashedSignals = async (callId: number) => {
+  const replayStashedSignals = async (callId: string) => {
     const list = stashedSignalsRef.current.get(callId);
     if (!list || list.length === 0) return;
     stashedSignalsRef.current.delete(callId);
@@ -617,7 +622,7 @@ export function CallOverlay({ bindingVersion = 0 }: { bindingVersion?: number })
     }
     if (uiRef.current.phase === "ended") resetIdle();
     startingRef.current = true;
-    let createdCallId: number | null = null;
+    let createdCallId: string | null = null;
     try {
       await acquireMedia(media);
       if (callRef.current) {
@@ -771,7 +776,7 @@ export function CallOverlay({ bindingVersion = 0 }: { bindingVersion?: number })
 
   const handleCallEvent = async (event: CallEvent) => {
     const call = event.call;
-    if (!call || typeof call.id !== "number") return;
+    if (!call || typeof call.id !== "string" || !call.id) return;
     switch (event.type) {
       case "incoming":
         await handleIncoming(call);
@@ -795,19 +800,23 @@ export function CallOverlay({ bindingVersion = 0 }: { bindingVersion?: number })
         return;
       }
       case "rejected":
+        stashedSignalsRef.current.delete(call.id);
         if (callRef.current?.id === call.id) {
           finishCall(directionRef.current === "out" ? "对方已拒绝" : "已拒绝");
         }
         return;
       case "cancelled":
+        stashedSignalsRef.current.delete(call.id);
         if (callRef.current?.id === call.id) {
           finishCall(directionRef.current === "in" ? "对方已取消" : "已取消");
         }
         return;
       case "timeout":
+        stashedSignalsRef.current.delete(call.id);
         if (callRef.current?.id === call.id) finishCall("未接听超时");
         return;
       case "ended":
+        stashedSignalsRef.current.delete(call.id);
         if (callRef.current?.id === call.id) finishCall(statusFromEnded(call));
         return;
       default:

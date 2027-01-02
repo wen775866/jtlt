@@ -906,6 +906,30 @@ try {
   });
   assert(groupImgDlThird.status === 200, "group attachment downloadable by any member");
 
+  // 聊天附件必须与共享文件库 /api/files* 隔离（含列表、统计、下载、票据、删除）
+  const filesListAfterChat = await api("GET", "/api/files", adminToken);
+  const chatAttId = dmImgUp.json.file.id;
+  assert(
+    filesListAfterChat.json.ok &&
+    !filesListAfterChat.json.files.some((f) => f.id === chatAttId || f.id === voiceUp.json.file.id || f.id === imgUp.json.file.id),
+    "chat attachments hidden from GET /api/files",
+  );
+  const expectedSharedBytes = filesListAfterChat.json.files.reduce((s, f) => s + f.size, 0);
+  assert(
+    filesListAfterChat.json.total_bytes === expectedSharedBytes,
+    "GET /api/files total_bytes excludes chat attachments",
+  );
+  for (const [tokLabel, tok] of [["member", memberToken], ["admin", adminToken]]) {
+    const dlViaFiles = await fetch(`${base}/api/files/${chatAttId}/download`, {
+      headers: { authorization: `Bearer ${tok}` },
+    });
+    assert(dlViaFiles.status === 404, `${tokLabel} cannot download chat attachment via /api/files`);
+    const tkViaFiles = await api("POST", `/api/files/${chatAttId}/ticket`, tok, {});
+    assert(tkViaFiles.status === 404, `${tokLabel} cannot issue ticket for chat attachment via /api/files`);
+    const delViaFiles = await api("DELETE", `/api/files/${chatAttId}`, tok);
+    assert(delViaFiles.status === 404, `${tokLabel} cannot delete chat attachment via /api/files`);
+  }
+
   // 归属校验：不能发别人上传的附件，管理员除外
   const stealSend = await api("POST", "/api/chat/messages", thirdToken, {
     kind: "image", file_id: imgUp.json.file.id,
@@ -1101,12 +1125,28 @@ try {
     });
     assert(pair4.json.ok === true, "fourth device pairs for token rotate test");
     const oldToken = pair4.json.token;
+    // 先签发一张共享文件票据，轮换令牌后该票据必须立即失效
+    const rotateFileUp = await fetch(`${base}/api/files/upload?name=${encodeURIComponent("轮换测试.txt")}`, {
+      method: "POST",
+      headers: { authorization: `Bearer ${oldToken}`, "content-type": "application/octet-stream" },
+      body: Buffer.from("ticket revoke test", "utf8"),
+    });
+    const rotateFileJson = await rotateFileUp.json();
+    assert(rotateFileUp.status === 201 && rotateFileJson.ok, "upload shared file before token rotate");
+    const preRotateTicket = await api("POST", `/api/files/${rotateFileJson.file.id}/ticket`, oldToken, {});
+    assert(preRotateTicket.json.ok && preRotateTicket.json.ticket, "file ticket issued before token rotate");
     const rotated = await api("POST", "/api/token/rotate", oldToken, {});
     assert(rotated.json.ok && rotated.json.token && rotated.json.token !== oldToken, "token rotate returns new token");
     const meOld = await api("GET", "/api/me", oldToken);
     assert(meOld.status === 401, "old token invalid immediately after rotate");
+    const ticketAfterRotate = await fetch(
+      `${base}/api/files/${rotateFileJson.file.id}/download?ticket=${encodeURIComponent(preRotateTicket.json.ticket)}`,
+    );
+    assert(ticketAfterRotate.status === 401, "file ticket revoked immediately after token rotate");
     const meNew = await api("GET", "/api/me", rotated.json.token);
     assert(meNew.json.ok && meNew.json.me.user === "奶奶", "new token works after rotate");
+    const delRotateFile = await api("DELETE", `/api/files/${rotateFileJson.file.id}`, rotated.json.token);
+    assert(delRotateFile.json.ok === true, "clean up rotate test file");
     const auditRotate = await api("GET", "/api/admin/audit", adminToken);
     assert(
       auditRotate.json.entries.some((e) => e.action === "rotate_token") &&
@@ -1151,11 +1191,15 @@ try {
     assert(
       pageResp.status === 200 &&
       (pageResp.headers.get("content-type") || "").includes("text/html") &&
+      pageResp.headers.get("x-content-type-options") === "nosniff" &&
+      pageResp.headers.get("referrer-policy") === "no-referrer" &&
+      (pageResp.headers.get("content-security-policy") || "").includes("frame-ancestors 'self'") &&
       pageText.includes("视频通话") && pageText.includes("接听") &&
       pageText.includes("挂断") && pageText.includes("__jtltHangup") &&
       pageText.includes("jtlt-call-close") && pageText.includes("isSecureContext") &&
-      pageText.includes("butler_prefs_v1"),
-      "call.html served with call UI and close hooks",
+      pageText.includes("butler_prefs_v1") &&
+      !pageText.includes('postMessage(msg, "*")'),
+      "call.html served with security headers, call UI and close hooks",
     );
 
     // 发起校验
@@ -1181,6 +1225,7 @@ try {
     assert(created.status === 201 && created.json.ok, "admin creates video call");
     const call1 = created.json.call;
     assert(
+      typeof call1.id === "string" && call1.id.length > 0 &&
       call1.state === "ringing" && call1.media === "video" &&
       call1.caller_device_id === adminId && call1.callee_device_id === memberId &&
       call1.caller_name === "爸爸" && call1.callee_name === "妈妈" &&
@@ -1426,6 +1471,14 @@ try {
     assert(saveAllCalls.json.ok === true, "admin re-enables all services after call gating test");
     const cfgAfter = await api("GET", "/api/calls/config", adminToken);
     assert(cfgAfter.json.ok === true, "calls API works again after re-enabling chat");
+  }
+
+  // 未认证写请求返回 401（跳过状态快照回滚路径回归）
+  {
+    const unauthWrite = await api("POST", "/api/reminders", null, {
+      target: "爸爸", matter: "未认证测试", trigger_at: trigger, confirmed: true,
+    });
+    assert(unauthWrite.status === 401, "unauthenticated POST /api/reminders returns 401");
   }
 
   // 落盘失败回滚：state.json 变成目录让保存失败，接口 500 且内存变更回滚

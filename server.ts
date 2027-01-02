@@ -136,8 +136,8 @@ function saveState(): void {
     stateFile.save(currentStateSnapshot());
     lastSaveError = null;
   } catch (err) {
-    // 变更已先在内存里完成，这里抛错让接口明确报错（500 persist_failed），
-    // 而不是假装保存成功；数据留在内存，下一次保存会整份重试落盘。
+    // 抛错让 wrap() 在检测到 persist_failed 时回滚内存快照并返回 500，
+    // 避免接口报错而内存状态已脏。
     lastSaveError = err;
     console.error("[persist] 保存数据失败:", err);
     throw err;
@@ -516,9 +516,10 @@ function rollbackToSnapshot(snapshot: PersistedState): void {
 
 function wrap(fn: (req: Request, res: Response) => void | Promise<void>) {
   return (req: Request, res: Response) => {
-    const snapshot = isRollbackExempt(req)
-      ? null
-      : structuredClone(currentStateSnapshot());
+    // 未鉴权请求不抓全量快照（/api/pair 免令牌但会写入新设备，需抓快照）
+    const shouldSnapshot =
+      !isRollbackExempt(req) && (req.path === "/api/pair" || getDevice(req) !== null);
+    const snapshot = shouldSnapshot ? structuredClone(currentStateSnapshot()) : null;
     const onError = (err: unknown) => {
       if (res.headersSent) {
         console.error(`[error] ${req.method} ${req.path}（响应已发送）:`, err);
@@ -640,6 +641,22 @@ function issueFileTicket(category: FileCategory, fileId: number, deviceId: numbe
     expiresAt: Date.now() + FILE_TICKET_TTL_MS,
   });
   return ticket;
+}
+
+function revokeFileTicketsForDevice(deviceId: number): void {
+  for (const [k, v] of fileTickets) {
+    if (v.deviceId === deviceId) fileTickets.delete(k);
+  }
+}
+
+function revokeFileTicketsForFile(category: FileCategory, fileId: number): void {
+  for (const [k, v] of fileTickets) {
+    if (v.category === category && v.fileId === fileId) fileTickets.delete(k);
+  }
+}
+
+function isChatAttachment(rec: ReturnType<NasStore["listFiles"]>[number]): boolean {
+  return rec.chat_attachment === true || chatStore.isFileReferenced(rec.id);
 }
 
 function verifyFileTicket(
@@ -883,6 +900,7 @@ app.post(
       res.status(404).json({ ok: false, error: "device_not_found" });
       return;
     }
+    revokeFileTicketsForDevice(device.id);
     // 审计只记动作，绝不记录令牌本身
     auditStore.log("rotate_token", device.id, device.user, "轮换本设备令牌（旧令牌已失效）");
     res.json({ ok: true, token });
@@ -982,6 +1000,7 @@ app.post(
       res.status(err === "last_admin" ? 409 : 404).json({ ok: false, error: err || "device_not_found" });
       return;
     }
+    revokeFileTicketsForDevice(id);
     auditStore.log("revoke_device", device.id, device.user, `移除设备：${dev.user}（${dev.device_name}）`);
     res.json({ ok: true, device: dev });
   }),
@@ -1000,6 +1019,7 @@ app.delete(
       res.status(err === "last_admin" ? 409 : 404).json({ ok: false, error: err || "device_not_found" });
       return;
     }
+    revokeFileTicketsForDevice(id);
     auditStore.log("revoke_device", device.id, device.user, `移除设备：${dev.user}（${dev.device_name}）`);
     res.json({ ok: true, device: dev });
   }),
@@ -1502,6 +1522,9 @@ app.get("/api/call.html", (_req, res) => {
   res
     .status(200)
     .setHeader("Cache-Control", "no-store")
+    .setHeader("X-Content-Type-Options", "nosniff")
+    .setHeader("Referrer-Policy", "no-referrer")
+    .setHeader("Content-Security-Policy", "frame-ancestors 'self'")
     .type("text/html; charset=utf-8")
     .send(CALL_PAGE_HTML);
 });
@@ -1986,6 +2009,7 @@ app.post(
     }
     // 恢复的是旧备份时同样补 target_device_id（落盘失败会抛 persist_failed）
     migrateLegacyReminderTargets();
+    fileTickets.clear();
     auditStore.log("restore_backup", device.id, device.user, `从 ${name} 恢复（已预留 ${safety.name}）`);
     saveState();
     res.json({ ok: true, restored: name, safety_backup: safety.name });
@@ -2233,6 +2257,7 @@ app.post(
     }
     const rec = nasStore.registerUploadedFile(
       "files", displayName, tmpPath, received, device.id, device.user,
+      { chatAttachment: true },
     );
     auditStore.log(
       "upload_chat_attachment", device.id, device.user, `上传聊天附件：${displayName}`,
@@ -2313,7 +2338,7 @@ function handleFileDownload(category: FileCategory) {
       if (!device) return;
     }
     const rec = Number.isInteger(id) ? nasStore.getFile(id) : null;
-    if (!rec || rec.category !== category) {
+    if (!rec || rec.category !== category || (category === "files" && isChatAttachment(rec))) {
       res.status(404).json({ ok: false, error: "file_not_found" });
       return;
     }
@@ -2356,7 +2381,7 @@ function handleFileDelete(category: FileCategory) {
     if (!device) return;
     const id = Number.parseInt(String(req.params.id), 10);
     const rec = Number.isInteger(id) ? nasStore.getFile(id) : null;
-    if (!rec || rec.category !== category) {
+    if (!rec || rec.category !== category || (category === "files" && isChatAttachment(rec))) {
       res.status(404).json({ ok: false, error: "file_not_found" });
       return;
     }
@@ -2368,6 +2393,7 @@ function handleFileDelete(category: FileCategory) {
       return;
     }
     nasStore.deleteFile(id);
+    revokeFileTicketsForFile(category, id);
     auditStore.log(`delete_${category}`, device.id, device.user, `删除文件：${rec.name}`);
     res.json({ ok: true, deleted: id });
   });
@@ -2380,10 +2406,17 @@ for (const category of ["files", "album", "media"] as FileCategory[]) {
       const device = requireAuth(req, res);
       if (!device) return;
       if (category === "media") nasStore.scanMediaDir();
+      const rawFiles = nasStore.listFiles(category);
+      const visibleFiles = category === "files"
+        ? rawFiles.filter((f) => !isChatAttachment(f))
+        : rawFiles;
+      const totalBytes = category === "files"
+        ? visibleFiles.reduce((sum, f) => sum + f.size, 0)
+        : nasStore.totalBytes(category);
       res.json({
         ok: true,
-        files: nasStore.listFiles(category).map(publicFile),
-        total_bytes: nasStore.totalBytes(category),
+        files: visibleFiles.map(publicFile),
+        total_bytes: totalBytes,
       });
     }),
   );
@@ -2395,7 +2428,7 @@ for (const category of ["files", "album", "media"] as FileCategory[]) {
       if (!device) return;
       const id = Number.parseInt(String(req.params.id), 10);
       const rec = Number.isInteger(id) ? nasStore.getFile(id) : null;
-      if (!rec || rec.category !== category) {
+      if (!rec || rec.category !== category || (category === "files" && isChatAttachment(rec))) {
         res.status(404).json({ ok: false, error: "file_not_found" });
         return;
       }
@@ -2885,6 +2918,7 @@ app.delete(
       res.status(403).json({ ok: false, error: "forbidden", message: "只能删除自己的下载" });
       return;
     }
+    if (rec.file_id !== null) revokeFileTicketsForFile("downloads", rec.file_id);
     nasStore.deleteDownload(id);
     auditStore.log("download_delete", device.id, device.user, `删除下载：${rec.name}`);
     res.json({ ok: true, deleted: id });

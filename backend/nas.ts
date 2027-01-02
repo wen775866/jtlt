@@ -34,6 +34,8 @@ export interface NasFileRecord {
   owner_name: string;
   created_at: string;
   scanned?: boolean;
+  /** 聊天附件标记：禁止出现在 /api/files 共享文件列表与票据下载接口中。 */
+  chat_attachment?: boolean;
 }
 
 export interface VaultEntryRecord {
@@ -350,6 +352,7 @@ export class NasStore {
     size: number,
     ownerDeviceId: number | null,
     ownerName: string,
+    options?: { chatAttachment?: boolean },
   ): NasFileRecord {
     const dir = this.categoryDir(category);
     fs.mkdirSync(dir, { recursive: true });
@@ -365,6 +368,7 @@ export class NasStore {
       owner_device_id: ownerDeviceId,
       owner_name: ownerName,
       created_at: nowLocalIso(),
+      ...(options?.chatAttachment ? { chat_attachment: true } : {}),
     };
     this.files.set(rec.id, rec);
     this.changed();
@@ -930,7 +934,7 @@ export class NasStore {
           url,
           {
             method: "GET",
-            headers: { "user-agent": "family-butler-download/0.4", accept: "*/*" },
+            headers: { "user-agent": "family-butler-download/0.5", accept: "*/*" },
             timeout: 30_000,
             // 自定义 lookup：兼容 Node 22 opts.all，只返回已校验 IP 防 DNS rebinding
             lookup: pinnedIp ? (makePinnedLookup(pinnedIp) as never) : undefined,

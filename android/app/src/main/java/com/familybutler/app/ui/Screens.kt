@@ -32,9 +32,11 @@ import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.filled.Call
@@ -1533,6 +1535,8 @@ fun ButlerScreen(modifier: Modifier = Modifier, bindingVersion: Int = 0) {
     var formMatter by remember { mutableStateOf("") }
     var formTime by remember { mutableStateOf(defaultTriggerIso()) }
     var formRepeat by remember { mutableStateOf("") }
+    var formAdvance by remember { mutableStateOf("") }
+    var formRepeatUntil by remember { mutableStateOf("") }
     val main = remember { Handler(Looper.getMainLooper()) }
 
     fun loadAll(tab: String = filter) {
@@ -1614,7 +1618,10 @@ fun ButlerScreen(modifier: Modifier = Modifier, bindingVersion: Int = 0) {
             onDismissRequest = { showForm = false },
             title = { Text(if (editing == null) "新建提醒" else "编辑提醒") },
             text = {
-                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Column(
+                    modifier = Modifier.verticalScroll(rememberScrollState()),
+                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
                     OutlinedTextField(
                         value = formTarget,
                         onValueChange = { formTarget = it },
@@ -1649,6 +1656,21 @@ fun ButlerScreen(modifier: Modifier = Modifier, bindingVersion: Int = 0) {
                             )
                         }
                     }
+                    OutlinedTextField(
+                        value = formAdvance,
+                        onValueChange = { formAdvance = it },
+                        label = { Text("提前提醒分钟数（选填，0-10080）") },
+                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                        singleLine = true
+                    )
+                    if (formRepeat.isNotBlank()) {
+                        OutlinedTextField(
+                            value = formRepeatUntil,
+                            onValueChange = { formRepeatUntil = it },
+                            label = { Text("重复截止日期（选填，如 2027-12-31）") },
+                            singleLine = true
+                        )
+                    }
                 }
             },
             confirmButton = {
@@ -1657,6 +1679,19 @@ fun ButlerScreen(modifier: Modifier = Modifier, bindingVersion: Int = 0) {
                     onClick = {
                         val trigger = if (formTime.length == 16) "$formTime:00" else formTime
                         val rep = formRepeat.ifBlank { null }
+                        val advText = formAdvance.trim()
+                        val adv = if (advText.isEmpty()) 0 else advText.toIntOrNull()
+                        if (adv == null || adv !in 0..10080) {
+                            notice = "提前提醒分钟数请填 0 到 10080 的整数"
+                            return@Button
+                        }
+                        val untilRaw = if (rep != null) formRepeatUntil.trim() else ""
+                        if (untilRaw.isNotEmpty() &&
+                            !Regex("^\\d{4}-\\d{2}-\\d{2}(T\\d{2}:\\d{2}(:\\d{2})?)?$").matches(untilRaw)
+                        ) {
+                            notice = "重复截止日期格式不对，请填如 2027-12-31"
+                            return@Button
+                        }
                         if (!api.isBound) {
                             showForm = false
                             notice = "演示模式：绑定后保存到小主机"
@@ -1679,15 +1714,37 @@ fun ButlerScreen(modifier: Modifier = Modifier, bindingVersion: Int = 0) {
                                     notice = "有同名家人，分不清提醒谁，请先改成不同昵称"
                                 } else if (json?.optString("error") == "rate_limited") {
                                     notice = "操作太频繁，请稍后再试"
+                                } else if (json?.optString("error") == "invalid_advance_minutes") {
+                                    notice = "提前提醒分钟数请填 0 到 10080 的整数"
+                                } else if (json?.optString("error") == "invalid_repeat_until") {
+                                    notice = "重复截止日期格式不对，请填如 2027-12-31"
                                 } else {
                                     notice = "保存失败，请检查时间格式和网络"
                                 }
                             }
                         }
                         if (ed == null) {
-                            api.createReminder(formTarget.trim().ifBlank { "我" }, formMatter.trim(), trigger, rep, true, cb)
+                            api.createReminder(
+                                formTarget.trim().ifBlank { "我" },
+                                formMatter.trim(),
+                                trigger,
+                                rep,
+                                true,
+                                adv.takeIf { it > 0 },
+                                untilRaw.ifBlank { null },
+                                cb
+                            )
                         } else {
-                            api.updateReminder(ed.id, formTarget.trim().ifBlank { "我" }, formMatter.trim(), trigger, rep, cb)
+                            api.updateReminder(
+                                ed.id,
+                                formTarget.trim().ifBlank { "我" },
+                                formMatter.trim(),
+                                trigger,
+                                rep,
+                                adv,
+                                untilRaw,
+                                cb
+                            )
                         }
                     }
                 ) { Text("保存") }
@@ -1750,6 +1807,8 @@ fun ButlerScreen(modifier: Modifier = Modifier, bindingVersion: Int = 0) {
                     formMatter = ""
                     formTime = defaultTriggerIso()
                     formRepeat = ""
+                    formAdvance = ""
+                    formRepeatUntil = ""
                     showForm = true
                 }) { Text("新建") }
             }
@@ -1852,6 +1911,8 @@ fun ButlerScreen(modifier: Modifier = Modifier, bindingVersion: Int = 0) {
                                         formMatter = reminder.matter
                                         formTime = reminder.triggerAt.take(16)
                                         formRepeat = reminder.repeat
+                                        formAdvance = if (reminder.advanceMinutes > 0) reminder.advanceMinutes.toString() else ""
+                                        formRepeatUntil = reminder.repeatUntil.take(10)
                                         showForm = true
                                     }) { Text("编辑") }
                                     TextButton(enabled = !busy, onClick = {

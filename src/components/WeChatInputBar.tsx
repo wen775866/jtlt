@@ -216,6 +216,9 @@ export function WeChatInputBar({
               pressingRef.current = false;
               if (recording) void finishRecording(false);
             }}
+            onLostPointerCapture={() => {
+              if (pressingRef.current || recording) stopVoice();
+            }}
             onContextMenu={(e) => e.preventDefault()}
             className={`h-11 flex-1 touch-none select-none rounded-lg text-[16px] font-semibold transition-colors ${
               recording

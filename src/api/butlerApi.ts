@@ -93,7 +93,7 @@ export type CallSignalKind = "offer" | "answer" | "ice";
 export type CallAction = "accept" | "reject" | "cancel" | "hangup" | "heartbeat";
 
 export interface CallRow {
-  id: number;
+  id: string;
   caller_device_id: number;
   caller_name: string;
   callee_device_id: number;
@@ -732,12 +732,12 @@ export class ButlerApi {
     );
   }
 
-  callAction(id: number, action: CallAction) {
-    return this.req<{ call?: CallRow }>("POST", `/api/calls/${id}/${action}`, {});
+  callAction(id: string, action: CallAction) {
+    return this.req<{ call?: CallRow }>("POST", `/api/calls/${encodeURIComponent(id)}/${action}`, {});
   }
 
-  callSignal(id: number, kind: CallSignalKind, payload: unknown) {
-    return this.req<{ call?: CallRow }>("POST", `/api/calls/${id}/signal`, { kind, payload });
+  callSignal(id: string, kind: CallSignalKind, payload: unknown) {
+    return this.req<{ call?: CallRow }>("POST", `/api/calls/${encodeURIComponent(id)}/signal`, { kind, payload });
   }
 
   createPairingCode() {

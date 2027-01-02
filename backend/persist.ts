@@ -261,7 +261,8 @@ export function validatePersistedState(value: unknown): PersistedState {
       isStr(r.name) && isStr(r.stored_name) &&
       !(r.stored_name as string).includes("/") && !(r.stored_name as string).includes("\\") &&
       isNonNegNumber(r.size) && isStr(r.mime) &&
-      isIdOrNullOrUndef(r.owner_device_id) && isStr(r.owner_name) && isStr(r.created_at));
+      isIdOrNullOrUndef(r.owner_device_id) && isStr(r.owner_name) && isStr(r.created_at) &&
+      (r.chat_attachment === undefined || typeof r.chat_attachment === "boolean"));
     checkList("vaultEntries", "nextVaultId", (r) =>
       isStr(r.iv) && isStr(r.tag) && isStr(r.cipher) &&
       isStr(r.created_at) && isStr(r.updated_at));

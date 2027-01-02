@@ -173,7 +173,10 @@ export const CALL_PAGE_HTML = `<!DOCTYPE html>
     } catch (e) { /* ignore */ }
     try {
       if (window.parent && window.parent !== window) {
-        window.parent.postMessage({ type: "jtlt-call-close" }, "*");
+        var targetOrigin = window.location.origin && window.location.origin !== "null"
+          ? window.location.origin
+          : "*";
+        window.parent.postMessage({ type: "jtlt-call-close" }, targetOrigin);
       }
     } catch (e) { /* ignore */ }
   }

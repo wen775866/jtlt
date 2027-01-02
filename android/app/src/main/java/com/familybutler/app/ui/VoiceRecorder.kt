@@ -21,6 +21,7 @@ class WavRecorder(private val maxSeconds: Int) {
     @Volatile
     private var recording = false
     private var thread: Thread? = null
+    private val pcmLock = Any()
     private var pcm = ByteArrayOutputStream()
 
     val isRecording: Boolean get() = recording
@@ -48,18 +49,25 @@ class WavRecorder(private val maxSeconds: Int) {
             record.release()
             return false
         }
-        pcm = ByteArrayOutputStream()
+        synchronized(pcmLock) { pcm = ByteArrayOutputStream() }
         recording = true
         thread = Thread {
             val maxBytes = maxSeconds * SAMPLE_RATE * 2 // PCM16 单声道每秒 2*采样率字节
             val buf = ByteArray(4096)
             try {
                 record.startRecording()
-                while (recording && pcm.size() < maxBytes) {
+                while (recording) {
                     val n = record.read(buf, 0, buf.size)
                     if (n > 0) {
-                        val take = minOf(n, maxBytes - pcm.size())
-                        pcm.write(buf, 0, take)
+                        val full = synchronized(pcmLock) {
+                            val remain = maxBytes - pcm.size()
+                            if (remain <= 0) true
+                            else {
+                                pcm.write(buf, 0, minOf(n, remain))
+                                pcm.size() >= maxBytes
+                            }
+                        }
+                        if (full) break
                     } else if (n < 0) {
                         break
                     }
@@ -83,8 +91,11 @@ class WavRecorder(private val maxSeconds: Int) {
         recording = false
         try { thread?.join(1000) } catch (_: Exception) { }
         thread = null
-        val data = pcm.toByteArray()
-        pcm = ByteArrayOutputStream()
+        val data = synchronized(pcmLock) {
+            val bytes = pcm.toByteArray()
+            pcm = ByteArrayOutputStream()
+            bytes
+        }
         val seconds = data.size / 2.0 / SAMPLE_RATE
         if (seconds < 0.4) return null
         return Result(wavBytes(data), ceil(seconds).toInt().coerceAtLeast(1))
@@ -94,7 +105,7 @@ class WavRecorder(private val maxSeconds: Int) {
         recording = false
         try { thread?.join(1000) } catch (_: Exception) { }
         thread = null
-        pcm = ByteArrayOutputStream()
+        synchronized(pcmLock) { pcm = ByteArrayOutputStream() }
     }
 
     private fun wavBytes(pcmData: ByteArray): ByteArray {

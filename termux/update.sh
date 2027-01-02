@@ -68,7 +68,13 @@ else
   echo "不是 git 仓库：请用卖方提供的新代码包覆盖本目录（不要删 ~/jtlt-data）"
 fi
 stop_old_backend
-npm ci --omit=dev
+if ! npm ci --omit=dev; then
+  echo "依赖安装失败（多半是离线或网络问题），正在尝试重新启动旧后端…" >&2
+  mkdir -p "$DATA_DIR"
+  nohup bash termux/start.sh >> "$DATA_DIR/server.log" 2>&1 &
+  echo "网络恢复后请重跑 bash termux/update.sh；如需回滚可执行 git log --oneline -5 查看旧提交。" >&2
+  exit 1
+fi
 
 echo "自动重启后端（后台运行，日志在 $DATA_DIR/server.log）…"
 mkdir -p "$DATA_DIR"

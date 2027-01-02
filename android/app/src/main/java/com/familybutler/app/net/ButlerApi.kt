@@ -76,6 +76,8 @@ class ButlerApi(
         triggerAt: String,
         repeat: String? = null,
         confirmed: Boolean = true,
+        advanceMinutes: Int? = null,
+        repeatUntil: String? = null,
         onResult: (JSONObject?, String?) -> Unit
     ) {
         val body = JSONObject()
@@ -84,6 +86,8 @@ class ButlerApi(
             .put("trigger_at", triggerAt)
             .put("confirmed", confirmed)
         if (!repeat.isNullOrBlank()) body.put("repeat", repeat)
+        if (advanceMinutes != null && advanceMinutes > 0) body.put("advance_minutes", advanceMinutes)
+        if (!repeatUntil.isNullOrBlank()) body.put("repeat_until", repeatUntil)
         request("POST", "/api/reminders", body, onResult)
     }
 
@@ -93,6 +97,8 @@ class ButlerApi(
         matter: String,
         triggerAt: String,
         repeat: String? = null,
+        advanceMinutes: Int? = null,
+        repeatUntil: String? = null,
         onResult: (JSONObject?, String?) -> Unit
     ) {
         val body = JSONObject()
@@ -100,6 +106,8 @@ class ButlerApi(
             .put("matter", matter)
             .put("trigger_at", triggerAt)
             .put("repeat", repeat ?: JSONObject.NULL)
+        if (advanceMinutes != null) body.put("advance_minutes", advanceMinutes)
+        if (repeatUntil != null) body.put("repeat_until", repeatUntil.ifBlank { JSONObject.NULL })
         request("PATCH", "/api/reminders/$id", body, onResult)
     }
 
@@ -413,8 +421,8 @@ class ButlerApi(
             code to JSONObject().put("ok", false).put("error", error).toString()
         val path = pathWithQuery.substringBefore('?')
         val isCallPath = path == "/api/calls" || path.startsWith("/api/calls/")
-        if (!isCallPath || path.contains("..") || path.contains('\\') ||
-            pathWithQuery.any { it.code < 0x20 }
+        if (!isCallPath || path.contains("..") || path.contains('\\') || path.contains('%') ||
+            pathWithQuery.contains('#') || pathWithQuery.any { it.code < 0x20 }
         ) return fail(403, "forbidden")
         val verb = method.uppercase()
         if (verb !in setOf("GET", "POST", "PUT", "PATCH", "DELETE")) {
@@ -422,12 +430,26 @@ class ButlerApi(
         }
         if (!isBound) return fail(401, "unauthorized")
         if (!isAllowedBaseUrl(baseUrl)) return fail(403, "insecure_public_http")
+        val targetUrl = try {
+            val baseParsed = URL(baseUrl)
+            val resolved = URL(baseUrl + pathWithQuery)
+            val basePort = if (baseParsed.port != -1) baseParsed.port else baseParsed.defaultPort
+            val resPort = if (resolved.port != -1) resolved.port else resolved.defaultPort
+            if (resolved.protocol != baseParsed.protocol ||
+                !resolved.host.equals(baseParsed.host, ignoreCase = true) ||
+                resPort != basePort ||
+                !(resolved.path == "/api/calls" || resolved.path.startsWith("/api/calls/"))
+            ) return fail(403, "forbidden")
+            resolved
+        } catch (_: Exception) {
+            return fail(403, "forbidden")
+        }
         // 长轮询（events?wait_ms=）读超时要盖过等待时长，其余信令 15 秒足够
         val waitMs = Regex("[?&]wait_ms=(\\d+)").find(pathWithQuery)
             ?.groupValues?.get(1)?.toIntOrNull() ?: 0
         var conn: HttpURLConnection? = null
         return try {
-            conn = (URL(baseUrl + pathWithQuery).openConnection() as HttpURLConnection).apply {
+            conn = (targetUrl.openConnection() as HttpURLConnection).apply {
                 requestMethod = verb
                 instanceFollowRedirects = false
                 connectTimeout = 4000

@@ -701,6 +701,11 @@ export class ChatStore {
     return false;
   }
 
+  /** 文件是否被任一聊天消息引用（兼容旧数据，避免私聊附件出现在共享文件列表）。 */
+  isFileReferenced(fileId: number): boolean {
+    return this.messages.some((m) => m.file_id === fileId);
+  }
+
   delete(
     mid: number,
     deviceId: number,
