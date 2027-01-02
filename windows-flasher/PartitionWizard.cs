@@ -129,7 +129,8 @@ internal sealed class PartitionWizardPanel : UserControl
         double freeGb = -1;
         try
         {
-            var c = new DriveInfo("C");
+            var sysRoot = Path.GetPathRoot(Environment.SystemDirectory) ?? "C:\\";
+            var c = new DriveInfo(sysRoot);
             var totalGb = c.TotalSize / 1024.0 / 1024 / 1024;
             freeGb = c.AvailableFreeSpace / 1024.0 / 1024 / 1024;
             lines.Add($"C 盘：总 {totalGb:F0} GB，剩余 {freeGb:F0} GB");
@@ -216,7 +217,10 @@ internal sealed class PartitionWizardPanel : UserControl
     {
         try
         {
-            var output = RunCapture("manage-bde.exe", "-status C:", 20000);
+            var sysDrive = (Path.GetPathRoot(Environment.SystemDirectory) ?? "C:\\").TrimEnd('\\');
+            if (sysDrive.Length != 2 || !char.IsAsciiLetter(sysDrive[0]) || sysDrive[1] != ':')
+                sysDrive = "C:";
+            var output = RunCapture("manage-bde.exe", $"-status {sysDrive}", 20000);
             var lower = output.ToLowerInvariant();
             if (lower.Contains("protection on") || output.Contains("保护已打开") || output.Contains("保护状态:    已打开"))
                 return "已开启。装双系统前务必保存恢复密钥（设置→隐私和安全性→设备加密，或微软账号网页查），否则可能进不了 Windows。";
@@ -314,13 +318,15 @@ internal sealed class PartitionWizardPanel : UserControl
             CreateNoWindow = true,
         };
         using var proc = Process.Start(psi) ?? throw new InvalidOperationException("启动检测命令失败");
-        var output = proc.StandardOutput.ReadToEnd();
+        var stdoutTask = proc.StandardOutput.ReadToEndAsync();
+        var stderrTask = proc.StandardError.ReadToEndAsync();
         if (!proc.WaitForExit(timeoutMs))
         {
-            try { proc.Kill(); } catch { /* 忽略 */ }
+            try { proc.Kill(entireProcessTree: true); } catch { /* 忽略 */ }
             throw new TimeoutException("检测命令超时");
         }
-        return output;
+        Task.WaitAll(new Task[] { stdoutTask, stderrTask }, 2000);
+        return stdoutTask.IsCompletedSuccessfully ? stdoutTask.Result : "";
     }
 
     private static void OpenDiskManagement()

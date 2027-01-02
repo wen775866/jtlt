@@ -242,11 +242,15 @@ try {
   const adminList = await api("GET", "/api/reminders", adminToken);
   assert(adminList.json.reminders.some((r) => r.id === privateMember.json.reminder.id), "admin list includes all reminders");
 
-  // 服务目录：implemented 标记与推荐只含已实现
+  // 服务目录：implemented 标记、推荐只含已实现、保存拒绝规划中服务
   const rec2 = await api("POST", "/api/services/recommend", adminToken, {});
   assert(rec2.json.catalog.ai_reminder.implemented === true && rec2.json.catalog.chat.implemented === true, "catalog marks implemented services");
   assert(rec2.json.catalog.files.implemented === false, "catalog marks planned services not implemented");
   assert(rec2.json.recommended.every((k) => rec2.json.catalog[k].implemented), "recommended only includes implemented services");
+  const saveUnimpl = await api("POST", "/api/admin/action", adminToken, {
+    action: "install_service", confirmed: true, selected: ["ai_reminder", "files"],
+  });
+  assert(saveUnimpl.status === 400 && saveUnimpl.json.error === "service_not_implemented", "unimplemented service save rejected 400");
 
   // 重复提醒逾期完成：推进到未来下一次（daily / monthly）
   const tenDaysAgo = new Date(Date.now() - 10 * 86400_000).toISOString().slice(0, 19);

@@ -1036,6 +1036,15 @@ app.post(
       const unique = Array.from(new Set(data.selected as string[]));
       const unknown = unique.filter((s) => !(s in SERVICES));
       if (unknown.length > 0) throw new BadRequest("unknown_service");
+      const notImpl = unique.filter((s) => !SERVICES[s].implemented);
+      if (notImpl.length > 0) {
+        res.status(400).json({
+          ok: false,
+          error: "service_not_implemented",
+          message: "所选服务包含规划中项目，暂未实现，请取消勾选后再保存",
+        });
+        return;
+      }
       const rec = recommendServices(null, unique);
       if (rec.over_budget) {
         res.status(400).json({

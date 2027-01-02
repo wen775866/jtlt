@@ -40,7 +40,12 @@ export function ButlerScreen({ bindingVersion = 0 }: { bindingVersion?: number }
   const [filter, setFilter] = useState<FilterTab>("active");
   const [reminders, setReminders] = useState<ReminderItem[]>(api.isBound ? [] : DEMO_REMINDERS);
   const [remindersLoaded, setRemindersLoaded] = useState(!api.isBound);
-  const [familyNames, setFamilyNames] = useState<string[]>(["我", "全家", "妈妈", "爸爸", "孩子"]);
+  const [familyTargets, setFamilyTargets] = useState<
+    Array<{ key: string; label: string; target: string; targetDeviceId?: number | null }>
+  >([
+    { key: "self", label: "我", target: "我" },
+    { key: "family", label: "全家", target: "全家", targetDeviceId: null },
+  ]);
   const [statusText, setStatusText] = useState(
     api.isBound
       ? "正在检测小主机状态…"
@@ -59,7 +64,7 @@ export function ButlerScreen({ bindingVersion = 0 }: { bindingVersion?: number }
   // 新建/编辑提醒弹窗表单
   const [formOpen, setFormOpen] = useState(false);
   const [editing, setEditing] = useState<ReminderItem | null>(null);
-  const [formTarget, setFormTarget] = useState("我");
+  const [formTargetKey, setFormTargetKey] = useState("self");
   const [formMatter, setFormMatter] = useState("");
   const [formTime, setFormTime] = useState(toLocalDatetimeInput());
   const [formRepeat, setFormRepeat] = useState("");
@@ -96,10 +101,36 @@ export function ButlerScreen({ bindingVersion = 0 }: { bindingVersion?: number }
 
     api.family().then(({ data, error }) => {
       if (!error && data?.ok && data.family) {
-        const names = Array.from(
-          new Set(["我", "全家", ...data.family.map((m) => m.user)]),
-        );
-        setFamilyNames(names);
+        const myId = data.me ?? prefs.device_id;
+        const nameCounts = new Map<string, number>();
+        for (const m of data.family) {
+          nameCounts.set(m.user, (nameCounts.get(m.user) ?? 0) + 1);
+        }
+        const options: Array<{
+          key: string;
+          label: string;
+          target: string;
+          targetDeviceId?: number | null;
+        }> = [
+          {
+            key: "self",
+            label: "我",
+            target: "我",
+            targetDeviceId: myId > 0 ? myId : undefined,
+          },
+          { key: "family", label: "全家", target: "全家", targetDeviceId: null },
+        ];
+        for (const m of data.family) {
+          if (m.id === myId) continue;
+          const dup = (nameCounts.get(m.user) ?? 0) > 1;
+          options.push({
+            key: `dev:${m.id}`,
+            label: dup ? `${m.user} #${m.id}` : m.user,
+            target: m.user,
+            targetDeviceId: m.id,
+          });
+        }
+        setFamilyTargets(options);
       }
     });
 
@@ -134,7 +165,7 @@ export function ButlerScreen({ bindingVersion = 0 }: { bindingVersion?: number }
 
   const openCreateForm = () => {
     setEditing(null);
-    setFormTarget("我");
+    setFormTargetKey("self");
     setFormMatter("");
     setFormTime(toLocalDatetimeInput());
     setFormRepeat("");
@@ -143,7 +174,16 @@ export function ButlerScreen({ bindingVersion = 0 }: { bindingVersion?: number }
 
   const openEditForm = (r: ReminderItem) => {
     setEditing(r);
-    setFormTarget(r.target);
+    if (r.target_device_id === null || (r.target_device_id === undefined && r.target === "全家")) {
+      setFormTargetKey("family");
+    } else if (r.target_device_id !== undefined && r.target_device_id === prefs.device_id) {
+      setFormTargetKey("self");
+    } else if (r.target_device_id !== undefined) {
+      setFormTargetKey(`dev:${r.target_device_id}`);
+    } else {
+      const hit = familyTargets.find((o) => o.target === r.target);
+      setFormTargetKey(hit?.key ?? "self");
+    }
     setFormMatter(r.matter);
     setFormTime(toLocalDatetimeInput(r.trigger_at));
     setFormRepeat(r.repeat?.startsWith("monthly") ? "monthly" : r.repeat || "");
@@ -161,13 +201,19 @@ export function ButlerScreen({ bindingVersion = 0 }: { bindingVersion?: number }
       formRepeat === "monthly"
         ? `monthly:${new Date(triggerAt).getDate() || 1}`
         : formRepeat || null;
+    const chosen =
+      familyTargets.find((o) => o.key === formTargetKey) ?? {
+        key: "self",
+        label: "我",
+        target: "我",
+      };
 
     if (!api.isBound) {
       if (editing) {
         setReminders((prev) =>
           prev.map((r) =>
             r.id === editing.id
-              ? { ...r, target: formTarget, matter, trigger_at: triggerAt, repeat }
+              ? { ...r, target: chosen.target, matter, trigger_at: triggerAt, repeat }
               : r,
           ),
         );
@@ -176,7 +222,7 @@ export function ButlerScreen({ bindingVersion = 0 }: { bindingVersion?: number }
           {
             id: -Date.now(),
             creator: "我",
-            target: formTarget,
+            target: chosen.target,
             matter,
             trigger_at: triggerAt,
             repeat,
@@ -190,16 +236,21 @@ export function ButlerScreen({ bindingVersion = 0 }: { bindingVersion?: number }
       return;
     }
 
+    const targetPayload =
+      chosen.targetDeviceId !== undefined
+        ? { target_device_id: chosen.targetDeviceId }
+        : { target: chosen.target };
+
     setBusy(true);
     const res = editing
       ? await api.updateReminder(editing.id, {
-          target: formTarget,
+          ...targetPayload,
           matter,
           trigger_at: triggerAt,
           repeat,
         })
       : await api.createReminder({
-          target: formTarget,
+          ...targetPayload,
           matter,
           trigger_at: triggerAt,
           repeat,
@@ -239,6 +290,18 @@ export function ButlerScreen({ bindingVersion = 0 }: { bindingVersion?: number }
     }
     if (data?.error === "unauthorized") {
       setNotice("登录已失效，请去「设置」重新绑定小主机");
+      return false;
+    }
+    if (data?.error === "target_not_found") {
+      setNotice("提醒对象还没绑定设备，请先让家人绑定，或点右上角「新建」选择");
+      return false;
+    }
+    if (data?.error === "ambiguous_target") {
+      setNotice("有同名家人，分不清提醒谁，请点右上角「新建」直接选具体设备");
+      return false;
+    }
+    if (data?.error === "rate_limited") {
+      setNotice("操作太频繁，请稍后再试");
       return false;
     }
     if (data?.need === "ask_time") {
@@ -329,6 +392,8 @@ export function ButlerScreen({ bindingVersion = 0 }: { bindingVersion?: number }
       setNotice("登录已失效，请去「设置」重新绑定");
     } else if (res.data?.error === "forbidden") {
       setNotice("只能操作自己创建或发给自己的提醒");
+    } else if (res.data?.error === "reminder_closed") {
+      setNotice("这条提醒已完成或已取消，不能推迟");
     } else {
       setNotice("操作失败，请检查小主机连接");
     }
@@ -408,18 +473,18 @@ export function ButlerScreen({ bindingVersion = 0 }: { bindingVersion?: number }
                   提醒谁
                 </label>
                 <div className="flex flex-wrap gap-1.5">
-                  {familyNames.map((n) => (
+                  {familyTargets.map((opt) => (
                     <button
-                      key={n}
+                      key={opt.key}
                       type="button"
-                      onClick={() => setFormTarget(n)}
+                      onClick={() => setFormTargetKey(opt.key)}
                       className={`rounded-full px-3 py-1 text-[13px] ${
-                        formTarget === n
+                        formTargetKey === opt.key
                           ? "bg-m3-primary text-m3-on-primary"
                           : "border border-m3-outline-variant bg-m3-surface text-m3-on-surface"
                       }`}
                     >
-                      {n}
+                      {opt.label}
                     </button>
                   ))}
                 </div>

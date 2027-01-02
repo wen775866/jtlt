@@ -801,22 +801,30 @@ private data class ReminderRow(
     val creator: String,
     val creatorDeviceId: Long,
     val target: String,
+    val hasTargetDeviceId: Boolean,
+    val targetDeviceId: Long?,
     val matter: String,
     val triggerAt: String,
     val repeat: String,
     val status: String
 )
 
-private fun parseReminderRow(r: JSONObject): ReminderRow = ReminderRow(
-    id = r.optLong("id"),
-    creator = r.optString("creator"),
-    creatorDeviceId = r.optLong("creator_device_id", 0L),
-    target = r.optString("target"),
-    matter = r.optString("matter"),
-    triggerAt = r.optString("trigger_at"),
-    repeat = r.optString("repeat"),
-    status = r.optString("status", "confirmed")
-)
+private fun parseReminderRow(r: JSONObject): ReminderRow {
+    val hasTargetId = r.has("target_device_id")
+    val targetId = if (hasTargetId && !r.isNull("target_device_id")) r.optLong("target_device_id") else null
+    return ReminderRow(
+        id = r.optLong("id"),
+        creator = r.optString("creator"),
+        creatorDeviceId = r.optLong("creator_device_id", 0L),
+        target = r.optString("target"),
+        hasTargetDeviceId = hasTargetId,
+        targetDeviceId = targetId,
+        matter = r.optString("matter"),
+        triggerAt = r.optString("trigger_at"),
+        repeat = r.optString("repeat"),
+        status = r.optString("status", "confirmed")
+    )
+}
 
 private fun defaultTriggerIso(): String {
     val cal = Date(System.currentTimeMillis() + 3600_000L)
@@ -861,8 +869,8 @@ fun ButlerScreen(modifier: Modifier = Modifier, bindingVersion: Int = 0) {
         if (!api.isBound) {
             reminders.clear()
             if (tab != "history") {
-                reminders.add(ReminderRow(-1, "妈妈", 0, "妈妈", "吃药", "2027-01-01T20:00:00", "", "confirmed"))
-                reminders.add(ReminderRow(-2, "爸爸", 0, "全家", "交电费", "2027-01-02T09:00:00", "", "confirmed"))
+                reminders.add(ReminderRow(-1, "妈妈", 0, "妈妈", false, null, "吃药", "2027-01-01T20:00:00", "", "confirmed"))
+                reminders.add(ReminderRow(-2, "爸爸", 0, "全家", true, null, "交电费", "2027-01-02T09:00:00", "", "confirmed"))
             }
             remindersLoaded = true
             return
@@ -914,10 +922,15 @@ fun ButlerScreen(modifier: Modifier = Modifier, bindingVersion: Int = 0) {
 
     val shown = reminders.filter { r ->
         when (filter) {
-            "family" -> r.target == "全家"
-            "mine" -> r.target == myName || r.target == "我" ||
-                (myId != 0L && r.creatorDeviceId == myId) ||
-                (myId == 0L && myName.isNotBlank() && r.creator == myName)
+            "family" -> (r.hasTargetDeviceId && r.targetDeviceId == null) ||
+                (!r.hasTargetDeviceId && r.target == "全家")
+            "mine" -> {
+                val isCreator = if (myId != 0L) r.creatorDeviceId == myId
+                else myName.isNotBlank() && r.creator == myName
+                val isTarget = if (r.hasTargetDeviceId) r.targetDeviceId == myId && myId != 0L
+                else r.target == myName || (r.target == "我" && isCreator)
+                isTarget || isCreator
+            }
             else -> true
         }
     }
@@ -979,6 +992,12 @@ fun ButlerScreen(modifier: Modifier = Modifier, bindingVersion: Int = 0) {
                                     loadAll(filter)
                                 } else if (json?.optString("error") == "forbidden") {
                                     notice = "只能操作自己创建或发给自己的提醒"
+                                } else if (json?.optString("error") == "target_not_found") {
+                                    notice = "提醒对象还没绑定设备，请先让家人绑定后再选"
+                                } else if (json?.optString("error") == "ambiguous_target") {
+                                    notice = "有同名家人，分不清提醒谁，请先改成不同昵称"
+                                } else if (json?.optString("error") == "rate_limited") {
+                                    notice = "操作太频繁，请稍后再试"
                                 } else {
                                     notice = "保存失败，请检查时间格式和网络"
                                 }
@@ -1094,6 +1113,7 @@ fun ButlerScreen(modifier: Modifier = Modifier, bindingVersion: Int = 0) {
                                                         err == null && json?.optBoolean("ok") == true -> { loadAll(filter); "已推迟 10 分钟" }
                                                         json?.optString("error") == "unauthorized" -> "登录已失效，请重新绑定"
                                                         json?.optString("error") == "forbidden" -> "只能操作自己创建或发给自己的提醒"
+                                                        json?.optString("error") == "reminder_closed" -> "这条提醒已完成或已取消，不能推迟"
                                                         else -> "推迟失败，请检查小主机连接"
                                                     }
                                                 }
@@ -1196,7 +1216,12 @@ fun ButlerScreen(modifier: Modifier = Modifier, bindingVersion: Int = 0) {
                         when {
                             err != null -> { notice = "发送失败，小主机连不上"; done(false) }
                             json?.optString("error") == "unauthorized" -> { notice = "登录已失效，请重新绑定"; done(false) }
+                            json?.optString("error") == "target_not_found" -> { notice = "提醒对象还没绑定设备"; done(false) }
+                            json?.optString("error") == "ambiguous_target" -> { notice = "有同名家人，请先改成不同昵称"; done(false) }
+                            json?.optString("error") == "rate_limited" -> { notice = "操作太频繁，请稍后再试"; done(false) }
                             json?.optString("need") == "ask_time" -> { notice = json.optString("question", "什么时候提醒？"); done(true) }
+                            json?.optString("need") == "postpone" -> { notice = "这是推迟指令，请点下方提醒的「推迟」按钮"; done(true) }
+                            json?.optString("need") == "cancel" -> { notice = "这是取消指令，请点下方提醒的「取消」按钮"; done(true) }
                             json?.optBoolean("ok") == true -> {
                                 val r = json.optJSONObject("reminder")
                                 pendingId = r?.optLong("id")
@@ -1220,7 +1245,8 @@ private data class ServiceOption(
     val name: String,
     val desc: String,
     val memoryGb: Double,
-    val recommended: Boolean
+    val recommended: Boolean,
+    val implemented: Boolean
 )
 
 @Composable
@@ -1393,7 +1419,7 @@ private fun PersonalSettingsCard(
                 }
             }
             Text(
-                "家庭 AI 管家 v0.3.1 · 数据保存在家里设备上。",
+                "家庭 AI 管家 v0.3.3 · 数据保存在家里设备上。",
                 fontSize = 12.sp,
                 color = MaterialTheme.colorScheme.onSurfaceVariant
             )
@@ -1626,20 +1652,17 @@ private fun ServiceConfigCard() {
     val main = remember { Handler(Looper.getMainLooper()) }
     val defaultOptions = remember {
         listOf(
-            ServiceOption("ai_reminder", "家庭AI管家（提醒）", "规则引擎提醒（离线语音待接通）", 0.35, true),
-            ServiceOption("chat", "家庭聊天", "纯文本，记录不占手机空间", 0.30, true),
-            ServiceOption("files", "文件共享", "说明书、通知、家庭资料", 0.30, true),
-            ServiceOption("password", "密码保险箱", "家庭账号统一管理", 0.20, true),
-            ServiceOption("album", "家庭相册", "手机照片自动备份", 1.20, true),
-            ServiceOption("media", "影视库", "本地影视直播放", 1.00, false),
-            ServiceOption("smarthome", "智能家居", "本地设备联动", 0.70, false),
-            ServiceOption("download", "下载机（可选）", "追剧下载，可选服务", 0.60, false)
+            ServiceOption("ai_reminder", "家庭AI管家（提醒）", "规则引擎提醒（离线语音待接通）", 0.35, true, true),
+            ServiceOption("chat", "家庭聊天", "纯文本，记录不占手机空间", 0.30, true, true),
+            ServiceOption("files", "文件共享", "说明书、通知、家庭资料", 0.30, false, false),
+            ServiceOption("password", "密码保险箱", "家庭账号统一管理", 0.20, false, false),
+            ServiceOption("album", "家庭相册", "手机照片自动备份", 1.20, false, false),
+            ServiceOption("media", "影视库", "本地影视直播放", 1.00, false, false),
+            ServiceOption("smarthome", "智能家居", "本地设备联动", 0.70, false, false),
+            ServiceOption("download", "下载机（可选）", "追剧下载，可选服务", 0.60, false, false)
         )
     }
     var options by remember { mutableStateOf(defaultOptions) }
-    // 只有 ai_reminder / chat 已实现；files/password/album/media/smarthome/download
-    // 均为规划中（与 backend/systemInfo.ts 目录对应），不可勾选、默认不选。
-    val implementedKeys = remember { setOf("ai_reminder", "chat") }
     val checkedKeys = remember { mutableStateListOf("ai_reminder", "chat") }
     var totalMemory by remember { mutableStateOf(8.0) }
     var tierName by remember { mutableStateOf("均衡档（演示）") }
@@ -1658,19 +1681,49 @@ private fun ServiceConfigCard() {
                     val mem = json.optDouble("mem_total_gb", totalMemory)
                     if (mem > 0.0) totalMemory = mem
                     tierName = json.optString("tier_name", "已检测")
-                    val savedArr = json.optJSONArray("saved_selected")
                     val recArr = json.optJSONArray("recommended")
+                    val recSet = buildSet {
+                        if (recArr != null) {
+                            for (i in 0 until recArr.length()) add(recArr.optString(i))
+                        }
+                    }
+                    val fallbackImpl = setOf("ai_reminder", "chat")
+                    val catalog = json.optJSONObject("catalog")
+                    val activeImpl = if (catalog != null && catalog.length() > 0) {
+                        val mapped = mutableListOf<ServiceOption>()
+                        val keys = catalog.keys()
+                        while (keys.hasNext()) {
+                            val k = keys.next()
+                            val obj = catalog.optJSONObject(k) ?: continue
+                            val impl = if (obj.has("implemented")) obj.optBoolean("implemented") else k in fallbackImpl
+                            mapped.add(
+                                ServiceOption(
+                                    key = k,
+                                    name = obj.optString("name", k),
+                                    desc = obj.optString("note", "可选家庭服务"),
+                                    memoryGb = obj.optDouble("mem_gb", 0.0),
+                                    recommended = k in recSet,
+                                    implemented = impl
+                                )
+                            )
+                        }
+                        options = mapped
+                        mapped.filter { it.implemented }.map { it.key }.toSet()
+                    } else fallbackImpl
+                    val savedArr = json.optJSONArray("saved_selected")
                     val useArr = if (savedArr != null && savedArr.length() > 0) savedArr else recArr
                     if (useArr != null && useArr.length() > 0) {
                         checkedKeys.clear()
                         for (i in 0 until useArr.length()) {
                             val k = useArr.optString(i)
-                            if (k in implementedKeys) checkedKeys.add(k)
+                            if (k in activeImpl) checkedKeys.add(k)
                         }
                     }
                     notice = json.optString("advice")
                         .replace("组合在安全预算内，可以安装", "组合在安全预算内")
                         .ifBlank { null }
+                } else if (json?.optString("error") == "unauthorized") {
+                    notice = "登录已失效，请重新绑定"
                 } else notice = "检测失败"
             }
         }
@@ -1679,7 +1732,7 @@ private fun ServiceConfigCard() {
 
     val reserved = totalMemory * 0.20
     val usable = totalMemory - reserved
-    val used = options.filter { it.key in checkedKeys }.sumOf { it.memoryGb }
+    val used = options.filter { it.implemented && it.key in checkedKeys }.sumOf { it.memoryGb }
     val ratio = ((used + reserved) / totalMemory).toFloat().coerceIn(0f, 1f)
     val overLimit = used > usable
 
@@ -1693,7 +1746,7 @@ private fun ServiceConfigCard() {
                 else "预计占用 ${"%.2f".format(used)}GB / 可用 ${"%.1f".format(usable)}GB"
             )
             options.forEach { option ->
-                val implemented = option.key in implementedKeys
+                val implemented = option.implemented
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     Checkbox(
                         checked = implemented && option.key in checkedKeys,
@@ -1723,12 +1776,23 @@ private fun ServiceConfigCard() {
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     Button(enabled = !busy, onClick = {
                         busy = true
-                        api.adminAction("install_service", true, checkedKeys.filter { it in implementedKeys }) { json, err ->
+                        val selected = options.filter { it.implemented && it.key in checkedKeys }.map { it.key }
+                        api.adminAction("install_service", true, selected) { json, err ->
                             main.post {
                                 busy = false; pendingInstallConfirm = false
-                                notice = if (err == null && json?.optBoolean("ok") == true)
-                                    "已保存服务方案到后端配置（仅保存选择，规划中服务不会被安装）"
-                                else "保存失败"
+                                notice = when {
+                                    err == null && json?.optBoolean("ok") == true ->
+                                        "已保存服务方案到后端配置（仅保存选择，规划中服务不会被安装）"
+                                    json?.optString("error") == "service_not_implemented" ->
+                                        "所选服务包含规划中项目，暂未实现"
+                                    json?.optString("error") == "over_budget" ->
+                                        "所选服务超出安全内存预算"
+                                    json?.optString("error") == "unauthorized" ->
+                                        "登录已失效，请重新绑定"
+                                    json?.optString("error") == "admin_only" ->
+                                        "只有管理员能保存服务配置"
+                                    else -> "保存失败"
+                                }
                             }
                         }
                     }) { Text("确认保存") }
@@ -1741,13 +1805,25 @@ private fun ServiceConfigCard() {
                     onClick = {
                         if (!api.isBound) { notice = "请先绑定小主机"; return@Button }
                         busy = true
-                        api.adminAction("install_service", false, checkedKeys.filter { it in implementedKeys }) { json, err ->
+                        val selected = options.filter { it.implemented && it.key in checkedKeys }.map { it.key }
+                        api.adminAction("install_service", false, selected) { json, err ->
                             main.post {
                                 busy = false
-                                if (err == null && json?.optString("need") == "confirm") {
-                                    pendingInstallConfirm = true
-                                    notice = json.optString("message", "确认保存？")
-                                } else notice = "请求失败"
+                                notice = when {
+                                    err == null && json?.optString("need") == "confirm" -> {
+                                        pendingInstallConfirm = true
+                                        json.optString("message", "确认保存？")
+                                    }
+                                    json?.optString("error") == "service_not_implemented" ->
+                                        "所选服务包含规划中项目，暂未实现"
+                                    json?.optString("error") == "over_budget" ->
+                                        "所选服务超出安全内存预算"
+                                    json?.optString("error") == "unauthorized" ->
+                                        "登录已失效，请重新绑定"
+                                    json?.optString("error") == "admin_only" ->
+                                        "只有管理员能保存服务配置"
+                                    else -> "请求失败"
+                                }
                             }
                         }
                     }
@@ -1820,6 +1896,8 @@ private fun BackupCard(onRestored: () -> Unit) {
                                             if (err == null && json?.optBoolean("ok") == true) {
                                                 notice = "已恢复 $name"
                                                 onRestored(); reload()
+                                            } else if (json?.optString("error") == "invalid_backup_format") {
+                                                notice = "备份文件损坏或格式不合法，已拒绝恢复，现有数据未受影响"
                                             } else notice = "恢复失败"
                                         }
                                     }

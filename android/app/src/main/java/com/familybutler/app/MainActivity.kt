@@ -184,7 +184,7 @@ fun FamilyButlerApp() {
                                 if (notifiedKeys.add(key)) {
                                     postReminderNotification(
                                         context,
-                                        id.toInt(),
+                                        if (id.toInt() != 0) id.toInt() else 1,
                                         "提醒${r.optString("target")}${r.optString("matter")}",
                                         "时间：${trigger.replace("T", " ").take(16)}"
                                     )
@@ -214,6 +214,8 @@ fun FamilyButlerApp() {
                 val afterAck: (JSONObject?, String?) -> Unit = { _, _ ->
                     api.ackReminder(rid, triggerAt.ifBlank { null }) { _, _ ->
                         main.post {
+                            val nm = context.getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager
+                            nm?.cancel(if (rid.toInt() != 0) rid.toInt() else 1)
                             dueQueue = dueQueue.filterNot {
                                 it.optLong("id") == rid && it.optString("trigger_at") == triggerAt
                             }

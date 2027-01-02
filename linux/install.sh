@@ -15,6 +15,16 @@ if [ "$(id -u)" -ne 0 ]; then
   echo "请用 root 运行：sudo bash linux/install.sh" >&2
   exit 1
 fi
+if ! [[ "$PORT" =~ ^[0-9]+$ ]] || [ "$PORT" -lt 1 ] || [ "$PORT" -gt 65535 ]; then
+  echo "无效端口 JTLT_PORT='$PORT'（须为 1~65535 的数字）" >&2
+  exit 1
+fi
+case "$INSTALL_DIR$DATA_DIR" in
+  *$'\n'*|*$'\r'*)
+    echo "目录路径不能包含换行符" >&2
+    exit 1
+    ;;
+esac
 
 # --- Node.js 22（后端需要 >= 22.18 直接运行 TypeScript）---
 node_ok() {
@@ -37,20 +47,22 @@ if [ -f "$INSTALL_DIR/server.ts" ] && [ ! -d "$INSTALL_DIR/.git" ]; then
   echo "==> 使用已有代码目录 $INSTALL_DIR"
 elif [ -d "$INSTALL_DIR/.git" ]; then
   echo "==> 更新代码 $INSTALL_DIR"
-  git -C "$INSTALL_DIR" pull --ff-only
+  git -c "safe.directory=$INSTALL_DIR" -C "$INSTALL_DIR" pull --ff-only
 else
   echo "==> 克隆 $REPO_URL 到 $INSTALL_DIR"
   git clone --depth 1 "$REPO_URL" "$INSTALL_DIR"
 fi
 
-# --- 运行用户与数据目录 ---
-id "$SERVICE_USER" >/dev/null 2>&1 || useradd --system --home "$DATA_DIR" --shell /usr/sbin/nologin "$SERVICE_USER"
-mkdir -p "$DATA_DIR"
-chown -R "$SERVICE_USER:$SERVICE_USER" "$DATA_DIR" "$INSTALL_DIR"
-
 # --- 依赖（生产模式只装 express）---
 echo "==> 安装依赖"
 (cd "$INSTALL_DIR" && npm install --omit=dev --no-audit --no-fund >/dev/null)
+
+# --- 运行用户与数据目录（代码目录保持 root 所有只读，数据目录归 jtlt 专属）---
+id "$SERVICE_USER" >/dev/null 2>&1 || useradd --system --home "$DATA_DIR" --shell /usr/sbin/nologin "$SERVICE_USER"
+mkdir -p "$DATA_DIR"
+chown -R "$SERVICE_USER:$SERVICE_USER" "$DATA_DIR"
+chmod 700 "$DATA_DIR"
+chmod -R a+rX "$INSTALL_DIR"
 
 # --- systemd 服务：开机自启 + 崩溃自动重启 ---
 cat > /etc/systemd/system/jtlt.service <<EOF
@@ -69,6 +81,7 @@ Environment=NODE_ENV=production
 ExecStart=$(command -v node) server.ts
 Restart=on-failure
 RestartSec=3
+UMask=0077
 NoNewPrivileges=true
 ProtectSystem=full
 ReadWritePaths=$DATA_DIR

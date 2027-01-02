@@ -243,7 +243,7 @@ function PersonalSettingsCard({
       )}
 
       <div className="text-[12px] text-m3-on-surface-variant">
-        家庭 AI 管家 v0.3.1 · 所有提醒和聊天仅保存在家里设备上，不经第三方平台。
+        家庭 AI 管家 v0.3.3 · 所有提醒和聊天仅保存在家里设备上，不经第三方平台。
       </div>
 
       {notice && <p className="text-[13px] text-m3-on-surface-variant">{notice}</p>}
@@ -766,6 +766,8 @@ function ServiceConfigCard() {
                 setNotice(
                   `已保存 ${data.selected?.length ?? checkedKeys.length} 项服务方案到后端配置（待对接自动 Docker 部署）`,
                 );
+              } else if (data?.error === "service_not_implemented") {
+                setNotice("所选服务包含规划中项目，暂未实现，请取消勾选后再保存");
               } else if (data?.error === "over_budget") {
                 setNotice("所选服务超出安全内存预算，请取消部分服务后再保存");
               } else if (data?.error === "unauthorized") {
@@ -803,6 +805,8 @@ function ServiceConfigCard() {
             if (!error && data?.need === "confirm") {
               setPendingInstallConfirm(true);
               setNotice(data.message || "确认要保存所选服务方案吗？");
+            } else if (data?.error === "service_not_implemented") {
+              setNotice("所选服务包含规划中项目，暂未实现");
             } else if (data?.error === "over_budget") {
               setNotice("所选服务超出安全内存预算");
             } else if (data?.error === "unauthorized") {
@@ -932,6 +936,8 @@ function BackupCard({ onRestored }: { onRestored: () => void }) {
                               setNotice(`已从 ${b.name} 恢复，安全备份：${data.safety_backup}`);
                               onRestored();
                               void reload();
+                            } else if (data?.error === "invalid_backup_format") {
+                              setNotice("备份文件损坏或格式不合法，已拒绝恢复，现有数据未受影响");
                             } else {
                               setNotice("恢复失败，请检查备份文件是否完整");
                             }

@@ -152,9 +152,21 @@ internal sealed class MainForm : Form
             return;
         }
         var isoSize = new FileInfo(iso).Length;
+        if (isoSize <= 0)
+        {
+            MessageBox.Show("所选 ISO 文件是空的，请重新选择或重新下载。", "提示", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+            return;
+        }
         if (isoSize > disk.SizeBytes)
         {
             MessageBox.Show("ISO 比 U 盘还大，换个大一点的 U 盘。", "提示", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+            return;
+        }
+
+        var expectedSha = string.Concat(_shaBox.Text.Where(c => !char.IsWhiteSpace(c))).ToLowerInvariant();
+        if (expectedSha.Length > 0 && (expectedSha.Length != 64 || !expectedSha.All(Uri.IsHexDigit)))
+        {
+            MessageBox.Show("SHA256 格式不正确：请粘贴 64 位十六进制校验值，或留空跳过。", "提示", MessageBoxButtons.OK, MessageBoxIcon.Warning);
             return;
         }
 
@@ -169,7 +181,6 @@ internal sealed class MainForm : Form
         _writeBtn.Enabled = false;
         try
         {
-            var expectedSha = _shaBox.Text.Trim().ToLowerInvariant();
             if (expectedSha.Length > 0)
             {
                 _status.Text = "正在校验 ISO 的 SHA256…";
@@ -339,24 +350,53 @@ internal static class DiskIo
         return Convert.ToHexString(SHA256.HashData(stream)).ToLowerInvariant();
     }
 
-    /// <summary>锁定并卸载目标磁盘的卷后，原始写入 ISO。</summary>
+    /// <summary>写入前再次确认目标磁盘仍为可移动盘且非系统/固定盘，锁定并卸载卷后原始写入 ISO。</summary>
     public static void WriteIsoToDisk(string isoPath, int diskNumber, IProgress<int> progress)
     {
+        var isoLen = new FileInfo(isoPath).Length;
+        if (isoLen <= 0)
+            throw new IOException("ISO 文件为空，已取消写入。");
+
+        var systemLetter = (Path.GetPathRoot(Environment.SystemDirectory) ?? "C:\\").TrimEnd('\\');
         var volumeHandles = new List<SafeFileHandle>();
         try
         {
+            var foundRemovable = false;
             foreach (var drive in DriveInfo.GetDrives())
             {
-                if (drive.DriveType != DriveType.Removable) continue;
                 var letter = drive.Name.TrimEnd('\\');
-                if (GetDiskNumber(letter) != diskNumber) continue;
+                var num = GetDiskNumber(letter);
+                if (num != diskNumber) continue;
+                if (drive.DriveType != DriveType.Removable ||
+                    string.Equals(letter, systemLetter, StringComparison.OrdinalIgnoreCase))
+                {
+                    throw new IOException($"已拦截写入：磁盘 {diskNumber} 包含非可移动或系统分区（{letter}）。");
+                }
+                foundRemovable = true;
                 var handle = CreateFile($@"\\.\{letter}", GenericRead | GenericWrite,
                     FileShareRead | FileShareWrite, IntPtr.Zero, OpenExisting, 0, IntPtr.Zero);
-                if (handle.IsInvalid) continue;
-                DeviceIoControl(handle, FsctlLockVolume, IntPtr.Zero, 0, IntPtr.Zero, 0, out _, IntPtr.Zero);
-                DeviceIoControl(handle, FsctlDismountVolume, IntPtr.Zero, 0, IntPtr.Zero, 0, out _, IntPtr.Zero);
+                if (handle.IsInvalid)
+                    throw new IOException($"无法打开 U 盘分区 {letter}（错误码 {Marshal.GetLastWin32Error()}），请关闭正在浏览该 U 盘的窗口后重试。");
+                if (!DeviceIoControl(handle, FsctlLockVolume, IntPtr.Zero, 0, IntPtr.Zero, 0, out _, IntPtr.Zero))
+                {
+                    var err = Marshal.GetLastWin32Error();
+                    handle.Dispose();
+                    throw new IOException($"无法锁定 U 盘分区 {letter}（错误码 {err}），请关闭占用该 U 盘的程序或杀毒软件后重试。");
+                }
+                if (!DeviceIoControl(handle, FsctlDismountVolume, IntPtr.Zero, 0, IntPtr.Zero, 0, out _, IntPtr.Zero))
+                {
+                    var err = Marshal.GetLastWin32Error();
+                    handle.Dispose();
+                    throw new IOException($"无法卸载 U 盘分区 {letter}（错误码 {err}），请先关闭资源管理器中的 U 盘窗口后重试。");
+                }
                 volumeHandles.Add(handle);
             }
+            if (!foundRemovable)
+                throw new IOException($"未再检测到可移动磁盘 {diskNumber}（可能已拔出或编号变化），请点「刷新」重新选择。");
+
+            var physSize = GetPhysicalDiskSize(diskNumber);
+            if (physSize > 0 && isoLen > physSize)
+                throw new IOException("ISO 文件大于目标 U 盘实际容量，已停止写入。");
 
             using var diskHandle = CreateFile($@"\\.\PhysicalDrive{diskNumber}",
                 GenericRead | GenericWrite, FileShareRead | FileShareWrite,

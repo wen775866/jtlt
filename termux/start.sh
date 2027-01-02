@@ -16,8 +16,8 @@ log() { echo "[$(date '+%Y-%m-%d %H:%M:%S')] $*"; }
 
 # 已有守护在跑就不要重复启动，避免端口冲突
 if [ -f "$PID_FILE" ]; then
-  OLD_PID="$(cat "$PID_FILE" 2>/dev/null)"
-  if [ -n "$OLD_PID" ] && kill -0 "$OLD_PID" 2>/dev/null; then
+  OLD_PID="$(cat "$PID_FILE" 2>/dev/null || true)"
+  if [[ "$OLD_PID" =~ ^[0-9]+$ ]] && kill -0 "$OLD_PID" 2>/dev/null; then
     log "后端似乎已在运行（守护进程 PID $OLD_PID），不要重复启动。"
     log "如需重启：先运行 bash termux/update.sh 停旧进程，或手动 kill $OLD_PID 后再启动。"
     exit 1

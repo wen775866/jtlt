@@ -10,7 +10,7 @@ CHILD_PID_FILE="$DATA_DIR/jtlt-child.pid"
 stop_old_backend() {
   if [ -f "$PID_FILE" ]; then
     OLD_PID="$(cat "$PID_FILE" 2>/dev/null || true)"
-    if [ -n "$OLD_PID" ] && kill -0 "$OLD_PID" 2>/dev/null; then
+    if [[ "$OLD_PID" =~ ^[0-9]+$ ]] && kill -0 "$OLD_PID" 2>/dev/null; then
       echo "停止旧后端守护进程（PID $OLD_PID）…"
       # 停守护脚本，它会带停 node 后端且不再自动重启
       kill -TERM "$OLD_PID" 2>/dev/null || true
@@ -28,11 +28,14 @@ stop_old_backend() {
     # 守护被强杀时 node 子进程可能成孤儿，按子进程 PID 再补停一次
     if [ -f "$CHILD_PID_FILE" ]; then
       CHILD_PID="$(cat "$CHILD_PID_FILE" 2>/dev/null || true)"
-      if [ -n "$CHILD_PID" ] && kill -0 "$CHILD_PID" 2>/dev/null; then
+      if [[ "$CHILD_PID" =~ ^[0-9]+$ ]] && kill -0 "$CHILD_PID" 2>/dev/null; then
         echo "停止残留后端进程（PID $CHILD_PID）…"
         kill -TERM "$CHILD_PID" 2>/dev/null || true
         sleep 2
-        kill -KILL "$CHILD_PID" 2>/dev/null || true
+        if kill -0 "$CHILD_PID" 2>/dev/null; then
+          echo "残留后端进程未退出，强制结束（PID $CHILD_PID）"
+          kill -KILL "$CHILD_PID" 2>/dev/null || true
+        fi
       fi
     fi
     rm -f "$PID_FILE" "$CHILD_PID_FILE"
