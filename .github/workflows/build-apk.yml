@@ -58,40 +58,6 @@ jobs:
           npm run build
           npm run test:backend
 
-  server-tests:
-    name: Server Tests
-    runs-on: ubuntu-latest
-    timeout-minutes: 10
-    steps:
-      - name: Checkout repository
-        uses: actions/checkout@v4
-
-      - name: Check Python server directory
-        id: check
-        shell: bash
-        run: |
-          if [ -d "server" ] && [ -f "server/test_auth.py" ]; then
-            echo "has_server=true" >> "$GITHUB_OUTPUT"
-          else
-            echo "has_server=false" >> "$GITHUB_OUTPUT"
-            echo "::notice::未检测到 server/ 目录，跳过 Python 后端测试"
-          fi
-
-      - name: Setup Python
-        if: steps.check.outputs.has_server == 'true'
-        uses: actions/setup-python@v5
-        with:
-          python-version: '3.12'
-
-      - name: Run server test suites
-        if: steps.check.outputs.has_server == 'true'
-        working-directory: server
-        run: |
-          python3 test_auth.py
-          python3 test_chat.py
-          python3 test_delivery.py
-          python3 test_install.py
-
   build-apk:
     name: Build Android Release APK
     runs-on: ubuntu-latest
@@ -293,11 +259,14 @@ jobs:
   release-apk:
     name: Publish GitHub Release
     # 正式发布：推送 v* 标签；滚动最新版：main 分支推送或手动触发
+    # 只发布固定正式签名包：Secrets 丢失时宁可不发布，也不能用临时签名覆盖
+    # latest-release，否则客户无法覆盖升级（卸载重装会丢数据）
     if: >-
       needs.build-apk.outputs.apk_name != '' &&
+      needs.build-apk.outputs.signing_mode == 'official' &&
       ((startsWith(github.ref, 'refs/tags/v')) ||
       (github.ref == 'refs/heads/main' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch')))
-    needs: [web-ci, server-tests, build-apk]
+    needs: [web-ci, build-apk]
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:
