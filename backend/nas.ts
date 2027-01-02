@@ -951,7 +951,7 @@ export class NasStore {
           reject(new Error("不允许下载内网/保留地址"));
           return;
         }
-        doRequest(addresses[0].address);
+        doRequest((addresses.find((a) => a.family === 4) || addresses[0]).address);
       });
     });
   }
@@ -1020,7 +1020,7 @@ export function callSmartDevice(url: string, method: "GET" | "POST"): Promise<vo
         reject(new Error("不允许访问元数据或链路本地地址"));
         return;
       }
-      send(addresses[0].address);
+      send((addresses.find((a) => a.family === 4) || addresses[0]).address);
     });
   });
 }
