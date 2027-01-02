@@ -1,5 +1,0 @@
-{
-  "name": "家庭 AI 管家 (jtlt)",
-  "description": "面向家庭小主机与手机端的私有化家庭 AI 管家，提供设备配对鉴权、规则引擎提醒、家庭群聊、家人名单与资源预算推荐。",
-  "requestFramePermissions": []
-}
