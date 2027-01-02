@@ -8,6 +8,6 @@
     <AssemblyName>jtlt-flasher</AssemblyName>
     <RootNamespace>JtltFlasher</RootNamespace>
     <ApplicationManifest>app.manifest</ApplicationManifest>
-    <Version>0.3.4</Version>
+    <Version>0.4.0</Version>
   </PropertyGroup>
 </Project>

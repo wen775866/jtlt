@@ -5,14 +5,28 @@
  */
 import { spawn } from "node:child_process";
 import http from "node:http";
+import net from "node:net";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 
+function getFreePort() {
+  return new Promise((resolve, reject) => {
+    const srv = net.createServer();
+    srv.unref();
+    srv.on("error", reject);
+    srv.listen(0, "127.0.0.1", () => {
+      const addr = srv.address();
+      const port = typeof addr === "object" && addr ? addr.port : 0;
+      srv.close(() => resolve(port));
+    });
+  });
+}
+
 const root = path.dirname(path.dirname(fileURLToPath(import.meta.url)));
 const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), "jtlt-smoke-"));
-const PORT = 18765;
+const PORT = Number(process.env.TEST_PORT) || (await getFreePort());
 const base = `http://127.0.0.1:${PORT}`;
 
 function start() {
@@ -401,7 +415,8 @@ try {
       res.end();
     }
   });
-  await new Promise((resolve) => fixture.listen(18766, "127.0.0.1", resolve));
+  const fixturePort = await getFreePort();
+  await new Promise((resolve) => fixture.listen(fixturePort, "127.0.0.1", resolve));
   try {
     const smartAddMember = await api("POST", "/api/smarthome/devices", memberToken, { name: "客厅灯" });
     assert(smartAddMember.status === 403, "member cannot add smart device");
@@ -410,14 +425,55 @@ try {
     const simSwitch = await api("POST", `/api/smarthome/devices/${simDev.json.device.id}/switch`, memberToken, { state: "on" });
     assert(simSwitch.json.ok && simSwitch.json.device.state === "on", "member switches simulated device");
     const httpDev = await api("POST", "/api/smarthome/devices", adminToken, {
-      name: "客厅灯", on_url: "http://127.0.0.1:18766/on", off_url: "http://127.0.0.1:18766/off",
+      name: "客厅灯", on_url: `http://127.0.0.1:${fixturePort}/on`, off_url: `http://127.0.0.1:${fixturePort}/off`,
     });
     assert(httpDev.status === 201 && httpDev.json.device.kind === "http", "admin adds http device");
     const httpSwitch = await api("POST", `/api/smarthome/devices/${httpDev.json.device.id}/switch`, memberToken, { state: "on" });
     assert(httpSwitch.json.ok && deviceHits.includes("/on"), "http device switch forwards request");
 
+    // 编辑智能设备
+    const httpEdit = await api("PATCH", `/api/smarthome/devices/${httpDev.json.device.id}`, adminToken, {
+      name: "客厅主灯",
+      on_url: `http://127.0.0.1:${fixturePort}/on`,
+      off_url: `http://127.0.0.1:${fixturePort}/off`,
+      method: "POST",
+    });
+    assert(
+      httpEdit.json.ok && httpEdit.json.device.name === "客厅主灯" && httpEdit.json.device.method === "POST",
+      "admin updates smart device name, urls, and method",
+    );
+
+    // 智能家居拦截云元数据地址（即使允许私有地址）
+    const metaDev = await api("POST", "/api/smarthome/devices", adminToken, {
+      name: "元数据测试",
+      on_url: "http://169.254.169.254/latest/meta-data/",
+      off_url: "http://169.254.169.254/latest/meta-data/",
+    });
+    const metaSwitch = await api("POST", `/api/smarthome/devices/${metaDev.json.device.id}/switch`, adminToken, { state: "on" });
+    assert(
+      metaSwitch.status === 502 && metaSwitch.json.error === "device_unreachable",
+      "smart device blocks cloud metadata address",
+    );
+
+    // 域名下载（覆盖 Node 22 dns.lookup opts.all 场景）
+    const dlDomain = await api("POST", "/api/downloads", memberToken, {
+      url: `http://localhost:${fixturePort}/file.bin`, name: "域名下载.bin",
+    });
+    assert(dlDomain.status === 201, "domain download task created");
+    let dlDomainDone = null;
+    for (let i = 0; i < 50; i++) {
+      const list = await api("GET", "/api/downloads", memberToken);
+      dlDomainDone = list.json.downloads.find((d) => d.id === dlDomain.json.download.id);
+      if (dlDomainDone && dlDomainDone.status !== "downloading") break;
+      await new Promise((r) => setTimeout(r, 200));
+    }
+    assert(
+      dlDomainDone && dlDomainDone.status === "done" && dlDomainDone.received === 5000,
+      "domain-name download completes (Node 22 lookup all=true)",
+    );
+
     const dlCreate = await api("POST", "/api/downloads", memberToken, {
-      url: "http://127.0.0.1:18766/file.bin", name: "资料包.bin",
+      url: `http://127.0.0.1:${fixturePort}/file.bin`, name: "资料包.bin",
     });
     assert(dlCreate.status === 201, "download task created");
     const dlId = dlCreate.json.download.id;
@@ -434,6 +490,54 @@ try {
     });
     assert(dlFile.status === 200 && (await dlFile.arrayBuffer()).byteLength === 5000, "downloaded file retrievable");
 
+    // 主动网页文件 (.html) 必须强制 attachment + application/octet-stream
+    const htmlUp = await fetch(`${base}/api/files/upload?name=${encodeURIComponent("test.html")}`, {
+      method: "POST",
+      headers: {
+        authorization: `Bearer ${adminToken}`,
+        "content-type": "application/octet-stream",
+      },
+      body: "<h1>hi</h1><script>alert(1)</script>",
+    });
+    const htmlUpJson = await htmlUp.json();
+    assert(htmlUp.status === 201 && htmlUpJson.ok, "html file uploaded");
+    const htmlDl = await fetch(`${base}/api/files/${htmlUpJson.file.id}/download?inline=1`, {
+      headers: { authorization: `Bearer ${adminToken}` },
+    });
+    assert(
+      htmlDl.status === 200 &&
+      (htmlDl.headers.get("content-disposition") || "").startsWith("attachment") &&
+      (htmlDl.headers.get("content-type") || "").includes("application/octet-stream"),
+      "active web file forced as attachment octet-stream even with inline=1",
+    );
+
+    // 短时票据 + Range 206 流式播放
+    const mediaPayload = Buffer.alloc(1024, 7);
+    const mediaUp = await fetch(`${base}/api/media/upload?name=${encodeURIComponent("clip.mp4")}`, {
+      method: "POST",
+      headers: {
+        authorization: `Bearer ${adminToken}`,
+        "content-type": "application/octet-stream",
+      },
+      body: mediaPayload,
+    });
+    const mediaUpJson = await mediaUp.json();
+    assert(mediaUp.status === 201 && mediaUpJson.ok, "media clip uploaded");
+    const ticketResp = await api("POST", `/api/media/${mediaUpJson.file.id}/ticket`, memberToken, {});
+    assert(ticketResp.json.ok && ticketResp.json.ticket, "media ticket issued");
+    const rangeResp = await fetch(
+      `${base}/api/media/${mediaUpJson.file.id}/download?ticket=${encodeURIComponent(ticketResp.json.ticket)}`,
+      { headers: { range: "bytes=100-199" } },
+    );
+    assert(
+      rangeResp.status === 206 && (await rangeResp.arrayBuffer()).byteLength === 100,
+      "media ticket supports Range 206 without Bearer header",
+    );
+    const badTicketResp = await fetch(
+      `${base}/api/media/${mediaUpJson.file.id}/download?ticket=not-a-valid-ticket`,
+    );
+    assert(badTicketResp.status === 401, "invalid media ticket rejected with 401");
+
     // SSRF：云元数据地址永远拒绝（即使测试开了 ALLOW_PRIVATE_DOWNLOADS）
     const ssrf = await api("POST", "/api/downloads", adminToken, {
       url: "http://169.254.169.254/latest/meta-data/", name: "ssrf",
@@ -447,12 +551,27 @@ try {
     }
     assert(ssrfRec && ssrfRec.status === "failed", "metadata SSRF download blocked");
 
-    const slow = await api("POST", "/api/downloads", adminToken, {
-      url: "http://127.0.0.1:18766/slow.bin", name: "慢文件.bin",
+    // 下载并发上限（MAX_CONCURRENT_DOWNLOADS = 3）
+    const slowIds = [];
+    for (let i = 0; i < 3; i++) {
+      const s = await api("POST", "/api/downloads", adminToken, {
+        url: `http://127.0.0.1:${fixturePort}/slow.bin`, name: `并发慢文件${i}.bin`,
+      });
+      assert(s.status === 201, `concurrent slow download #${i + 1} accepted`);
+      slowIds.push(s.json.download.id);
+    }
+    const overCap = await api("POST", "/api/downloads", adminToken, {
+      url: `http://127.0.0.1:${fixturePort}/slow.bin`, name: "超限.bin",
     });
-    await new Promise((r) => setTimeout(r, 500));
-    const cancel = await api("POST", `/api/downloads/${slow.json.download.id}/cancel`, adminToken, {});
-    assert(cancel.json.ok && cancel.json.download.status === "cancelled", "download cancellable");
+    assert(
+      overCap.status === 429 && overCap.json.error === "too_many_downloads",
+      "4th concurrent download rejected with 429 too_many_downloads",
+    );
+    await new Promise((r) => setTimeout(r, 300));
+    for (const id of slowIds) {
+      const cancel = await api("POST", `/api/downloads/${id}/cancel`, adminToken, {});
+      assert(cancel.json.ok && cancel.json.download.status === "cancelled", `slow download ${id} cancelled`);
+    }
   } finally {
     fixture.close();
   }
@@ -601,6 +720,40 @@ try {
 
   const audit = await api("GET", "/api/admin/audit", adminToken);
   assert(audit.json.ok && audit.json.entries.some((e) => e.action === "restore_backup"), "audit log records actions");
+
+  // 端口冲突必须非零退出（Express 5 app.listen 错误回调校验）
+  const clashProc = spawn(process.execPath, ["server.ts"], {
+    cwd: root,
+    env: {
+      ...process.env,
+      NODE_ENV: "production",
+      PORT: String(PORT),
+      DATA_DIR: fs.mkdtempSync(path.join(os.tmpdir(), "jtlt-clash-")),
+    },
+    stdio: ["ignore", "pipe", "pipe"],
+  });
+  const clashCode = await new Promise((resolve) => {
+    const timer = setTimeout(() => {
+      clashProc.kill("SIGKILL");
+      resolve(-1);
+    }, 5000);
+    clashProc.once("exit", (code) => {
+      clearTimeout(timer);
+      resolve(code);
+    });
+  });
+  assert(clashCode !== 0 && clashCode !== -1, `server exits non-zero on EADDRINUSE (code=${clashCode})`);
+
+  // 修改主密码频率限制（5 次/5 分钟，超限返回 429）
+  const cmStatuses = [];
+  for (let i = 0; i < 6; i++) {
+    const cm = await api("POST", "/api/vault/change-master", adminToken, {
+      old_master_password: "wrong-password",
+      new_master_password: "new-password-1234",
+    });
+    cmStatuses.push(cm.status);
+  }
+  assert(cmStatuses.includes(429), "vault change-master rate limited with 429");
 
   console.log("\nALL BACKEND SMOKE TESTS PASSED");
 } finally {

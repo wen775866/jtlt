@@ -146,12 +146,33 @@ function ipv4Parts(ip: string): number[] | null {
 
 /** 链路本地/元数据地址永远拒绝（即使 ALLOW_PRIVATE_DOWNLOADS）。 */
 export function isAlwaysBlockedIp(ip: string): boolean {
-  const v4 = ipv4Parts(ip);
+  const lower = ip.toLowerCase().replace(/^\[|\]$/g, "");
+  const mapped = lower.match(/::ffff:(\d+\.\d+\.\d+\.\d+)$/);
+  if (mapped) return isAlwaysBlockedIp(mapped[1]);
+  const v4 = ipv4Parts(lower);
   if (v4) return v4[0] === 169 && v4[1] === 254; // 含云元数据 169.254.169.254
-  const lower = ip.toLowerCase();
   return lower.startsWith("fe8") || lower.startsWith("fe9") ||
     lower.startsWith("fea") || lower.startsWith("feb"); // fe80::/10
 }
+
+/** 构造兼容 Node 20/22 autoSelectFamily (opts.all) 的固定 IP lookup 函数。 */
+function makePinnedLookup(pinnedIp: string) {
+  const family = net.isIP(pinnedIp) || 4;
+  return (
+    _hostname: string,
+    opts: unknown,
+    cb: (err: Error | null, address: string | Array<{ address: string; family: number }>, family?: number) => void,
+  ) => {
+    const wantAll = typeof opts === "object" && opts !== null && (opts as { all?: boolean }).all === true;
+    if (wantAll) {
+      cb(null, [{ address: pinnedIp, family }]);
+    } else {
+      cb(null, pinnedIp, family);
+    }
+  };
+}
+
+export const MAX_CONCURRENT_DOWNLOADS = 3;
 
 export function isPrivateIp(ip: string): boolean {
   if (isAlwaysBlockedIp(ip)) return true;
@@ -648,6 +669,27 @@ export class NasStore {
     return { ...rec };
   }
 
+  updateSmartDevice(
+    id: number,
+    input: {
+      name?: string;
+      onUrl?: string | null;
+      offUrl?: string | null;
+      method?: "GET" | "POST";
+    },
+  ): SmartDeviceRecord | null {
+    const d = this.smartDevices.get(id);
+    if (!d) return null;
+    if (input.name !== undefined) d.name = input.name;
+    if (input.onUrl !== undefined) d.on_url = input.onUrl;
+    if (input.offUrl !== undefined) d.off_url = input.offUrl;
+    if (input.method !== undefined) d.method = input.method;
+    d.kind = d.on_url || d.off_url ? "http" : "simulated";
+    d.updated_at = nowLocalIso();
+    this.changed();
+    return { ...d };
+  }
+
   deleteSmartDevice(id: number): boolean {
     if (!this.smartDevices.delete(id)) return false;
     this.changed();
@@ -669,6 +711,14 @@ export class NasStore {
   }
 
   // ---------- 下载机 ----------
+
+  activeDownloadCount(): number {
+    let count = 0;
+    for (const d of this.downloads.values()) {
+      if (d.status === "downloading") count++;
+    }
+    return count;
+  }
 
   listDownloads(): DownloadRecord[] {
     return Array.from(this.downloads.values())
@@ -790,6 +840,7 @@ export class NasStore {
         response!.on("data", (chunk: Buffer) => {
           received += chunk.length;
           if (received > MAX_DOWNLOAD_BYTES) {
+            out.destroy();
             response!.destroy(new Error("too_large"));
             return;
           }
@@ -806,7 +857,10 @@ export class NasStore {
         response!.pipe(out);
         out.on("finish", resolve);
         out.on("error", reject);
-        response!.on("error", reject);
+        response!.on("error", (err) => {
+          out.destroy();
+          reject(err);
+        });
       });
       const d = this.downloads.get(id);
       if (!d || d.status !== "downloading") {
@@ -869,12 +923,8 @@ export class NasStore {
             method: "GET",
             headers: { "user-agent": "family-butler-download/0.4", accept: "*/*" },
             timeout: 30_000,
-            // 自定义 lookup：只返回已校验 IP，防校验后 DNS rebinding 换内网地址
-            lookup: pinnedIp
-              ? ((_hostname: string, _opts: unknown, cb: (e: Error | null, a: string, f: number) => void) => {
-                  cb(null, pinnedIp, net.isIP(pinnedIp));
-                }) as never
-              : undefined,
+            // 自定义 lookup：兼容 Node 22 opts.all，只返回已校验 IP 防 DNS rebinding
+            lookup: pinnedIp ? (makePinnedLookup(pinnedIp) as never) : undefined,
           },
           (res) => resolve(res),
         );
@@ -907,7 +957,7 @@ export class NasStore {
   }
 }
 
-/** 智能家居 HTTP 设备控制：管理员配置的局域网设备 URL，超时 5 秒、响应丢弃。 */
+/** 智能家居 HTTP 设备控制：管理员配置的局域网设备 URL，永远拦截元数据/链路本地地址，超时 5 秒、响应丢弃。 */
 export function callSmartDevice(url: string, method: "GET" | "POST"): Promise<void> {
   return new Promise((resolve, reject) => {
     let parsed: URL;
@@ -925,29 +975,52 @@ export function callSmartDevice(url: string, method: "GET" | "POST"): Promise<vo
       reject(new Error("设备地址不能带账号密码"));
       return;
     }
-    const lib = parsed.protocol === "https:" ? https : http;
-    const body = method === "POST" ? JSON.stringify({ source: "family-butler" }) : null;
-    const req = lib.request(
-      parsed,
-      {
-        method,
-        timeout: 5000,
-        headers: body
-          ? { "content-type": "application/json", "content-length": Buffer.byteLength(body) }
-          : {},
-      },
-      (res) => {
-        res.resume();
-        res.on("end", () => {
-          const status = res.statusCode || 0;
-          if (status >= 200 && status < 400) resolve();
-          else reject(new Error(`设备返回 HTTP ${status}`));
-        });
-      },
-    );
-    req.on("timeout", () => req.destroy(new Error("设备连接超时")));
-    req.on("error", (e) => reject(new Error(`设备连接失败：${e.message}`)));
-    if (body) req.write(body);
-    req.end();
+    const host = parsed.hostname.toLowerCase().replace(/^\[|\]$/g, "");
+    const send = (pinnedIp: string) => {
+      const lib = parsed.protocol === "https:" ? https : http;
+      const body = method === "POST" ? JSON.stringify({ source: "family-butler" }) : null;
+      const req = lib.request(
+        parsed,
+        {
+          method,
+          timeout: 5000,
+          lookup: makePinnedLookup(pinnedIp) as never,
+          headers: body
+            ? { "content-type": "application/json", "content-length": Buffer.byteLength(body) }
+            : {},
+        },
+        (res) => {
+          res.resume();
+          res.on("end", () => {
+            const status = res.statusCode || 0;
+            if (status >= 200 && status < 400) resolve();
+            else reject(new Error(`设备返回 HTTP ${status}`));
+          });
+        },
+      );
+      req.on("timeout", () => req.destroy(new Error("设备连接超时")));
+      req.on("error", (e) => reject(new Error(`设备连接失败：${e.message}`)));
+      if (body) req.write(body);
+      req.end();
+    };
+    if (net.isIP(host)) {
+      if (isAlwaysBlockedIp(host)) {
+        reject(new Error("不允许访问元数据或链路本地地址"));
+        return;
+      }
+      send(host);
+      return;
+    }
+    dns.lookup(host, { all: true, verbatim: true }, (err, addresses) => {
+      if (err || !addresses || addresses.length === 0) {
+        reject(new Error("设备域名解析失败"));
+        return;
+      }
+      if (!addresses.every((a) => !isAlwaysBlockedIp(a.address))) {
+        reject(new Error("不允许访问元数据或链路本地地址"));
+        return;
+      }
+      send(addresses[0].address);
+    });
   });
 }

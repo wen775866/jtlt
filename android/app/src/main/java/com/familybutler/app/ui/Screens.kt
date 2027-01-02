@@ -881,14 +881,18 @@ fun ButlerScreen(modifier: Modifier = Modifier, bindingVersion: Int = 0) {
                     err == null && json?.optBoolean("ok") == true -> {
                         val sys = json.optJSONObject("system")
                         val pending = json.optInt("reminders_pending", 0)
-                        val cpu = sys?.optInt("cpu_cores", 0) ?: 0
-                        val memAvail = if (sys != null && !sys.isNull("mem_available_gb"))
-                            "${"%.1f".format(sys.optDouble("mem_available_gb"))}GB" else "未知"
-                        val memTotal = if (sys != null && !sys.isNull("mem_total_gb"))
-                            "${"%.1f".format(sys.optDouble("mem_total_gb"))}GB" else "未知"
-                        val diskFree = if (sys != null && !sys.isNull("disk_free_gb"))
-                            "${"%.1f".format(sys.optDouble("disk_free_gb"))}GB" else "未知"
-                        statusText = "小主机在线 · 待触发提醒 $pending 条\nCPU ${cpu}核 · 内存 $memAvail/$memTotal · 磁盘 $diskFree"
+                        statusText = if (sys == null) {
+                            "小主机在线 · 待触发提醒 $pending 条"
+                        } else {
+                            val cpu = sys.optInt("cpu_cores", 0)
+                            val memAvail = if (!sys.isNull("mem_available_gb"))
+                                "${"%.1f".format(sys.optDouble("mem_available_gb"))}GB" else "未知"
+                            val memTotal = if (!sys.isNull("mem_total_gb"))
+                                "${"%.1f".format(sys.optDouble("mem_total_gb"))}GB" else "未知"
+                            val diskFree = if (!sys.isNull("disk_free_gb"))
+                                "${"%.1f".format(sys.optDouble("disk_free_gb"))}GB" else "未知"
+                            "小主机在线 · 待触发提醒 $pending 条\nCPU ${cpu}核 · 内存 $memAvail/$memTotal · 磁盘 $diskFree"
+                        }
                     }
                     err == null && json?.optString("error") == "unauthorized" ->
                         statusText = "登录已失效，请去「设置」重新绑定小主机"
@@ -1067,7 +1071,14 @@ fun ButlerScreen(modifier: Modifier = Modifier, bindingVersion: Int = 0) {
                 }
                 items(shown, key = { it.id }) { reminder ->
                     val tags = buildList {
-                        if (reminder.repeat.isNotBlank()) add("重复")
+                        if (reminder.repeat.isNotBlank()) add(
+                            when {
+                                reminder.repeat == "daily" -> "每天"
+                                reminder.repeat == "weekly" -> "每周"
+                                reminder.repeat.startsWith("monthly") -> "每月"
+                                else -> "重复"
+                            }
+                        )
                         if (reminder.status == "triggered") add("已到时")
                         if (reminder.status == "pending") add("待确认")
                         if (reminder.status == "done") add("已完成")
@@ -1410,7 +1421,11 @@ private fun PersonalSettingsCard(
                                             prefs.edit().putString("user", updated).apply()
                                             notice = "昵称已改为「$updated」"
                                             onRenamed()
-                                        } else notice = "修改失败"
+                                        } else if (json?.optString("error") == "nickname_taken") {
+                                            notice = json.optString("message").ifBlank { "昵称已被占用或为保留词，请换一个" }
+                                        } else if (json?.optString("error") == "unauthorized") {
+                                            notice = "登录已失效，请重新绑定设备"
+                                        } else notice = json?.optString("message")?.ifBlank { null } ?: "修改失败"
                                     }
                                 }
                             }
@@ -1630,6 +1645,8 @@ private fun BindingCard(onBindingChanged: (Boolean, String) -> Unit = { _, _ -> 
                                         notice = "绑定成功，你是${if (role == "admin") "管理员" else "成员"}"
                                     }
                                     json?.optString("error") == "pairing_locked" -> notice = "输错太多次，5 分钟后再试"
+                                    json?.optString("error") == "nickname_taken" ->
+                                        notice = json.optString("message").ifBlank { "昵称已被占用或为保留词，请换一个" }
                                     else -> notice = "配对码不对或已过期"
                                 }
                             }

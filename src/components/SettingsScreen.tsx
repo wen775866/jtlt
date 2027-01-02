@@ -232,8 +232,12 @@ function PersonalSettingsCard({
                 savePrefs({ user: data.device.user });
                 setNotice(`昵称已改为「${data.device.user}」`);
                 onRenamed();
+              } else if (data?.error === "nickname_taken") {
+                setNotice(data.message || "昵称已被占用或为保留词，请换一个");
+              } else if (data?.error === "unauthorized") {
+                setNotice("登录已失效，请重新绑定设备");
               } else {
-                setNotice("修改昵称失败，请检查小主机连接");
+                setNotice(data?.message || "修改昵称失败，请检查小主机连接");
               }
             }}
             className="rounded-full border border-m3-outline px-4 py-1.5 text-sm font-medium text-m3-primary disabled:opacity-50"
@@ -502,14 +506,18 @@ function MemberManageCard() {
                         setBusy(true);
                         const { data, error } = await api.renameDevice(dev.id, renameText.trim());
                         setBusy(false);
-                        setRenamingId(0);
                         if (!error && data?.ok) {
+                          setRenamingId(0);
                           setNotice("已修改昵称");
                           if (dev.id === myId && data.device) savePrefs({ user: data.device.user });
+                          reload();
+                        } else if (data?.error === "nickname_taken") {
+                          setNotice(data.message || "昵称已被占用或为保留词，请换一个");
+                        } else if (data?.error === "unauthorized") {
+                          setNotice("登录已失效，请重新绑定设备");
                         } else {
-                          setNotice("修改昵称失败");
+                          setNotice(data?.message || "修改昵称失败");
                         }
-                        reload();
                       }}
                       className="rounded-full bg-m3-primary px-3 py-1 text-xs font-medium text-m3-on-primary disabled:opacity-50"
                     >

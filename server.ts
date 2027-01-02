@@ -5,6 +5,7 @@
  */
 import express from "express";
 import type { NextFunction, Request, Response } from "express";
+import crypto from "node:crypto";
 import path from "node:path";
 import fs from "node:fs";
 import { fileURLToPath } from "node:url";
@@ -36,6 +37,7 @@ import { AsrError, asrStatus, transcribeWav } from "./backend/asr.ts";
 import {
   callSmartDevice,
   IMAGE_EXTS,
+  MAX_CONCURRENT_DOWNLOADS,
   NasStore,
   sanitizeDisplayName,
   VIDEO_EXTS,
@@ -466,6 +468,57 @@ const SERVICE_ROUTE_PREFIXES: Array<[string, string]> = [
   ["/api/smarthome", "smarthome"],
   ["/api/downloads", "download"],
 ];
+// 短时文件下载/播放票据：供浏览器 <video>/<a> 与 Android VideoView 直接走 Range 流式，
+// 不把长期设备令牌放进 URL，过期或设备被移除立即失效。
+interface FileTicket {
+  category: FileCategory;
+  fileId: number;
+  deviceId: number;
+  expiresAt: number;
+}
+const FILE_TICKET_TTL_MS = 15 * 60_000;
+const fileTickets = new Map<string, FileTicket>();
+
+function pruneFileTickets(): void {
+  const now = Date.now();
+  for (const [k, v] of fileTickets) {
+    if (v.expiresAt <= now) fileTickets.delete(k);
+  }
+}
+
+function issueFileTicket(category: FileCategory, fileId: number, deviceId: number): string {
+  if (fileTickets.size > 200) pruneFileTickets();
+  const ticket = crypto.randomBytes(24).toString("hex");
+  fileTickets.set(ticket, {
+    category,
+    fileId,
+    deviceId,
+    expiresAt: Date.now() + FILE_TICKET_TTL_MS,
+  });
+  return ticket;
+}
+
+function verifyFileTicket(
+  rawTicket: unknown,
+  category: FileCategory,
+  fileId: number,
+): boolean {
+  if (typeof rawTicket !== "string" || rawTicket.length < 32) return false;
+  const entry = fileTickets.get(rawTicket);
+  if (!entry) return false;
+  if (entry.expiresAt <= Date.now()) {
+    fileTickets.delete(rawTicket);
+    return false;
+  }
+  if (entry.category !== category || entry.fileId !== fileId) return false;
+  // 设备被移除后已签发的短时票据立即失效
+  return authStore.listFamily().some((m) => m.id === entry.deviceId);
+}
+
+const ACTIVE_WEB_EXTS = new Set([
+  ".html", ".htm", ".xhtml", ".svg", ".svgz", ".xml", ".js", ".mjs", ".cjs", ".css",
+]);
+
 app.use((req, res, next) => {
   const hit = SERVICE_ROUTE_PREFIXES.find(
     ([prefix]) => req.path === prefix || req.path.startsWith(`${prefix}/`),
@@ -474,8 +527,33 @@ app.use((req, res, next) => {
     next();
     return;
   }
-  const device = requireAuth(req, res);
-  if (!device) return;
+  // 流式下载/播放 GET 端点允许使用短时单文件票据免 Bearer 头
+  const hasTicket =
+    req.method === "GET" &&
+    typeof req.query.ticket === "string" &&
+    req.query.ticket.length > 0 &&
+    (/^\/api\/(files|album|media)\/\d+\/download$/.test(req.path) ||
+      /^\/api\/downloads\/\d+\/file$/.test(req.path));
+  if (hasTicket) {
+    let ok = false;
+    const mNas = /^\/api\/(files|album|media)\/(\d+)\/download$/.exec(req.path);
+    const mDl = /^\/api\/downloads\/(\d+)\/file$/.exec(req.path);
+    if (mNas) {
+      ok = verifyFileTicket(req.query.ticket, mNas[1] as FileCategory, Number.parseInt(mNas[2], 10));
+    } else if (mDl) {
+      const dl = nasStore.getDownload(Number.parseInt(mDl[1], 10));
+      if (dl && dl.status === "done" && dl.file_id !== null) {
+        ok = verifyFileTicket(req.query.ticket, "downloads", dl.file_id);
+      }
+    }
+    if (!ok) {
+      res.status(401).json({ ok: false, error: "invalid_ticket", message: "播放/下载链接已过期，请重试" });
+      return;
+    }
+  } else {
+    const device = requireAuth(req, res);
+    if (!device) return;
+  }
   if (!serviceEnabled(hit[1])) {
     res.status(403).json({
       ok: false,
@@ -1483,12 +1561,16 @@ function handleUpload(category: FileCategory) {
   });
 }
 
-/** 下载/在线播放：支持 Range（视频拖动进度、断点续传）。 */
+/** 下载/在线播放：支持 Range（视频拖动进度、断点续传），支持短时单文件票据。 */
 function handleFileDownload(category: FileCategory) {
   return wrap((req, res) => {
-    const device = requireAuth(req, res);
-    if (!device) return;
     const id = Number.parseInt(String(req.params.id), 10);
+    const hasValidTicket =
+      Number.isInteger(id) && verifyFileTicket(req.query.ticket, category, id);
+    if (!hasValidTicket) {
+      const device = requireAuth(req, res);
+      if (!device) return;
+    }
     const rec = Number.isInteger(id) ? nasStore.getFile(id) : null;
     if (!rec || rec.category !== category) {
       res.status(404).json({ ok: false, error: "file_not_found" });
@@ -1500,14 +1582,26 @@ function handleFileDownload(category: FileCategory) {
       return;
     }
     const stat = fs.statSync(full);
-    const inline = req.query.inline === "1" || category !== "files";
-    res.setHeader("Content-Type", rec.mime);
+    const ext = path.extname(rec.name).toLowerCase();
+    const isActiveWeb = ACTIVE_WEB_EXTS.has(ext);
+    const inline =
+      !isActiveWeb &&
+      category !== "files" &&
+      category !== "downloads";
+    const wantInline =
+      !isActiveWeb &&
+      (inline || (category === "files" && req.query.inline === "1"));
+    res.setHeader("Content-Type", isActiveWeb ? "application/octet-stream" : rec.mime);
     res.setHeader(
       "Content-Disposition",
-      `${inline ? "inline" : "attachment"}; filename*=UTF-8''${encodeURIComponent(rec.name)}`,
+      `${wantInline ? "inline" : "attachment"}; filename*=UTF-8''${encodeURIComponent(rec.name)}`,
     );
     res.setHeader("Accept-Ranges", "bytes");
     res.setHeader("X-Content-Type-Options", "nosniff");
+    if (wantInline) {
+      res.setHeader("Content-Security-Policy", "sandbox; default-src 'none'; img-src 'self'; media-src 'self'");
+    }
+    res.setHeader("Referrer-Policy", "no-referrer");
     const range = req.headers.range;
     const m = range ? /^bytes=(\d*)-(\d*)$/.exec(range.trim()) : null;
     if (m && (m[1] !== "" || m[2] !== "")) {
@@ -1575,6 +1669,21 @@ for (const category of ["files", "album", "media"] as FileCategory[]) {
     }),
   );
   app.post(`/api/${category}/upload`, handleUpload(category));
+  app.post(
+    `/api/${category}/:id/ticket`,
+    wrap((req, res) => {
+      const device = requireAuth(req, res);
+      if (!device) return;
+      const id = Number.parseInt(String(req.params.id), 10);
+      const rec = Number.isInteger(id) ? nasStore.getFile(id) : null;
+      if (!rec || rec.category !== category) {
+        res.status(404).json({ ok: false, error: "file_not_found" });
+        return;
+      }
+      const ticket = issueFileTicket(category, id, device.id);
+      res.json({ ok: true, ticket, expires_in_sec: Math.floor(FILE_TICKET_TTL_MS / 1000) });
+    }),
+  );
   app.get(`/api/${category}/:id/download`, handleFileDownload(category));
   app.delete(`/api/${category}/:id`, handleFileDelete(category));
 }
@@ -1628,6 +1737,10 @@ app.post(
   wrap((req, res) => {
     const device = requireAuth(req, res);
     if (!device || !requireAdmin(device, res)) return;
+    if (!allowRate("vault_init", device.id, 5, 600_000)) {
+      rateLimited(res);
+      return;
+    }
     const data = asBodyObj(req);
     const master = requireStr(data, "master_password", 200, true)!;
     if (master.length < 8) {
@@ -1693,6 +1806,10 @@ app.post(
   wrap((req, res) => {
     const device = requireAuth(req, res);
     if (!device || !requireAdmin(device, res)) return;
+    if (!allowRate("vault_change_master", device.id, 5, 300_000)) {
+      rateLimited(res);
+      return;
+    }
     const data = asBodyObj(req);
     const oldMaster = requireStr(data, "old_master_password", 200, true)!;
     const newMaster = requireStr(data, "new_master_password", 200, true)!;
@@ -1871,6 +1988,41 @@ app.post(
   }),
 );
 
+app.patch(
+  "/api/smarthome/devices/:id",
+  wrap((req, res) => {
+    const device = requireAuth(req, res);
+    if (!device || !requireAdmin(device, res)) return;
+    const id = Number.parseInt(String(req.params.id), 10);
+    const existing = Number.isInteger(id) ? nasStore.getSmartDevice(id) : null;
+    if (!existing) {
+      res.status(404).json({ ok: false, error: "device_not_found" });
+      return;
+    }
+    const data = asBodyObj(req);
+    const patch: {
+      name?: string;
+      onUrl?: string | null;
+      offUrl?: string | null;
+      method?: "GET" | "POST";
+    } = {};
+    if (data.name !== undefined) {
+      const name = requireStr(data, "name", 100, true)!.trim();
+      if (!name) throw new BadRequest("name_required");
+      patch.name = name;
+    }
+    if (data.on_url !== undefined) patch.onUrl = validateSmartUrl(data.on_url, "on_url");
+    if (data.off_url !== undefined) patch.offUrl = validateSmartUrl(data.off_url, "off_url");
+    if (data.method !== undefined) {
+      if (data.method !== "GET" && data.method !== "POST") throw new BadRequest("invalid_method");
+      patch.method = data.method;
+    }
+    const updated = nasStore.updateSmartDevice(id, patch);
+    auditStore.log("smarthome_update", device.id, device.user, `修改智能设备：${updated?.name ?? existing.name}`);
+    res.json({ ok: true, device: updated });
+  }),
+);
+
 app.delete(
   "/api/smarthome/devices/:id",
   wrap((req, res) => {
@@ -1958,6 +2110,14 @@ app.post(
       rateLimited(res);
       return;
     }
+    if (nasStore.activeDownloadCount() >= MAX_CONCURRENT_DOWNLOADS) {
+      res.status(429).json({
+        ok: false,
+        error: "too_many_downloads",
+        message: `同时最多 ${MAX_CONCURRENT_DOWNLOADS} 个下载任务，请等当前任务完成或先取消一个`,
+      });
+      return;
+    }
     const fromPath = sanitizeDisplayName(decodeURIComponent(url.pathname.split("/").pop() || ""));
     const name = sanitizeDisplayName(
       (requireStr(data, "name", 200) || "").trim() || fromPath || "下载文件",
@@ -2012,13 +2172,34 @@ app.delete(
   }),
 );
 
-app.get(
-  "/api/downloads/:id/file",
+app.post(
+  "/api/downloads/:id/ticket",
   wrap((req, res) => {
     const device = requireAuth(req, res);
     if (!device) return;
     const id = Number.parseInt(String(req.params.id), 10);
     const rec = Number.isInteger(id) ? nasStore.getDownload(id) : null;
+    if (!rec || rec.status !== "done" || rec.file_id === null) {
+      res.status(404).json({ ok: false, error: "download_not_ready", message: "下载还没完成" });
+      return;
+    }
+    const ticket = issueFileTicket("downloads", rec.file_id, device.id);
+    res.json({ ok: true, ticket, expires_in_sec: Math.floor(FILE_TICKET_TTL_MS / 1000) });
+  }),
+);
+
+app.get(
+  "/api/downloads/:id/file",
+  wrap((req, res) => {
+    const id = Number.parseInt(String(req.params.id), 10);
+    const rec = Number.isInteger(id) ? nasStore.getDownload(id) : null;
+    const hasValidTicket =
+      rec && rec.status === "done" && rec.file_id !== null &&
+      verifyFileTicket(req.query.ticket, "downloads", rec.file_id);
+    if (!hasValidTicket) {
+      const device = requireAuth(req, res);
+      if (!device) return;
+    }
     if (!rec || rec.status !== "done" || rec.file_id === null) {
       res.status(404).json({ ok: false, error: "download_not_ready", message: "下载还没完成" });
       return;
@@ -2075,7 +2256,11 @@ async function startServer() {
   } catch (err) {
     console.error("[persist] 首次配对码保存失败，服务继续启动:", err);
   }
-  app.listen(PORT, "0.0.0.0", () => {
+  app.listen(PORT, "0.0.0.0", (err?: Error) => {
+    if (err) {
+      console.error(`服务启动失败（端口 ${PORT}）:`, err);
+      process.exit(1);
+    }
     console.log(`家庭AI管家后端启动，端口 ${PORT}，数据文件 ${DATA_FILE}`);
     for (const addrs of Object.values(os.networkInterfaces())) {
       for (const a of addrs || []) {

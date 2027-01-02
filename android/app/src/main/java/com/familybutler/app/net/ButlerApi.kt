@@ -306,6 +306,15 @@ class ButlerApi(
         }.start()
     }
 
+    fun nasTicket(category: String, id: Long, onResult: (JSONObject?, String?) -> Unit) =
+        request("POST", "/api/$category/$id/ticket", JSONObject(), onResult)
+
+    fun downloadTicket(id: Long, onResult: (JSONObject?, String?) -> Unit) =
+        request("POST", "/api/downloads/$id/ticket", JSONObject(), onResult)
+
+    fun ticketUrl(path: String, ticket: String): String =
+        "$baseUrl$path?ticket=${URLEncoder.encode(ticket, "UTF-8")}"
+
     // 密码保险箱（会话令牌走 X-Vault-Session 头）
     private fun vaultHeaders(session: String) =
         if (session.isBlank()) emptyMap() else mapOf("X-Vault-Session" to session)
@@ -363,12 +372,26 @@ class ButlerApi(
 
     fun smartAddDevice(
         name: String, onUrl: String, offUrl: String,
+        method: String = "GET",
         onResult: (JSONObject?, String?) -> Unit
     ) {
-        val body = JSONObject().put("name", name)
+        val body = JSONObject().put("name", name).put("method", method)
         if (onUrl.isNotBlank()) body.put("on_url", onUrl.trim())
         if (offUrl.isNotBlank()) body.put("off_url", offUrl.trim())
         request("POST", "/api/smarthome/devices", body, onResult)
+    }
+
+    fun smartUpdateDevice(
+        id: Long, name: String, onUrl: String, offUrl: String,
+        method: String = "GET",
+        onResult: (JSONObject?, String?) -> Unit
+    ) {
+        val body = JSONObject()
+            .put("name", name)
+            .put("on_url", onUrl.trim())
+            .put("off_url", offUrl.trim())
+            .put("method", method)
+        request("PATCH", "/api/smarthome/devices/$id", body, onResult)
     }
 
     fun smartDeleteDevice(id: Long, onResult: (JSONObject?, String?) -> Unit) =

@@ -100,6 +100,9 @@ export interface SmartDeviceRow {
   id: number;
   name: string;
   kind: string;
+  on_url?: string | null;
+  off_url?: string | null;
+  method?: "GET" | "POST";
   state: string;
   last_error: string | null;
 }
@@ -465,7 +468,11 @@ export class ButlerApi {
     try {
       const resp = await fetch(
         `${this.baseUrl}/api/admin/backups/${encodeURIComponent(name)}/download`,
-        { headers: { Authorization: `Bearer ${this.token}` } },
+        {
+          headers: { Authorization: `Bearer ${this.token}` },
+          signal: AbortSignal.timeout(30_000),
+          redirect: "manual",
+        },
       );
       if (!resp.ok) return { ok: false, error: `http_${resp.status}` };
       const blob = await resp.blob();
@@ -574,30 +581,69 @@ export class ButlerApi {
     return this.req("DELETE", `/api/${category}/${id}`);
   }
 
-  async nasUpload(category: string, file: File): Promise<ApiResult<{ file?: NasFileRow }>> {
+  nasUpload(
+    category: string,
+    file: File,
+    onProgress?: (pct: number) => void,
+  ): Promise<ApiResult<{ file?: NasFileRow }>> {
     if (!this.isBound || !isAllowedBaseUrl(this.baseUrl)) {
-      return { data: null, error: "not_bound" };
+      return Promise.resolve({ data: null, error: "not_bound" });
     }
-    try {
-      const resp = await fetch(
+    return new Promise((resolve) => {
+      const xhr = new XMLHttpRequest();
+      xhr.open(
+        "POST",
         `${this.baseUrl}/api/${category}/upload?name=${encodeURIComponent(file.name)}`,
-        {
-          method: "POST",
-          headers: {
-            Authorization: `Bearer ${this.token}`,
-            "Content-Type": "application/octet-stream",
-          },
-          body: file,
-        },
       );
-      const text = await resp.text();
-      return { data: text ? JSON.parse(text) : {}, error: null };
-    } catch (e) {
-      return { data: null, error: e instanceof Error ? e.message : "network_error" };
-    }
+      xhr.timeout = 180_000;
+      xhr.setRequestHeader("Authorization", `Bearer ${this.token}`);
+      xhr.setRequestHeader("Content-Type", "application/octet-stream");
+      if (onProgress) {
+        xhr.upload.onprogress = (e) => {
+          if (e.lengthComputable && e.total > 0) {
+            onProgress(Math.min(100, Math.round((e.loaded * 100) / e.total)));
+          }
+        };
+      }
+      xhr.onload = () => {
+        if (xhr.status === 413) {
+          resolve({ data: { ok: false, error: "too_large", message: "文件超过上限" }, error: null });
+          return;
+        }
+        try {
+          const parsed = xhr.responseText ? JSON.parse(xhr.responseText) : {};
+          resolve({ data: parsed, error: null });
+        } catch {
+          resolve({ data: null, error: xhr.status >= 400 ? `http_${xhr.status}` : "invalid_response" });
+        }
+      };
+      xhr.onerror = () => resolve({ data: null, error: "network_error" });
+      xhr.ontimeout = () => resolve({ data: null, error: "timeout" });
+      xhr.send(file);
+    });
   }
 
-  /** 带令牌拉文件为 Blob URL（图片预览/视频播放/保存到本机共用） */
+  nasTicket(category: string, id: number) {
+    return this.req<{ ticket?: string; expires_in?: number }>(
+      "POST",
+      `/api/${category}/${id}/ticket`,
+      {},
+    );
+  }
+
+  downloadTicket(id: number) {
+    return this.req<{ ticket?: string; expires_in?: number }>(
+      "POST",
+      `/api/downloads/${id}/ticket`,
+      {},
+    );
+  }
+
+  ticketUrl(path: string, ticket: string): string {
+    return `${this.baseUrl}${path}?ticket=${encodeURIComponent(ticket)}`;
+  }
+
+  /** 带令牌拉文件为 Blob URL（小文件/兼容回退用） */
   async nasBlobUrl(path: string): Promise<{ url: string | null; error?: string }> {
     if (!this.isBound || !isAllowedBaseUrl(this.baseUrl)) {
       return { url: null, error: "not_bound" };
@@ -605,6 +651,8 @@ export class ButlerApi {
     try {
       const resp = await fetch(this.baseUrl + path, {
         headers: { Authorization: `Bearer ${this.token}` },
+        signal: AbortSignal.timeout(30_000),
+        redirect: "manual",
       });
       if (!resp.ok) return { url: null, error: `http_${resp.status}` };
       return { url: URL.createObjectURL(await resp.blob()) };
@@ -639,6 +687,13 @@ export class ButlerApi {
     return this.req("POST", "/api/vault/lock", {}, this.vaultHeaders(session));
   }
 
+  vaultChangeMaster(oldMaster: string, newMaster: string) {
+    return this.req("POST", "/api/vault/change-master", {
+      old_master_password: oldMaster,
+      new_master_password: newMaster,
+    });
+  }
+
   vaultEntries(session: string) {
     return this.req<{ entries?: VaultEntryRow[] }>(
       "GET", "/api/vault/entries", null, this.vaultHeaders(session),
@@ -669,11 +724,22 @@ export class ButlerApi {
     return this.req<{ devices?: SmartDeviceRow[] }>("GET", "/api/smarthome/devices");
   }
 
-  smartAddDevice(name: string, onUrl: string, offUrl: string) {
-    const body: Record<string, unknown> = { name };
+  smartAddDevice(name: string, onUrl: string, offUrl: string, method: "GET" | "POST" = "GET") {
+    const body: Record<string, unknown> = { name, method };
     if (onUrl.trim()) body.on_url = onUrl.trim();
     if (offUrl.trim()) body.off_url = offUrl.trim();
     return this.req<{ device?: SmartDeviceRow }>("POST", "/api/smarthome/devices", body);
+  }
+
+  smartUpdateDevice(
+    id: number,
+    patch: { name?: string; on_url?: string; off_url?: string; method?: "GET" | "POST" },
+  ) {
+    return this.req<{ device?: SmartDeviceRow }>(
+      "PATCH",
+      `/api/smarthome/devices/${id}`,
+      patch,
+    );
   }
 
   smartDeleteDevice(id: number) {

@@ -24,6 +24,7 @@ export function App() {
   const [pendingChatTarget, setPendingChatTarget] = useState<OpenChatTarget | null>(null);
   const [dueQueue, setDueQueue] = useState<ReminderItem[]>([]);
   const [dueBusy, setDueBusy] = useState(false);
+  const [dueError, setDueError] = useState<string | null>(null);
 
   const handleToggleLargeText = (next: boolean) => {
     setLargeText(next);
@@ -83,11 +84,17 @@ export function App() {
   }, [bindingVersion, notifyEnabled]);
 
   const activeDue = dueQueue[0] ?? null;
+  const activeDueKey = activeDue ? `${activeDue.id}:${activeDue.trigger_at}` : "";
+
+  useEffect(() => {
+    setDueError(null);
+  }, [activeDueKey]);
 
   const handleDueAction = async (mode: "ack" | "postpone" | "complete") => {
     if (!activeDue || dueBusy) return;
     const api = fromPrefs();
     setDueBusy(true);
+    setDueError(null);
     try {
       // 推迟/完成失败时绝不 ack：ack 会让后端不再投递，提醒就被吞了
       if (mode !== "ack") {
@@ -95,7 +102,7 @@ export function App() {
           ? await api.postponeReminder(activeDue.id, 10)
           : await api.completeReminder(activeDue.id);
         if (r.error || r.data?.ok !== true) {
-          window.alert("操作失败，提醒还在，请检查小主机连接后重试");
+          setDueError("操作失败，提醒还在，请检查小主机连接后重试");
           return;
         }
       }
@@ -127,6 +134,11 @@ export function App() {
                 {activeDue.trigger_at.replace("T", " ").slice(0, 16)} · 来自 {activeDue.creator}
                 {dueQueue.length > 1 ? `（还有 ${dueQueue.length - 1} 条）` : ""}
               </div>
+              {dueError && (
+                <p className="rounded-xl bg-m3-error-container/60 px-3 py-2 text-[13px] text-m3-error">
+                  {dueError}
+                </p>
+              )}
               <div className="flex flex-wrap justify-end gap-2 pt-2">
                 <button
                   type="button"
