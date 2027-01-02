@@ -1,0 +1,1186 @@
+import { useEffect, useRef, useState } from "react";
+import { Mic, MicOff, Phone, PhoneOff, SwitchCamera, Video, VideoOff, X } from "lucide-react";
+import {
+  chineseError,
+  fromPrefs,
+  loadPrefs,
+  type CallEvent,
+  type CallMedia,
+  type CallRow,
+} from "../api/butlerApi";
+
+/**
+ * 全局语音/视频通话浮层（App 挂载一份）。
+ * - 已绑定时后台长轮询 /api/calls/events 收来电与信令；
+ * - 私聊页通过 window CustomEvent "jtlt-start-call" 发起通话；
+ * - WebRTC 媒体直连，offer/answer/ICE 经后端 signal 转发。
+ */
+
+const SECURE_CONTEXT_MSG =
+  "浏览器限制：局域网 http 下不能用摄像头/麦克风，请用 APK 打开，或给后端配 https/localhost 访问";
+const DEFAULT_ICE_SERVERS: RTCIceServer[] = [{ urls: "stun:stun.l.google.com:19302" }];
+
+type Phase = "idle" | "incoming" | "outgoing" | "connecting" | "active" | "ended";
+type Direction = "in" | "out";
+
+interface CallUi {
+  phase: Phase;
+  direction: Direction | null;
+  peerName: string;
+  media: CallMedia;
+  status: string;
+  elapsedSec: number;
+  muted: boolean;
+  cameraOff: boolean;
+  facing: "user" | "environment";
+  busy: boolean;
+  playBlocked: boolean;
+  hasRemoteVideo: boolean;
+}
+
+const INITIAL_UI: CallUi = {
+  phase: "idle",
+  direction: null,
+  peerName: "",
+  media: "audio",
+  status: "",
+  elapsedSec: 0,
+  muted: false,
+  cameraOff: false,
+  facing: "user",
+  busy: false,
+  playBlocked: false,
+  hasRemoteVideo: false,
+};
+
+interface StartCallDetail {
+  peerDeviceId: number;
+  peerName: string;
+  media: CallMedia;
+}
+
+function mediaLabel(media: CallMedia): string {
+  return media === "video" ? "视频通话" : "语音通话";
+}
+
+function formatElapsed(totalSec: number): string {
+  const s = Math.max(0, Math.floor(totalSec));
+  const h = Math.floor(s / 3600);
+  const m = Math.floor((s % 3600) / 60);
+  const sec = s % 60;
+  const mm = String(m).padStart(2, "0");
+  const ss = String(sec).padStart(2, "0");
+  return h > 0 ? `${h}:${mm}:${ss}` : `${mm}:${ss}`;
+}
+
+/** 局域网 http（非 localhost）下浏览器不给 mediaDevices，必须明确提示而不是假装能打。 */
+function mediaDevicesAvailable(): boolean {
+  return Boolean(window.isSecureContext && navigator.mediaDevices?.getUserMedia);
+}
+
+function parsePayloadObject(payload: unknown): Record<string, unknown> | null {
+  if (typeof payload === "string") {
+    try {
+      const parsed: unknown = JSON.parse(payload);
+      return parsed && typeof parsed === "object" ? (parsed as Record<string, unknown>) : null;
+    } catch {
+      return null;
+    }
+  }
+  return payload && typeof payload === "object" ? (payload as Record<string, unknown>) : null;
+}
+
+function normalizeIceServers(raw: unknown): RTCIceServer[] {
+  if (!Array.isArray(raw)) return [];
+  const out: RTCIceServer[] = [];
+  for (const item of raw) {
+    if (typeof item === "string" && item) {
+      out.push({ urls: item });
+    } else if (item && typeof item === "object") {
+      const obj = item as Record<string, unknown>;
+      const urls = obj.urls ?? obj.url;
+      if (typeof urls === "string" || Array.isArray(urls)) {
+        const server: RTCIceServer = { urls: urls as string | string[] };
+        if (typeof obj.username === "string") server.username = obj.username;
+        if (typeof obj.credential === "string") server.credential = obj.credential;
+        out.push(server);
+      }
+    }
+  }
+  return out;
+}
+
+function sleep(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+export function CallOverlay({ bindingVersion = 0 }: { bindingVersion?: number }) {
+  const [ui, setUiState] = useState<CallUi>(INITIAL_UI);
+  const [toast, setToast] = useState<string | null>(null);
+  const [localVersion, setLocalVersion] = useState(0);
+  const [remoteVersion, setRemoteVersion] = useState(0);
+
+  const uiRef = useRef<CallUi>(INITIAL_UI);
+  const callRef = useRef<CallRow | null>(null);
+  const directionRef = useRef<Direction | null>(null);
+  const pcRef = useRef<RTCPeerConnection | null>(null);
+  const localStreamRef = useRef<MediaStream | null>(null);
+  const remoteStreamRef = useRef<MediaStream | null>(null);
+  const pendingIceRef = useRef<RTCIceCandidateInit[]>([]);
+  const pendingOfferRef = useRef<unknown>(null);
+  /** 信令先于来电事件到达时按通话 id 暂存，成为当前通话后回放。 */
+  const stashedSignalsRef = useRef(new Map<number, CallEvent[]>());
+  const remoteDescSetRef = useRef(false);
+  const iceServersRef = useRef<RTCIceServer[] | null>(null);
+  const seqRef = useRef(0);
+  const answeredAtRef = useRef<number | null>(null);
+  const facingRef = useRef<"user" | "environment">("user");
+
+  const startingRef = useRef(false);
+  const acceptingRef = useRef(false);
+  const hangingRef = useRef(false);
+  const answeringRef = useRef(false);
+  const switchingCameraRef = useRef(false);
+
+  const heartbeatTimerRef = useRef<ReturnType<typeof setInterval> | null>(null);
+  const elapsedTimerRef = useRef<ReturnType<typeof setInterval> | null>(null);
+  const ringTimerRef = useRef<ReturnType<typeof setInterval> | null>(null);
+  const endedTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const toastTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const audioCtxRef = useRef<AudioContext | null>(null);
+  const notificationRef = useRef<Notification | null>(null);
+
+  const localVideoRef = useRef<HTMLVideoElement | null>(null);
+  const remoteVideoRef = useRef<HTMLVideoElement | null>(null);
+  const remoteAudioRef = useRef<HTMLAudioElement | null>(null);
+
+  const patchUi = (patch: Partial<CallUi>) => {
+    uiRef.current = { ...uiRef.current, ...patch };
+    setUiState(uiRef.current);
+  };
+
+  const showToast = (text: string, ms = 4500) => {
+    if (toastTimerRef.current) clearTimeout(toastTimerRef.current);
+    setToast(text);
+    toastTimerRef.current = setTimeout(() => setToast(null), ms);
+  };
+
+  // ---------- 铃声 / 通知 ----------
+
+  const stopRingtone = () => {
+    if (ringTimerRef.current) {
+      clearInterval(ringTimerRef.current);
+      ringTimerRef.current = null;
+    }
+    if (audioCtxRef.current) {
+      void audioCtxRef.current.close().catch(() => undefined);
+      audioCtxRef.current = null;
+    }
+    try {
+      navigator.vibrate?.(0);
+    } catch {
+      // ignore
+    }
+    if (notificationRef.current) {
+      try {
+        notificationRef.current.close();
+      } catch {
+        // ignore
+      }
+      notificationRef.current = null;
+    }
+  };
+
+  const startRingtone = (call: CallRow) => {
+    stopRingtone();
+    const beep = () => {
+      try {
+        if (!audioCtxRef.current) {
+          const Ctor =
+            window.AudioContext ??
+            (window as unknown as { webkitAudioContext?: typeof AudioContext })
+              .webkitAudioContext;
+          if (!Ctor) return;
+          audioCtxRef.current = new Ctor();
+        }
+        const ctx = audioCtxRef.current;
+        void ctx.resume().catch(() => undefined);
+        const osc = ctx.createOscillator();
+        const gain = ctx.createGain();
+        osc.type = "sine";
+        osc.frequency.value = 880;
+        const now = ctx.currentTime;
+        gain.gain.setValueAtTime(0.0001, now);
+        gain.gain.exponentialRampToValueAtTime(0.18, now + 0.03);
+        gain.gain.setValueAtTime(0.18, now + 0.35);
+        gain.gain.exponentialRampToValueAtTime(0.0001, now + 0.45);
+        osc.connect(gain).connect(ctx.destination);
+        osc.start(now);
+        osc.stop(now + 0.5);
+      } catch {
+        // 无手势时 AudioContext 可能被浏览器挂起，靠通知/震动兜底
+      }
+      try {
+        navigator.vibrate?.([250, 120, 250]);
+      } catch {
+        // ignore
+      }
+    };
+    beep();
+    ringTimerRef.current = setInterval(beep, 1800);
+
+    if (typeof Notification !== "undefined" && Notification.permission === "granted") {
+      try {
+        const n = new Notification(`${call.caller_name} 邀请你${mediaLabel(call.media)}`, {
+          body: "点开页面接听",
+          tag: `jtlt-call-${call.id}`,
+        });
+        n.onclick = () => {
+          window.focus();
+          n.close();
+        };
+        notificationRef.current = n;
+      } catch {
+        // ignore notification errors on restricted browsers
+      }
+    }
+  };
+
+  // ---------- 计时 / 心跳 ----------
+
+  const stopCallTimers = () => {
+    if (heartbeatTimerRef.current) {
+      clearInterval(heartbeatTimerRef.current);
+      heartbeatTimerRef.current = null;
+    }
+    if (elapsedTimerRef.current) {
+      clearInterval(elapsedTimerRef.current);
+      elapsedTimerRef.current = null;
+    }
+  };
+
+  const startElapsed = (answeredAt?: string | null) => {
+    if (elapsedTimerRef.current) return;
+    const parsed = answeredAt ? Date.parse(answeredAt) : NaN;
+    answeredAtRef.current = Number.isFinite(parsed) ? parsed : Date.now();
+    const tick = () => {
+      if (answeredAtRef.current !== null) {
+        patchUi({ elapsedSec: Math.floor((Date.now() - answeredAtRef.current) / 1000) });
+      }
+    };
+    tick();
+    elapsedTimerRef.current = setInterval(tick, 1000);
+  };
+
+  const startHeartbeat = (callId: number) => {
+    if (heartbeatTimerRef.current) return;
+    heartbeatTimerRef.current = setInterval(() => {
+      if (callRef.current?.id !== callId) return;
+      void fromPrefs()
+        .callAction(callId, "heartbeat")
+        .then(({ data }) => {
+          if (callRef.current?.id !== callId) return;
+          if (data?.call?.state === "ended") {
+            finishCall(statusFromEnded(data.call));
+          }
+        })
+        .catch(() => undefined);
+    }, 10_000);
+  };
+
+  // ---------- 资源清理 / 状态收尾 ----------
+
+  const teardownMedia = () => {
+    stopRingtone();
+    stopCallTimers();
+    if (pcRef.current) {
+      pcRef.current.ontrack = null;
+      pcRef.current.onicecandidate = null;
+      pcRef.current.onconnectionstatechange = null;
+      pcRef.current.oniceconnectionstatechange = null;
+      try {
+        pcRef.current.close();
+      } catch {
+        // ignore
+      }
+      pcRef.current = null;
+    }
+    for (const stream of [localStreamRef.current, remoteStreamRef.current]) {
+      stream?.getTracks().forEach((t) => t.stop());
+    }
+    localStreamRef.current = null;
+    remoteStreamRef.current = null;
+    pendingIceRef.current = [];
+    pendingOfferRef.current = null;
+    remoteDescSetRef.current = false;
+    answeredAtRef.current = null;
+  };
+
+  const resetIdle = () => {
+    if (endedTimerRef.current) {
+      clearTimeout(endedTimerRef.current);
+      endedTimerRef.current = null;
+    }
+    callRef.current = null;
+    directionRef.current = null;
+    uiRef.current = INITIAL_UI;
+    setUiState(INITIAL_UI);
+  };
+
+  /** 结束当前通话：停媒体/关 pc，浮层短暂显示结束原因后自动收起。 */
+  const finishCall = (statusText: string) => {
+    if (!callRef.current && uiRef.current.phase === "idle") return;
+    if (uiRef.current.phase === "ended") return;
+    teardownMedia();
+    callRef.current = null;
+    directionRef.current = null;
+    patchUi({ phase: "ended", status: statusText, busy: false, playBlocked: false });
+    if (endedTimerRef.current) clearTimeout(endedTimerRef.current);
+    endedTimerRef.current = setTimeout(resetIdle, 2600);
+  };
+
+  const statusFromEnded = (call: CallRow): string => {
+    const reason = (call.end_reason ?? "").toLowerCase();
+    if (reason.includes("reject") || reason.includes("busy")) {
+      return directionRef.current === "out" ? "对方已拒绝" : "已拒绝";
+    }
+    if (reason.includes("cancel")) {
+      return directionRef.current === "in" ? "对方已取消" : "已取消";
+    }
+    if (reason.includes("timeout") || reason.includes("no_answer")) return "未接听超时";
+    if (call.answered_at || (call.duration_sec ?? 0) > 0) return "对方已挂断";
+    return "通话已结束";
+  };
+
+  // ---------- 媒体与 PeerConnection ----------
+
+  const acquireMedia = async (media: CallMedia): Promise<MediaStream> => {
+    if (!mediaDevicesAvailable()) throw new Error(SECURE_CONTEXT_MSG);
+    try {
+      const stream = await navigator.mediaDevices.getUserMedia({
+        audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true },
+        video:
+          media === "video"
+            ? { facingMode: "user", width: { ideal: 1280 }, height: { ideal: 720 } }
+            : false,
+      });
+      localStreamRef.current = stream;
+      facingRef.current = "user";
+      patchUi({ muted: false, cameraOff: false, facing: "user" });
+      setLocalVersion((v) => v + 1);
+      return stream;
+    } catch (e) {
+      const name = e instanceof DOMException ? e.name : "";
+      if (name === "NotAllowedError" || name === "SecurityError") {
+        throw new Error(
+          media === "video"
+            ? "摄像头/麦克风权限被拒绝，请在浏览器地址栏允许权限后重试"
+            : "麦克风权限被拒绝，请在浏览器地址栏允许权限后重试",
+        );
+      }
+      if (name === "NotFoundError" || name === "OverconstrainedError") {
+        throw new Error(
+          media === "video" ? "没找到可用的摄像头或麦克风" : "没找到可用的麦克风",
+        );
+      }
+      if (name === "NotReadableError" || name === "AbortError") {
+        throw new Error("摄像头/麦克风被其他应用占用，关掉占用它的应用后重试");
+      }
+      throw new Error("打不开摄像头/麦克风，请检查浏览器权限后重试");
+    }
+  };
+
+  const getIceServers = async (): Promise<RTCIceServer[]> => {
+    if (iceServersRef.current) return iceServersRef.current;
+    try {
+      const { data, error } = await fromPrefs().callConfig();
+      const servers = !error && data?.ok ? normalizeIceServers(data.ice_servers) : [];
+      if (servers.length > 0) {
+        iceServersRef.current = servers;
+        return servers;
+      }
+    } catch {
+      // 拿不到配置就用默认 STUN，不缓存，下次通话再试
+    }
+    return DEFAULT_ICE_SERVERS;
+  };
+
+  const sendSignal = async (
+    callId: number,
+    kind: "offer" | "answer" | "ice",
+    payload: unknown,
+  ): Promise<boolean> => {
+    const api = fromPrefs();
+    let result = await api.callSignal(callId, kind, payload);
+    if ((result.error || result.data?.ok !== true) && kind === "ice") {
+      await sleep(800);
+      result = await api.callSignal(callId, kind, payload);
+    }
+    return !result.error && result.data?.ok === true;
+  };
+
+  const flushPendingIce = async () => {
+    const pc = pcRef.current;
+    if (!pc || !remoteDescSetRef.current) return;
+    const queued = pendingIceRef.current;
+    pendingIceRef.current = [];
+    for (const candidate of queued) {
+      try {
+        await pc.addIceCandidate(candidate);
+      } catch {
+        // 单个候选失败不影响其余候选
+      }
+    }
+  };
+
+  const setupPeerConnection = async (callId: number): Promise<RTCPeerConnection> => {
+    const iceServers = await getIceServers();
+    const pc = new RTCPeerConnection({ iceServers });
+    pcRef.current = pc;
+    remoteStreamRef.current = new MediaStream();
+    remoteDescSetRef.current = false;
+
+    pc.ontrack = (event) => {
+      if (callRef.current?.id !== callId) return;
+      const remote = remoteStreamRef.current ?? new MediaStream();
+      remoteStreamRef.current = remote;
+      for (const track of event.streams[0]?.getTracks() ?? [event.track]) {
+        if (!remote.getTracks().some((t) => t.id === track.id)) remote.addTrack(track);
+        if (track.kind === "video") {
+          const sync = () => {
+            if (callRef.current?.id === callId) {
+              patchUi({ hasRemoteVideo: !track.muted && track.readyState === "live" });
+            }
+          };
+          track.onunmute = sync;
+          track.onmute = sync;
+          track.onended = sync;
+          sync();
+        }
+      }
+      setRemoteVersion((v) => v + 1);
+    };
+    pc.onicecandidate = (event) => {
+      if (!event.candidate || callRef.current?.id !== callId) return;
+      void sendSignal(callId, "ice", event.candidate.toJSON());
+    };
+    const onState = () => {
+      if (callRef.current?.id !== callId) return;
+      const phase = uiRef.current.phase;
+      if (phase !== "connecting" && phase !== "active" && phase !== "outgoing") return;
+      if (pc.connectionState === "connected" || pc.iceConnectionState === "connected") {
+        patchUi({ phase: "active", status: "已接通" });
+      } else if (
+        pc.connectionState === "disconnected" ||
+        pc.iceConnectionState === "disconnected"
+      ) {
+        if (phase === "active") patchUi({ status: "连接中断，正在恢复…" });
+      } else if (pc.connectionState === "failed" || pc.iceConnectionState === "failed") {
+        patchUi({ status: "连接失败，请挂断后重试" });
+        showToast("网络连接失败（ICE 不通），请挂断后重试", 6000);
+      }
+    };
+    pc.onconnectionstatechange = onState;
+    pc.oniceconnectionstatechange = onState;
+
+    const local = localStreamRef.current;
+    if (local) {
+      for (const track of local.getTracks()) pc.addTrack(track, local);
+    }
+    return pc;
+  };
+
+  const handleOffer = async (callId: number, payload: unknown) => {
+    const pc = pcRef.current;
+    if (!pc || answeringRef.current) {
+      pendingOfferRef.current = payload;
+      return;
+    }
+    const obj = parsePayloadObject(payload);
+    if (!obj || typeof obj.sdp !== "string") return;
+    answeringRef.current = true;
+    try {
+      await pc.setRemoteDescription({ type: "offer", sdp: obj.sdp });
+      remoteDescSetRef.current = true;
+      await flushPendingIce();
+      const answer = await pc.createAnswer();
+      await pc.setLocalDescription(answer);
+      const ok = await sendSignal(callId, "answer", pc.localDescription?.toJSON());
+      if (!ok && callRef.current?.id === callId) {
+        showToast("接听信令发送失败，请挂断后让对方重打", 6000);
+      }
+    } catch {
+      if (callRef.current?.id === callId) showToast("处理对方的连接请求失败，请挂断重试", 6000);
+    } finally {
+      answeringRef.current = false;
+    }
+  };
+
+  const handleSignal = async (event: CallEvent) => {
+    const signal = event.signal;
+    if (!signal) return;
+    const callId = event.call.id;
+    if (callRef.current?.id !== callId) {
+      // 还没成为当前通话（或已结束）：未结束的先暂存，回放时再处理
+      if (event.call.state !== "ended") {
+        const list = stashedSignalsRef.current.get(callId) ?? [];
+        list.push(event);
+        stashedSignalsRef.current.set(callId, list);
+      }
+      return;
+    }
+    if (signal.kind === "ice") {
+      const obj = parsePayloadObject(signal.payload);
+      if (!obj || typeof obj.candidate !== "string") return;
+      const candidate: RTCIceCandidateInit = {
+        candidate: obj.candidate,
+        sdpMid: typeof obj.sdpMid === "string" ? obj.sdpMid : null,
+        sdpMLineIndex: typeof obj.sdpMLineIndex === "number" ? obj.sdpMLineIndex : null,
+        usernameFragment:
+          typeof obj.usernameFragment === "string" ? obj.usernameFragment : null,
+      };
+      const pc = pcRef.current;
+      if (pc && remoteDescSetRef.current) {
+        try {
+          await pc.addIceCandidate(candidate);
+        } catch {
+          // ignore stale candidates
+        }
+      } else {
+        pendingIceRef.current.push(candidate);
+      }
+    } else if (signal.kind === "offer") {
+      if (directionRef.current !== "in") return;
+      if (pcRef.current && uiRef.current.phase !== "incoming") {
+        await handleOffer(callId, signal.payload);
+      } else {
+        // 还在响铃：先缓存，接听取到媒体后再回 answer
+        pendingOfferRef.current = signal.payload;
+      }
+    } else if (signal.kind === "answer") {
+      const pc = pcRef.current;
+      const obj = parsePayloadObject(signal.payload);
+      if (!pc || !obj || typeof obj.sdp !== "string" || remoteDescSetRef.current) return;
+      try {
+        await pc.setRemoteDescription({ type: "answer", sdp: obj.sdp });
+        remoteDescSetRef.current = true;
+        await flushPendingIce();
+      } catch {
+        showToast("处理对方的接听信令失败，请挂断重试", 6000);
+      }
+    }
+  };
+
+  const replayStashedSignals = async (callId: number) => {
+    const list = stashedSignalsRef.current.get(callId);
+    if (!list || list.length === 0) return;
+    stashedSignalsRef.current.delete(callId);
+    for (const event of list) await handleSignal(event);
+  };
+
+  const setCurrentCall = (call: CallRow, direction: Direction, phase: Phase, status: string) => {
+    if (endedTimerRef.current) {
+      clearTimeout(endedTimerRef.current);
+      endedTimerRef.current = null;
+    }
+    callRef.current = call;
+    directionRef.current = direction;
+    patchUi({
+      phase,
+      direction,
+      peerName: direction === "in" ? call.caller_name : call.callee_name,
+      media: call.media,
+      status,
+      elapsedSec: 0,
+      busy: false,
+      playBlocked: false,
+      hasRemoteVideo: false,
+    });
+  };
+
+  // ---------- 发起 / 接听 / 挂断 ----------
+
+  const startCall = async (detail: StartCallDetail) => {
+    if (!detail || typeof detail.peerDeviceId !== "number" || detail.peerDeviceId <= 0) return;
+    const media: CallMedia = detail.media === "video" ? "video" : "audio";
+    if (callRef.current || startingRef.current || acceptingRef.current) {
+      showToast("正在通话中，不能同时打另一通");
+      return;
+    }
+    if (!fromPrefs().isBound) {
+      showToast("还没绑定小主机，去「设置」绑定后再打");
+      return;
+    }
+    if (!mediaDevicesAvailable()) {
+      showToast(SECURE_CONTEXT_MSG, 7000);
+      return;
+    }
+    if (uiRef.current.phase === "ended") resetIdle();
+    startingRef.current = true;
+    let createdCallId: number | null = null;
+    try {
+      await acquireMedia(media);
+      if (callRef.current) {
+        // 取媒体期间有来电进来：让来电优先
+        teardownMedia();
+        showToast("有来电进来，这通先不打了");
+        return;
+      }
+      const { data, error } = await fromPrefs().createCall(detail.peerDeviceId, media);
+      const call = data?.call;
+      if (error || data?.ok !== true || !call) {
+        teardownMedia();
+        showToast(
+          data?.error === "call_busy"
+            ? "对方正在通话中（忙线），稍后再打"
+            : chineseError(data, error, "发起通话失败，请稍后重试"),
+          6000,
+        );
+        return;
+      }
+      createdCallId = call.id;
+      // 后端 callee_name 为准，缺失时用聊天页传来的名字兜底
+      setCurrentCall(
+        { ...call, callee_name: call.callee_name || detail.peerName },
+        "out",
+        "outgoing",
+        "正在呼叫…",
+      );
+      await replayStashedSignals(call.id);
+      const pc = await setupPeerConnection(call.id);
+      if ((callRef.current as CallRow | null)?.id !== call.id) return; // 已被对方拒接/取消
+      const offer = await pc.createOffer();
+      await pc.setLocalDescription(offer);
+      if ((callRef.current as CallRow | null)?.id !== call.id) return;
+      const ok = await sendSignal(call.id, "offer", pc.localDescription?.toJSON());
+      if (!ok && (callRef.current as CallRow | null)?.id === call.id) {
+        showToast("呼叫信令发送失败，已取消这通电话", 6000);
+        void fromPrefs().callAction(call.id, "cancel");
+        finishCall("呼叫失败");
+      }
+    } catch (e) {
+      teardownMedia();
+      if (createdCallId !== null && (callRef.current as CallRow | null)?.id === createdCallId) {
+        void fromPrefs().callAction(createdCallId, "cancel");
+        finishCall("呼叫失败");
+      }
+      showToast(e instanceof Error ? e.message : "发起通话失败，请稍后重试", 6000);
+    } finally {
+      startingRef.current = false;
+    }
+  };
+
+  const handleIncoming = async (call: CallRow) => {
+    if (call.state !== "ringing") return;
+    if (callRef.current?.id === call.id) {
+      callRef.current = call;
+      return;
+    }
+    if (callRef.current || startingRef.current || acceptingRef.current) {
+      void fromPrefs().callAction(call.id, "reject");
+      showToast(`正在通话中，已自动拒接 ${call.caller_name} 的来电（忙线）`, 6000);
+      return;
+    }
+    if (!mediaDevicesAvailable()) {
+      void fromPrefs().callAction(call.id, "reject");
+      showToast(SECURE_CONTEXT_MSG, 7000);
+      return;
+    }
+    setCurrentCall(call, "in", "incoming", `邀请你${mediaLabel(call.media)}`);
+    startRingtone(call);
+    await replayStashedSignals(call.id);
+  };
+
+  const acceptCall = async () => {
+    const call = callRef.current;
+    if (!call || uiRef.current.phase !== "incoming" || acceptingRef.current) return;
+    if (!mediaDevicesAvailable()) {
+      void fromPrefs().callAction(call.id, "reject");
+      finishCall("已自动拒接");
+      showToast(SECURE_CONTEXT_MSG, 7000);
+      return;
+    }
+    acceptingRef.current = true;
+    patchUi({ busy: true, status: "正在接听…" });
+    stopRingtone();
+    try {
+      // 先取媒体、建 pc，再 accept，最后用缓存的 offer 回 answer
+      await acquireMedia(call.media);
+      if (callRef.current?.id !== call.id) {
+        teardownMedia();
+        return;
+      }
+      await setupPeerConnection(call.id);
+      const { data, error } = await fromPrefs().callAction(call.id, "accept");
+      if (error || data?.ok !== true) {
+        const gone =
+          data?.error === "call_not_found" || data?.error === "invalid_call_state";
+        finishCall(gone ? "对方已取消" : "接听失败");
+        showToast(chineseError(data, error, "接听失败，请让对方重打"), 6000);
+        return;
+      }
+      if (callRef.current?.id !== call.id) return;
+      callRef.current = data.call ?? { ...call, state: "active" };
+      patchUi({ phase: "connecting", status: "连接中…", busy: false });
+      startHeartbeat(call.id);
+      startElapsed(data.call?.answered_at);
+      if (pendingOfferRef.current) {
+        const offer = pendingOfferRef.current;
+        pendingOfferRef.current = null;
+        await handleOffer(call.id, offer);
+      }
+      await flushPendingIce();
+    } catch (e) {
+      // 权限被拒等：自动拒接，别让对方一直响铃
+      void fromPrefs().callAction(call.id, "reject");
+      finishCall("已拒绝");
+      showToast(e instanceof Error ? e.message : "接听失败，请重试", 7000);
+    } finally {
+      acceptingRef.current = false;
+      if (callRef.current?.id === call.id) patchUi({ busy: false });
+    }
+  };
+
+  const rejectOrHangup = async () => {
+    const call = callRef.current;
+    if (!call) {
+      resetIdle();
+      return;
+    }
+    if (hangingRef.current) return;
+    hangingRef.current = true;
+    const phase = uiRef.current.phase;
+    const action =
+      call.state === "active" || phase === "connecting" || phase === "active"
+        ? "hangup"
+        : directionRef.current === "in"
+          ? "reject"
+          : "cancel";
+    const statusText =
+      action === "reject" ? "已拒绝" : action === "cancel" ? "已取消" : "已挂断";
+    finishCall(statusText);
+    try {
+      const { error } = await fromPrefs().callAction(call.id, action);
+      if (error) showToast("挂断通知没发出去，对方可能稍后才收到", 6000);
+    } finally {
+      hangingRef.current = false;
+    }
+  };
+
+  // ---------- 事件处理 ----------
+
+  const handleCallEvent = async (event: CallEvent) => {
+    const call = event.call;
+    if (!call || typeof call.id !== "number") return;
+    switch (event.type) {
+      case "incoming":
+        await handleIncoming(call);
+        return;
+      case "signal":
+        await handleSignal(event);
+        return;
+      case "accepted": {
+        if (callRef.current?.id !== call.id) return;
+        callRef.current = call;
+        stopRingtone();
+        const connected =
+          pcRef.current?.connectionState === "connected" ||
+          pcRef.current?.iceConnectionState === "connected";
+        patchUi({
+          phase: connected ? "active" : "connecting",
+          status: connected ? "已接通" : "连接中…",
+        });
+        startHeartbeat(call.id);
+        startElapsed(call.answered_at);
+        return;
+      }
+      case "rejected":
+        if (callRef.current?.id === call.id) {
+          finishCall(directionRef.current === "out" ? "对方已拒绝" : "已拒绝");
+        }
+        return;
+      case "cancelled":
+        if (callRef.current?.id === call.id) {
+          finishCall(directionRef.current === "in" ? "对方已取消" : "已取消");
+        }
+        return;
+      case "timeout":
+        if (callRef.current?.id === call.id) finishCall("未接听超时");
+        return;
+      case "ended":
+        if (callRef.current?.id === call.id) finishCall(statusFromEnded(call));
+        return;
+      default:
+        return;
+    }
+  };
+
+  // ---------- 长轮询（绑定变化重置；未绑定不轮询） ----------
+
+  const prevBindingRef = useRef(bindingVersion);
+  useEffect(() => {
+    const api = fromPrefs();
+    if (prevBindingRef.current !== bindingVersion) {
+      prevBindingRef.current = bindingVersion;
+      teardownMedia();
+      resetIdle();
+      seqRef.current = 0;
+      iceServersRef.current = null;
+      stashedSignalsRef.current.clear();
+    }
+    if (!api.isBound) return;
+    let cancelled = false;
+    const loop = async () => {
+      while (!cancelled) {
+        try {
+          const { data, error } = await fromPrefs().callEvents(seqRef.current, 20_000);
+          if (cancelled) return;
+          if (error || data?.ok !== true) {
+            await sleep(3000);
+            continue;
+          }
+          const events = Array.isArray(data.events) ? data.events : [];
+          for (const event of events) {
+            if (cancelled) return;
+            if (typeof event.seq === "number" && event.seq > seqRef.current) {
+              seqRef.current = event.seq;
+            }
+            try {
+              await handleCallEvent(event);
+            } catch {
+              // 单个事件处理失败不拖垮长轮询
+            }
+          }
+          if (typeof data.next_seq === "number") {
+            if (data.next_seq > seqRef.current) {
+              seqRef.current = data.next_seq;
+            } else if (data.next_seq < seqRef.current && events.length === 0) {
+              // 后端重启后 seq 回退：跟随后端，避免永远收不到新事件
+              seqRef.current = data.next_seq;
+            }
+          }
+          // 事件漏掉时用 active_call 兜底恢复响铃来电（同 id 已在处理则跳过）
+          const active = data.active_call;
+          if (
+            active &&
+            active.state === "ringing" &&
+            active.callee_device_id === loadPrefs().device_id &&
+            callRef.current?.id !== active.id
+          ) {
+            await handleIncoming(active);
+          }
+        } catch {
+          if (!cancelled) await sleep(3000);
+        }
+      }
+    };
+    void loop();
+    return () => {
+      cancelled = true;
+    };
+    // handleCallEvent/handleIncoming 只读 refs，闭包首帧版本即可
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [bindingVersion]);
+
+  // ---------- 发起入口（聊天页按钮）与卸载清理 ----------
+
+  const startCallRef = useRef(startCall);
+  useEffect(() => {
+    startCallRef.current = startCall;
+  });
+
+  useEffect(() => {
+    const onStart = (e: Event) => {
+      const detail = (e as CustomEvent<StartCallDetail>).detail;
+      void startCallRef.current(detail);
+    };
+    window.addEventListener("jtlt-start-call", onStart);
+    return () => window.removeEventListener("jtlt-start-call", onStart);
+  }, []);
+
+  useEffect(
+    () => () => {
+      teardownMedia();
+      if (endedTimerRef.current) clearTimeout(endedTimerRef.current);
+      if (toastTimerRef.current) clearTimeout(toastTimerRef.current);
+    },
+    // teardownMedia 只读 refs，卸载时执行一次即可
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [],
+  );
+
+  // ---------- 音视频元素绑定 ----------
+
+  useEffect(() => {
+    const el = localVideoRef.current;
+    const stream = localStreamRef.current;
+    if (el && stream && el.srcObject !== stream) {
+      el.srcObject = stream;
+      void el.play().catch(() => undefined);
+    }
+  }, [ui.phase, ui.media, localVersion]);
+
+  useEffect(() => {
+    const stream = remoteStreamRef.current;
+    if (!stream) return;
+    const el = ui.media === "video" ? remoteVideoRef.current : remoteAudioRef.current;
+    if (!el) return;
+    if (el.srcObject !== stream) el.srcObject = stream;
+    el
+      .play()
+      .then(() => {
+        if (uiRef.current.playBlocked) patchUi({ playBlocked: false });
+      })
+      .catch(() => patchUi({ playBlocked: true }));
+    // patchUi 只读 refs
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [ui.phase, ui.media, remoteVersion]);
+
+  // ---------- 通话中控制 ----------
+
+  const toggleMute = () => {
+    const track = localStreamRef.current?.getAudioTracks()[0];
+    if (!track) return;
+    track.enabled = !track.enabled;
+    patchUi({ muted: !track.enabled });
+  };
+
+  const toggleCamera = () => {
+    const track = localStreamRef.current?.getVideoTracks()[0];
+    if (!track) return;
+    track.enabled = !track.enabled;
+    patchUi({ cameraOff: !track.enabled });
+  };
+
+  const switchCamera = async () => {
+    const stream = localStreamRef.current;
+    const oldTrack = stream?.getVideoTracks()[0];
+    if (!stream || !oldTrack || switchingCameraRef.current) return;
+    if (!mediaDevicesAvailable()) {
+      showToast(SECURE_CONTEXT_MSG, 7000);
+      return;
+    }
+    switchingCameraRef.current = true;
+    const nextFacing = facingRef.current === "user" ? "environment" : "user";
+    try {
+      const next = await navigator.mediaDevices.getUserMedia({
+        audio: false,
+        video: { facingMode: { exact: nextFacing } },
+      });
+      const newTrack = next.getVideoTracks()[0];
+      if (!newTrack) throw new Error("no_track");
+      newTrack.enabled = !uiRef.current.cameraOff;
+      const sender = pcRef.current
+        ?.getSenders()
+        .find((s) => s.track?.kind === "video");
+      if (sender) await sender.replaceTrack(newTrack);
+      stream.removeTrack(oldTrack);
+      oldTrack.stop();
+      stream.addTrack(newTrack);
+      facingRef.current = nextFacing;
+      patchUi({ facing: nextFacing });
+      setLocalVersion((v) => v + 1);
+    } catch {
+      showToast(
+        nextFacing === "environment"
+          ? "切换到后置摄像头失败，这台设备可能没有后置摄像头"
+          : "切换到前置摄像头失败，请重试",
+        6000,
+      );
+    } finally {
+      switchingCameraRef.current = false;
+    }
+  };
+
+  const tryPlayRemote = () => {
+    const el = ui.media === "video" ? remoteVideoRef.current : remoteAudioRef.current;
+    void el
+      ?.play()
+      .then(() => patchUi({ playBlocked: false }))
+      .catch(() => undefined);
+  };
+
+  // ---------- 渲染 ----------
+
+  if (ui.phase === "idle" && !toast) return null;
+
+  const inCall = ui.phase === "outgoing" || ui.phase === "connecting" || ui.phase === "active";
+  const showElapsed =
+    ui.phase === "connecting" || ui.phase === "active" || (ui.phase === "ended" && ui.elapsedSec > 0);
+
+  return (
+    <>
+      {toast && (
+        <div className="pointer-events-none fixed inset-x-0 top-4 z-[70] flex justify-center px-4">
+          <p className="max-w-md rounded-2xl bg-m3-on-surface px-4 py-2.5 text-center text-[14px] leading-snug text-m3-surface shadow-xl">
+            {toast}
+          </p>
+        </div>
+      )}
+
+      {ui.phase !== "idle" && (
+        <div className="fixed inset-0 z-[60] flex justify-center bg-m3-on-surface">
+          <div className="relative flex h-full w-full max-w-md flex-col overflow-hidden bg-[#17121f] text-white">
+            {ui.media === "video" && inCall && (
+              <video
+                ref={remoteVideoRef}
+                autoPlay
+                playsInline
+                className="absolute inset-0 h-full w-full object-cover"
+              />
+            )}
+            {ui.media === "audio" && inCall && (
+              <audio ref={remoteAudioRef} autoPlay className="hidden" />
+            )}
+            {ui.media === "video" && inCall && (
+              <video
+                ref={localVideoRef}
+                autoPlay
+                playsInline
+                muted
+                className={`absolute right-4 top-4 z-10 aspect-[3/4] w-24 rounded-xl border border-white/40 object-cover shadow-lg ${
+                  ui.facing === "user" ? "-scale-x-100" : ""
+                } ${ui.cameraOff ? "hidden" : ""}`}
+              />
+            )}
+
+            <div className="relative z-10 flex flex-1 flex-col items-center justify-center px-6 text-center">
+              {!(ui.media === "video" && ui.phase === "active" && ui.hasRemoteVideo) && (
+                <>
+                  <div
+                    className={`flex h-24 w-24 items-center justify-center rounded-full bg-m3-primary text-[40px] font-bold text-m3-on-primary ${
+                      ui.phase === "incoming" ? "animate-pulse" : ""
+                    }`}
+                  >
+                    {ui.peerName.slice(0, 1) || "?"}
+                  </div>
+                  <div className="mt-5 text-[24px] font-semibold">{ui.peerName}</div>
+                </>
+              )}
+              <div className="mt-2 rounded-full bg-black/35 px-3 py-1 text-[14px] text-white/90">
+                {mediaLabel(ui.media)} · {ui.status}
+                {showElapsed ? ` · ${formatElapsed(ui.elapsedSec)}` : ""}
+              </div>
+              {ui.playBlocked && inCall && (
+                <button
+                  type="button"
+                  onClick={tryPlayRemote}
+                  className="mt-4 rounded-full bg-m3-primary px-5 py-2 text-sm font-medium text-m3-on-primary"
+                >
+                  点这里开启声音
+                </button>
+              )}
+            </div>
+
+            <div className="relative z-10 flex items-end justify-center gap-6 px-6 pb-12 pt-4">
+              {ui.phase === "incoming" ? (
+                <>
+                  <div className="flex flex-col items-center gap-2">
+                    <button
+                      type="button"
+                      aria-label="拒接"
+                      disabled={ui.busy}
+                      onClick={() => void rejectOrHangup()}
+                      className="flex h-16 w-16 items-center justify-center rounded-full bg-m3-error text-white shadow-lg disabled:opacity-50"
+                    >
+                      <PhoneOff className="h-7 w-7" />
+                    </button>
+                    <span className="text-[12px] text-white/80">拒接</span>
+                  </div>
+                  <div className="flex flex-col items-center gap-2">
+                    <button
+                      type="button"
+                      aria-label="接听"
+                      disabled={ui.busy}
+                      onClick={() => void acceptCall()}
+                      className="flex h-16 w-16 animate-pulse items-center justify-center rounded-full bg-green-600 text-white shadow-lg disabled:opacity-50"
+                    >
+                      {ui.media === "video" ? (
+                        <Video className="h-7 w-7" />
+                      ) : (
+                        <Phone className="h-7 w-7" />
+                      )}
+                    </button>
+                    <span className="text-[12px] text-white/80">接听</span>
+                  </div>
+                </>
+              ) : ui.phase === "ended" ? (
+                <button
+                  type="button"
+                  onClick={resetIdle}
+                  className="flex items-center gap-2 rounded-full bg-white/15 px-6 py-3 text-sm font-medium text-white"
+                >
+                  <X className="h-4 w-4" />
+                  关闭
+                </button>
+              ) : (
+                <>
+                  <div className="flex flex-col items-center gap-2">
+                    <button
+                      type="button"
+                      aria-label={ui.muted ? "取消静音" : "静音"}
+                      onClick={toggleMute}
+                      className={`flex h-14 w-14 items-center justify-center rounded-full shadow-lg ${
+                        ui.muted ? "bg-white text-[#17121f]" : "bg-white/15 text-white"
+                      }`}
+                    >
+                      {ui.muted ? <MicOff className="h-6 w-6" /> : <Mic className="h-6 w-6" />}
+                    </button>
+                    <span className="text-[12px] text-white/80">
+                      {ui.muted ? "已静音" : "静音"}
+                    </span>
+                  </div>
+                  {ui.media === "video" && (
+                    <>
+                      <div className="flex flex-col items-center gap-2">
+                        <button
+                          type="button"
+                          aria-label={ui.cameraOff ? "打开摄像头" : "关摄像头"}
+                          onClick={toggleCamera}
+                          className={`flex h-14 w-14 items-center justify-center rounded-full shadow-lg ${
+                            ui.cameraOff ? "bg-white text-[#17121f]" : "bg-white/15 text-white"
+                          }`}
+                        >
+                          {ui.cameraOff ? (
+                            <VideoOff className="h-6 w-6" />
+                          ) : (
+                            <Video className="h-6 w-6" />
+                          )}
+                        </button>
+                        <span className="text-[12px] text-white/80">
+                          {ui.cameraOff ? "已关摄像头" : "关摄像头"}
+                        </span>
+                      </div>
+                      <div className="flex flex-col items-center gap-2">
+                        <button
+                          type="button"
+                          aria-label="切换前后摄像头"
+                          onClick={() => void switchCamera()}
+                          className="flex h-14 w-14 items-center justify-center rounded-full bg-white/15 text-white shadow-lg"
+                        >
+                          <SwitchCamera className="h-6 w-6" />
+                        </button>
+                        <span className="text-[12px] text-white/80">切换摄像头</span>
+                      </div>
+                    </>
+                  )}
+                  <div className="flex flex-col items-center gap-2">
+                    <button
+                      type="button"
+                      aria-label="挂断"
+                      onClick={() => void rejectOrHangup()}
+                      className="flex h-16 w-16 items-center justify-center rounded-full bg-m3-error text-white shadow-lg"
+                    >
+                      <PhoneOff className="h-7 w-7" />
+                    </button>
+                    <span className="text-[12px] text-white/80">挂断</span>
+                  </div>
+                </>
+              )}
+            </div>
+          </div>
+        </div>
+      )}
+    </>
+  );
+}

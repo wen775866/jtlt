@@ -20,7 +20,7 @@ export interface ReminderRecord {
   created_at: string;
 }
 
-export type ChatMessageKind = "text" | "image" | "voice";
+export type ChatMessageKind = "text" | "image" | "voice" | "call";
 
 export interface ChatMessageRecord {
   id: number;
@@ -33,7 +33,7 @@ export interface ChatMessageRecord {
   /** 附件文件 ID（NasStore files 类别）；纯文本为 null。 */
   file_id: number | null;
   file_name: string | null;
-  /** 语音时长（秒）；非语音为 null。 */
+  /** 语音/已接通通话时长（秒）；非语音、未接通通话为 null。 */
   duration_sec: number | null;
   created_at: string;
 }
@@ -506,7 +506,7 @@ export class ChatStore {
       // 旧数据补附件字段默认值，保证接口响应字段齐全
       this.messages = (snapshot.messages || []).map((m) => ({
         ...m,
-        kind: m.kind === "image" || m.kind === "voice" ? m.kind : "text",
+        kind: m.kind === "image" || m.kind === "voice" || m.kind === "call" ? m.kind : "text",
         file_id: typeof m.file_id === "number" ? m.file_id : null,
         file_name: typeof m.file_name === "string" ? m.file_name : null,
         duration_sec: typeof m.duration_sec === "number" ? m.duration_sec : null,

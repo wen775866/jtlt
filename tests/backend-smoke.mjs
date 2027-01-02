@@ -42,6 +42,8 @@ function start() {
       PAIRING_CODE: "123456",
       // 测试下载机从本地小服务器拉文件；生产环境不要开（会放行局域网下载）
       ALLOW_PRIVATE_DOWNLOADS: "1",
+      // 通话响铃超时缩短到 1.5 秒，方便测 timeout 记录（生产默认 45 秒）
+      CALL_RING_TIMEOUT_MS: "1500",
     },
     stdio: ["ignore", "pipe", "pipe"],
   });
@@ -93,7 +95,7 @@ try {
   assert(true, "health endpoint up (production, no vite)");
   const health = await (await fetch(`${base}/api/health`)).json();
   assert(
-    health.ok && health.service === "family-butler" && health.version === "0.4.1" &&
+    health.ok && health.service === "family-butler" && health.version === "0.5.0" &&
     typeof health.uptime_sec === "number" && health.port === PORT,
     "health reports version/uptime/port",
   );
@@ -1111,6 +1113,319 @@ try {
       !JSON.stringify(auditRotate.json.entries).includes(rotated.json.token),
       "audit records rotate without token value",
     );
+  }
+
+  // ---- 语音/视频通话信令（后端只信令，媒体点对点） ----
+  {
+    // 第三方设备（冒充校验用）
+    const codeE = await api("POST", "/api/pairing-code", adminToken, {});
+    const pair5 = await api("POST", "/api/pair", null, {
+      code: codeE.json.code, device_name: "爷爷手机", user: "爷爷",
+    });
+    assert(pair5.json.ok === true, "fifth device pairs for call third-party tests");
+    const grandpaToken = pair5.json.token;
+    const grandpaId = pair5.json.device.id;
+
+    async function callEvents(token, since, waitMs = 0) {
+      const r = await api("GET", `/api/calls/events?since_seq=${since}&wait_ms=${waitMs}`, token);
+      assert(r.json.ok === true, "call events poll ok");
+      return r.json;
+    }
+    async function dmCallRecords(token, peerId) {
+      const r = await api("GET", `/api/chat/messages?peer_id=${peerId}&limit=200`, token);
+      return r.json.messages.filter((m) => m.kind === "call");
+    }
+
+    // config / call.html / 未授权
+    const cfgNoAuth = await api("GET", "/api/calls/config", null);
+    assert(cfgNoAuth.status === 401, "call config requires auth");
+    const cfg = await api("GET", "/api/calls/config", adminToken);
+    assert(
+      cfg.json.ok && Array.isArray(cfg.json.ice_servers) &&
+      cfg.json.ice_servers[0].urls.includes("stun:stun.l.google.com:19302") &&
+      cfg.json.ring_timeout_sec === 1.5,
+      "call config returns default STUN and ring timeout",
+    );
+    const pageResp = await fetch(`${base}/api/call.html?mode=outgoing&peer_id=${memberId}&media=video`);
+    const pageText = await pageResp.text();
+    assert(
+      pageResp.status === 200 &&
+      (pageResp.headers.get("content-type") || "").includes("text/html") &&
+      pageText.includes("视频通话") && pageText.includes("接听") &&
+      pageText.includes("挂断") && pageText.includes("__jtltHangup") &&
+      pageText.includes("jtlt-call-close") && pageText.includes("isSecureContext") &&
+      pageText.includes("butler_prefs_v1"),
+      "call.html served with call UI and close hooks",
+    );
+
+    // 发起校验
+    const callNoAuth = await api("POST", "/api/calls", null, { to_device_id: memberId, media: "audio" });
+    assert(callNoAuth.status === 401, "create call requires auth");
+    const callSelf = await api("POST", "/api/calls", adminToken, { to_device_id: adminId, media: "audio" });
+    assert(callSelf.status === 400 && callSelf.json.error === "invalid_to_device_id", "call self rejected 400");
+    const callMissing = await api("POST", "/api/calls", adminToken, { media: "audio" });
+    assert(callMissing.status === 400 && callMissing.json.error === "invalid_to_device_id", "call without peer rejected 400");
+    const callGhost = await api("POST", "/api/calls", adminToken, { to_device_id: 99999, media: "audio" });
+    assert(callGhost.status === 404 && callGhost.json.error === "peer_not_found", "call unknown peer rejected 404");
+    const callBadMedia = await api("POST", "/api/calls", adminToken, { to_device_id: memberId, media: "text" });
+    assert(callBadMedia.status === 400 && callBadMedia.json.error === "invalid_media", "call invalid media rejected 400");
+    const badSince = await api("GET", "/api/calls/events?since_seq=-1", adminToken);
+    assert(badSince.status === 400, "call events invalid since_seq rejected 400");
+
+    // 事件 seq 基线（之后只看新事件）
+    let adminSeq = (await callEvents(adminToken, 0)).next_seq;
+    let memberSeq = (await callEvents(memberToken, 0)).next_seq;
+
+    // 发起视频通话 + 对方 incoming 事件
+    const created = await api("POST", "/api/calls", adminToken, { to_device_id: memberId, media: "video" });
+    assert(created.status === 201 && created.json.ok, "admin creates video call");
+    const call1 = created.json.call;
+    assert(
+      call1.state === "ringing" && call1.media === "video" &&
+      call1.caller_device_id === adminId && call1.callee_device_id === memberId &&
+      call1.caller_name === "爸爸" && call1.callee_name === "妈妈" &&
+      call1.answered_at === null && call1.ended_at === null &&
+      call1.end_reason === null && call1.duration_sec === null,
+      "call object fields complete",
+    );
+    const memberIncoming = await callEvents(memberToken, memberSeq, 5000);
+    memberSeq = memberIncoming.next_seq;
+    const incomingEv = memberIncoming.events.find((e) => e.type === "incoming" && e.call.id === call1.id);
+    assert(
+      incomingEv && incomingEv.from_device_id === adminId &&
+      memberIncoming.active_call && memberIncoming.active_call.id === call1.id,
+      "callee receives incoming event with active_call",
+    );
+
+    // 忙线：双方任一在通话中都不能再发起/被呼叫
+    const busyCaller = await api("POST", "/api/calls", adminToken, { to_device_id: grandpaId, media: "audio" });
+    assert(busyCaller.status === 409 && busyCaller.json.error === "call_busy" && busyCaller.json.message, "busy caller rejected 409 call_busy");
+    const busyCallee = await api("POST", "/api/calls", grandpaToken, { to_device_id: memberId, media: "audio" });
+    assert(busyCallee.status === 409 && busyCallee.json.error === "call_busy", "busy callee rejected 409 call_busy");
+
+    // 第三方冒充：accept / signal / hangup 全 403；不存在的通话 404
+    const thirdAccept = await api("POST", `/api/calls/${call1.id}/accept`, grandpaToken, {});
+    assert(thirdAccept.status === 403 && thirdAccept.json.error === "forbidden", "third party accept rejected 403");
+    const thirdSignal = await api("POST", `/api/calls/${call1.id}/signal`, grandpaToken, {
+      kind: "ice", payload: { candidate: "candidate:fake" },
+    });
+    assert(thirdSignal.status === 403, "third party signal rejected 403");
+    const thirdHangup = await api("POST", `/api/calls/${call1.id}/hangup`, grandpaToken, {});
+    assert(thirdHangup.status === 403, "third party hangup rejected 403");
+    const ghostAccept = await api("POST", "/api/calls/no-such-call/accept", adminToken, {});
+    assert(ghostAccept.status === 404 && ghostAccept.json.error === "call_not_found", "unknown call accept rejected 404");
+
+    // 信令角色与 payload 校验
+    const calleeOffer = await api("POST", `/api/calls/${call1.id}/signal`, memberToken, {
+      kind: "offer", payload: { type: "offer", sdp: "v=0 fake" },
+    });
+    assert(calleeOffer.status === 403, "callee offer rejected 403");
+    const earlyAnswer = await api("POST", `/api/calls/${call1.id}/signal`, memberToken, {
+      kind: "answer", payload: { type: "answer", sdp: "v=0 fake" },
+    });
+    assert(earlyAnswer.status === 409 && earlyAnswer.json.error === "invalid_call_state", "answer before accept rejected 409");
+    const badSdp = await api("POST", `/api/calls/${call1.id}/signal`, adminToken, {
+      kind: "offer", payload: { type: "offer" },
+    });
+    assert(badSdp.status === 400 && badSdp.json.error === "invalid_signal_payload", "offer without sdp rejected 400");
+    const badIce = await api("POST", `/api/calls/${call1.id}/signal`, adminToken, {
+      kind: "ice", payload: { candidate: 123 },
+    });
+    assert(badIce.status === 400, "ice with numeric candidate rejected 400");
+    const badKind = await api("POST", `/api/calls/${call1.id}/signal`, adminToken, {
+      kind: "bogus", payload: {},
+    });
+    assert(badKind.status === 400 && badKind.json.error === "invalid_signal_kind", "unknown signal kind rejected 400");
+
+    // offer / ice 转发给对方，from 由服务端填
+    const offerSent = await api("POST", `/api/calls/${call1.id}/signal`, adminToken, {
+      kind: "offer", payload: { type: "offer", sdp: "v=0 fake-offer" },
+    });
+    assert(offerSent.json.ok === true, "caller offer signal accepted");
+    const iceSent = await api("POST", `/api/calls/${call1.id}/signal`, adminToken, {
+      kind: "ice", payload: { candidate: "candidate:1 udp", sdpMid: "0", sdpMLineIndex: 0 },
+    });
+    assert(iceSent.json.ok === true, "caller ice signal accepted");
+    const memberSignals = await callEvents(memberToken, memberSeq, 5000);
+    memberSeq = memberSignals.next_seq;
+    const offerEv = memberSignals.events.find((e) => e.type === "signal" && e.signal.kind === "offer");
+    const iceEv = memberSignals.events.find((e) => e.type === "signal" && e.signal.kind === "ice");
+    assert(
+      offerEv && offerEv.from_device_id === adminId && offerEv.signal.payload.sdp === "v=0 fake-offer" &&
+      iceEv && iceEv.from_device_id === adminId && iceEv.signal.payload.candidate === "candidate:1 udp",
+      "offer/ice forwarded to callee with server-filled from_device_id",
+    );
+
+    // 拨打方不能替对方接听；接听方 accept -> 拨打方 accepted 事件
+    const callerAccept = await api("POST", `/api/calls/${call1.id}/accept`, adminToken, {});
+    assert(callerAccept.status === 403, "caller accept rejected 403");
+    const accepted = await api("POST", `/api/calls/${call1.id}/accept`, memberToken, {});
+    assert(
+      accepted.json.ok && accepted.json.call.state === "active" && accepted.json.call.answered_at,
+      "callee accepts call",
+    );
+    const adminAccepted = await callEvents(adminToken, adminSeq, 5000);
+    adminSeq = adminAccepted.next_seq;
+    assert(
+      adminAccepted.events.some((e) => e.type === "accepted" && e.call.id === call1.id && e.from_device_id === memberId),
+      "caller receives accepted event",
+    );
+
+    // answer / ice 回转发 + 心跳
+    const answerSent = await api("POST", `/api/calls/${call1.id}/signal`, memberToken, {
+      kind: "answer", payload: { type: "answer", sdp: "v=0 fake-answer" },
+    });
+    assert(answerSent.json.ok === true, "callee answer signal accepted after accept");
+    await api("POST", `/api/calls/${call1.id}/signal`, memberToken, {
+      kind: "ice", payload: { candidate: null },
+    });
+    const adminSignals = await callEvents(adminToken, adminSeq, 5000);
+    adminSeq = adminSignals.next_seq;
+    assert(
+      adminSignals.events.some((e) => e.type === "signal" && e.signal.kind === "answer" &&
+        e.from_device_id === memberId && e.signal.payload.sdp === "v=0 fake-answer"),
+      "answer forwarded to caller",
+    );
+    const hb = await api("POST", `/api/calls/${call1.id}/heartbeat`, adminToken, {});
+    assert(hb.json.ok && hb.json.call.state === "active", "participant heartbeat ok");
+
+    // 挂断（等满 1 秒让时长 >= 1）+ 重复挂断幂等 + 双方 ended 事件 + 通话记录
+    await new Promise((r) => setTimeout(r, 1100));
+    const hung = await api("POST", `/api/calls/${call1.id}/hangup`, adminToken, {});
+    assert(
+      hung.json.ok && hung.json.call.state === "ended" &&
+      hung.json.call.end_reason === "hangup" && hung.json.call.duration_sec >= 1 &&
+      hung.json.call.ended_at,
+      "hangup ends active call with duration",
+    );
+    const hungAgain = await api("POST", `/api/calls/${call1.id}/hangup`, memberToken, {});
+    assert(
+      hungAgain.json.ok && hungAgain.json.call.state === "ended" &&
+      hungAgain.json.call.duration_sec === hung.json.call.duration_sec,
+      "repeat hangup idempotent",
+    );
+    const adminEnded = await callEvents(adminToken, adminSeq, 5000);
+    adminSeq = adminEnded.next_seq;
+    const memberEnded = await callEvents(memberToken, memberSeq, 5000);
+    memberSeq = memberEnded.next_seq;
+    assert(
+      adminEnded.events.some((e) => e.type === "ended" && e.call.id === call1.id) &&
+      memberEnded.events.some((e) => e.type === "ended" && e.call.id === call1.id) &&
+      adminEnded.active_call === null,
+      "both sides receive ended event, active_call cleared",
+    );
+    const records1 = await dmCallRecords(adminToken, memberId);
+    assert(records1.length === 1, "exactly one call record written after hangup");
+    assert(
+      records1[0].device_id === adminId && records1[0].to_device_id === memberId &&
+      records1[0].duration_sec >= 1 && records1[0].text.includes("视频通话 · 已接通"),
+      "call record carries caller/callee/duration/text",
+    );
+    const convCall = await api("GET", "/api/chat/conversations", memberToken);
+    const dmConvCall = convCall.json.conversations.find((c) => c.peer_device_id === adminId);
+    assert(dmConvCall.last_message.includes("[通话]"), "conversation preview shows [通话]");
+
+    // 拒接记录
+    const created2 = await api("POST", "/api/calls", memberToken, { to_device_id: adminId, media: "audio" });
+    assert(created2.status === 201, "member creates audio call");
+    const rejected = await api("POST", `/api/calls/${created2.json.call.id}/reject`, adminToken, {});
+    assert(
+      rejected.json.ok && rejected.json.call.state === "ended" &&
+      rejected.json.call.end_reason === "rejected" && rejected.json.call.duration_sec === null,
+      "callee rejects ringing call",
+    );
+    const memberRejected = await callEvents(memberToken, memberSeq, 5000);
+    memberSeq = memberRejected.next_seq;
+    assert(
+      memberRejected.events.some((e) => e.type === "rejected" && e.call.id === created2.json.call.id),
+      "caller receives rejected event",
+    );
+    const records2 = await dmCallRecords(adminToken, memberId);
+    assert(
+      records2.length === 2 &&
+      records2[1].device_id === memberId &&
+      records2[1].text === "语音通话 · 对方已拒绝" && records2[1].duration_sec === null,
+      "reject writes one 未接通 call record",
+    );
+
+    // 取消记录
+    const created3 = await api("POST", "/api/calls", adminToken, { to_device_id: memberId, media: "audio" });
+    assert(created3.status === 201, "admin creates audio call for cancel");
+    const calleeCancel = await api("POST", `/api/calls/${created3.json.call.id}/cancel`, memberToken, {});
+    assert(calleeCancel.status === 403, "callee cancel rejected 403");
+    const cancelled = await api("POST", `/api/calls/${created3.json.call.id}/cancel`, adminToken, {});
+    assert(
+      cancelled.json.ok && cancelled.json.call.end_reason === "cancelled",
+      "caller cancels ringing call",
+    );
+    const memberCancelled = await callEvents(memberToken, memberSeq, 5000);
+    memberSeq = memberCancelled.next_seq;
+    assert(
+      memberCancelled.events.some((e) => e.type === "cancelled" && e.call.id === created3.json.call.id),
+      "callee receives cancelled event",
+    );
+    const records3 = await dmCallRecords(adminToken, memberId);
+    assert(
+      records3.length === 3 && records3[2].text === "语音通话 · 已取消",
+      "cancel writes one 已取消 call record",
+    );
+
+    // 响铃超时（CALL_RING_TIMEOUT_MS=1500）：长轮询等到 timeout 事件 + 未接记录
+    const created4 = await api("POST", "/api/calls", adminToken, { to_device_id: memberId, media: "video" });
+    assert(created4.status === 201, "admin creates video call for timeout");
+    // 先收到 incoming，长轮询会被唤醒；循环续拉直到 timeout 事件（约 1.5 秒）
+    let timeoutEv = null;
+    const timeoutDeadline = Date.now() + 8000;
+    while (!timeoutEv && Date.now() < timeoutDeadline) {
+      const batch = await callEvents(memberToken, memberSeq, 8000);
+      memberSeq = batch.next_seq;
+      timeoutEv = batch.events.find((e) => e.type === "timeout" && e.call.id === created4.json.call.id);
+    }
+    assert(
+      timeoutEv && timeoutEv.call.end_reason === "timeout" && timeoutEv.call.state === "ended",
+      "ringing call times out with timeout event to callee",
+    );
+    const adminTimeout = await callEvents(adminToken, adminSeq, 5000);
+    adminSeq = adminTimeout.next_seq;
+    assert(
+      adminTimeout.events.some((e) => e.type === "timeout" && e.call.id === created4.json.call.id) &&
+      adminTimeout.active_call === null,
+      "caller also receives timeout event",
+    );
+    const records4 = await dmCallRecords(adminToken, memberId);
+    assert(
+      records4.length === 4 && records4[3].text === "视频通话 · 未接来电" &&
+      records4[3].duration_sec === null,
+      "timeout writes one 未接来电 call record",
+    );
+
+    // 长轮询无事件等满返回空，next_seq 不回退
+    const pollStart = Date.now();
+    const emptyPoll = await callEvents(adminToken, adminSeq, 400);
+    assert(
+      emptyPoll.events.length === 0 && emptyPoll.next_seq === adminSeq &&
+      Date.now() - pollStart >= 300,
+      "long poll waits and returns empty with stable next_seq",
+    );
+
+    // gating：关掉 chat 服务后 /api/calls 403（先 401），恢复后可用
+    const saveNoChat = await api("POST", "/api/admin/action", adminToken, {
+      action: "install_service", confirmed: true,
+      selected: ALL_SERVICES.filter((k) => k !== "chat"),
+    });
+    assert(saveNoChat.json.ok === true, "admin disables chat service for call gating test");
+    const gatedCall = await api("GET", "/api/calls/config", adminToken);
+    assert(gatedCall.status === 403 && gatedCall.json.error === "service_disabled", "calls API gated with chat service");
+    const gatedCreate = await api("POST", "/api/calls", adminToken, { to_device_id: memberId, media: "audio" });
+    assert(gatedCreate.status === 403 && gatedCreate.json.error === "service_disabled", "create call gated with chat service");
+    const gatedNoAuth = await api("GET", "/api/calls/config", null);
+    assert(gatedNoAuth.status === 401, "calls API requires auth before gating");
+    const saveAllCalls = await api("POST", "/api/admin/action", adminToken, {
+      action: "install_service", confirmed: true, selected: ALL_SERVICES,
+    });
+    assert(saveAllCalls.json.ok === true, "admin re-enables all services after call gating test");
+    const cfgAfter = await api("GET", "/api/calls/config", adminToken);
+    assert(cfgAfter.json.ok === true, "calls API works again after re-enabling chat");
   }
 
   // 落盘失败回滚：state.json 变成目录让保存失败，接口 500 且内存变更回滚

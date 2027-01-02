@@ -4,6 +4,10 @@
     <uses-permission android:name="android.permission.INTERNET" />
     <!-- 按住说话录音（聊天语音 / 管家语音设提醒），运行时再向用户申请 -->
     <uses-permission android:name="android.permission.RECORD_AUDIO" />
+    <!-- 视频通话摄像头，运行时再向用户申请；无摄像头的设备也能装（语音通话可用） -->
+    <uses-permission android:name="android.permission.CAMERA" />
+    <uses-feature android:name="android.hardware.camera" android:required="false" />
+    <uses-feature android:name="android.hardware.microphone" android:required="false" />
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
     <!-- WorkManager 内置 RescheduleReceiver 靠此权限在开机后自动恢复周期任务；
          不需要 SCHEDULE_EXACT_ALARM/USE_EXACT_ALARM（周期任务非精确闹钟，最小间隔 15 分钟）。 -->

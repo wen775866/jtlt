@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from "react";
-import { ArrowLeft, Pause, Play } from "lucide-react";
+import { ArrowLeft, Pause, Phone, Play, Video } from "lucide-react";
 import {
   chatTime,
   chineseError,
@@ -203,7 +203,24 @@ export function ChatScreen({
   );
 }
 
-function ConversationHeader({ name, onBack }: { name: string; onBack: () => void }) {
+function ConversationHeader({
+  name,
+  onBack,
+  peerDeviceId = null,
+}: {
+  name: string;
+  onBack: () => void;
+  /** 私聊对方设备 ID；非空（且已绑定，Live 会话才传）时显示语音/视频通话按钮。 */
+  peerDeviceId?: number | null;
+}) {
+  const startCall = (media: "audio" | "video") => {
+    if (peerDeviceId === null || peerDeviceId <= 0) return;
+    window.dispatchEvent(
+      new CustomEvent("jtlt-start-call", {
+        detail: { peerDeviceId, peerName: name, media },
+      }),
+    );
+  };
   return (
     <>
       <div className="flex shrink-0 items-center px-1 py-1">
@@ -215,7 +232,29 @@ function ConversationHeader({ name, onBack }: { name: string; onBack: () => void
         >
           <ArrowLeft className="h-5 w-5" />
         </button>
-        <span className="ml-1 text-[18px] font-semibold text-m3-on-surface">{name}</span>
+        <span className="ml-1 min-w-0 flex-1 truncate text-[18px] font-semibold text-m3-on-surface">
+          {name}
+        </span>
+        {peerDeviceId !== null && peerDeviceId > 0 && (
+          <>
+            <button
+              type="button"
+              onClick={() => startCall("audio")}
+              aria-label="语音通话"
+              className="flex h-10 w-10 items-center justify-center rounded-full text-m3-primary hover:bg-m3-surface-variant"
+            >
+              <Phone className="h-5 w-5" />
+            </button>
+            <button
+              type="button"
+              onClick={() => startCall("video")}
+              aria-label="视频通话"
+              className="flex h-10 w-10 items-center justify-center rounded-full text-m3-primary hover:bg-m3-surface-variant"
+            >
+              <Video className="h-6 w-6" />
+            </button>
+          </>
+        )}
       </div>
       <div className="h-px bg-m3-outline-variant/60" />
     </>
@@ -504,7 +543,7 @@ function LiveConversationScreen({
 
   return (
     <div className="flex h-full flex-col">
-      <ConversationHeader name={target.name} onBack={onBack} />
+      <ConversationHeader name={target.name} onBack={onBack} peerDeviceId={target.peerDeviceId} />
       <input
         ref={imageInputRef}
         type="file"
@@ -541,16 +580,28 @@ function LiveConversationScreen({
           const mine =
             myDeviceId !== 0 ? msg.device_id === myDeviceId : myName !== "" && msg.sender === myName;
           const kind = msg.kind ?? "text";
-          const readText = mine ? readStatusText(msg) : null;
+          const readText = mine && kind !== "call" ? readStatusText(msg) : null;
           return (
             <div
               key={msg.id}
               className={`flex flex-col ${mine ? "items-end" : "items-start"}`}
             >
-              <span className="text-[12px] text-m3-on-surface-variant">
-                {`${msg.sender} ${chatTime(msg.created_at)}`.trim()}
-              </span>
-              {kind === "image" && msg.file_id ? (
+              {kind !== "call" && (
+                <span className="text-[12px] text-m3-on-surface-variant">
+                  {`${msg.sender} ${chatTime(msg.created_at)}`.trim()}
+                </span>
+              )}
+              {kind === "call" ? (
+                <div className="flex w-full flex-col items-center">
+                  <span className="flex items-center gap-1.5 rounded-full bg-m3-surface-variant px-3 py-1.5 text-[13px] text-m3-on-surface-variant">
+                    <Phone className="h-3.5 w-3.5 shrink-0" />
+                    {msg.text || "通话记录"}
+                  </span>
+                  <span className="mt-0.5 text-[11px] text-m3-on-surface-variant">
+                    {chatTime(msg.created_at)}
+                  </span>
+                </div>
+              ) : kind === "image" && msg.file_id ? (
                 <ChatImageBubble
                   fileId={msg.file_id}
                   fileName={msg.file_name ?? "图片"}
@@ -597,7 +648,7 @@ function LiveConversationScreen({
               )}
               <span className="mt-0.5 flex items-center gap-2 text-[11px] text-m3-on-surface-variant">
                 {readText && <span>{readText}</span>}
-                {kind !== "text" && (
+                {kind !== "text" && kind !== "call" && (
                   <button
                     type="button"
                     onClick={() => setPendingDelete(msg)}

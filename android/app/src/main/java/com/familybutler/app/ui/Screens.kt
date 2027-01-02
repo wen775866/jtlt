@@ -37,11 +37,13 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
+import androidx.compose.material.icons.filled.Call
 import androidx.compose.material.icons.filled.Image
 import androidx.compose.material.icons.filled.Keyboard
 import androidx.compose.material.icons.filled.Mic
 import androidx.compose.material.icons.filled.Pause
 import androidx.compose.material.icons.filled.PlayArrow
+import androidx.compose.material.icons.filled.Videocam
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.Card
@@ -318,7 +320,7 @@ private data class ChatMsg(
     val sender: String,
     val text: String,
     val createdAt: String,
-    val kind: String = "text", // text / image / voice
+    val kind: String = "text", // text / image / voice / call
     val fileId: Long? = null,
     val fileName: String = "",
     val durationSec: Int = 0
@@ -410,6 +412,7 @@ fun ChatScreen(
                                         when (o.optString("last_kind")) {
                                             "image" -> "[图片]"
                                             "voice" -> "[语音]"
+                                            "call" -> "[通话]"
                                             else -> lastMsg
                                         }
                                     },
@@ -555,7 +558,12 @@ fun ChatScreen(
 }
 
 @Composable
-private fun ConversationHeader(name: String, onBack: () -> Unit) {
+private fun ConversationHeader(
+    name: String,
+    onBack: () -> Unit,
+    onVoiceCall: (() -> Unit)? = null,
+    onVideoCall: (() -> Unit)? = null
+) {
     Row(
         Modifier
             .fillMaxWidth()
@@ -565,7 +573,23 @@ private fun ConversationHeader(name: String, onBack: () -> Unit) {
         IconButton(onClick = onBack) {
             Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "返回")
         }
-        Text(name, fontSize = 18.sp, fontWeight = FontWeight.SemiBold)
+        Text(
+            name,
+            fontSize = 18.sp,
+            fontWeight = FontWeight.SemiBold,
+            modifier = Modifier.weight(1f)
+        )
+        // 语音/视频通话入口（只有私聊传，群聊和演示会话不传）
+        if (onVoiceCall != null) {
+            IconButton(onClick = onVoiceCall) {
+                Icon(Icons.Filled.Call, contentDescription = "语音通话")
+            }
+        }
+        if (onVideoCall != null) {
+            IconButton(onClick = onVideoCall) {
+                Icon(Icons.Filled.Videocam, contentDescription = "视频通话")
+            }
+        }
     }
     HorizontalDivider()
 }
@@ -709,6 +733,8 @@ private fun LiveConversationScreen(
     var playingVoiceId by remember(target.key) { mutableStateOf<Long?>(null) }
     var loadingVoiceId by remember(target.key) { mutableStateOf<Long?>(null) }
     var previewBitmap by remember(target.key) { mutableStateOf<Bitmap?>(null) }
+    // 正在拨出的通话 media（audio/video），null 表示没在通话
+    var activeCallMedia by remember(target.key) { mutableStateOf<String?>(null) }
     val imageCache = remember(target.key) { mutableStateMapOf<Long, Bitmap>() }
     val main = remember { Handler(Looper.getMainLooper()) }
     val listState = rememberLazyListState()
@@ -949,8 +975,34 @@ private fun LiveConversationScreen(
         )
     }
 
+    // 通话覆盖层：盖住整个会话界面，关掉后回到聊天（消息轮询在后台继续）
+    val callMedia = activeCallMedia
+    val peerDeviceId = target.peerDeviceId
+    if (callMedia != null && peerDeviceId != null) {
+        CallWebViewScreen(
+            api = api,
+            mode = "outgoing",
+            peerId = peerDeviceId,
+            peerName = target.name,
+            media = callMedia,
+            callId = null,
+            onClose = { activeCallMedia = null }
+        )
+        return
+    }
+
     Column(modifier.fillMaxSize()) {
-        ConversationHeader(target.name, onBack)
+        ConversationHeader(
+            target.name,
+            onBack,
+            // 只有私聊（有对方设备 id）才给通话入口，家庭群没有
+            onVoiceCall = if (peerDeviceId != null && peerDeviceId > 0L) {
+                { activeCallMedia = "audio" }
+            } else null,
+            onVideoCall = if (peerDeviceId != null && peerDeviceId > 0L) {
+                { activeCallMedia = "video" }
+            } else null
+        )
         LazyColumn(
             state = listState,
             modifier = Modifier
@@ -1072,6 +1124,31 @@ private fun LiveConversationScreen(
                                         fontSize = 16.sp
                                     )
                                 }
+                                msg.kind == "call" -> Row(
+                                    Modifier
+                                        .widthIn(min = 110.dp, max = 260.dp)
+                                        .padding(horizontal = 12.dp, vertical = 10.dp),
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    Icon(
+                                        Icons.Filled.Call,
+                                        contentDescription = "通话记录"
+                                    )
+                                    Spacer(Modifier.width(6.dp))
+                                    Text(
+                                        // 后端 text 一般已写好结果（如「语音通话 01:23」
+                                        // 「未接来电」），有就原样显示；
+                                        // 没有才用时长拼一句
+                                        msg.text.ifBlank {
+                                            if (msg.durationSec > 0) {
+                                                val m = msg.durationSec / 60
+                                                val s = msg.durationSec % 60
+                                                "通话时长 %d:%02d".format(m, s)
+                                            } else "通话记录"
+                                        },
+                                        fontSize = 16.sp
+                                    )
+                                }
                                 else -> Text(
                                     msg.text.ifBlank {
                                         when (msg.kind) {
@@ -1084,7 +1161,8 @@ private fun LiveConversationScreen(
                                     modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp)
                                 )
                             }
-                            if (msg.kind != "text" && msg.text.isNotBlank()) {
+                            // call 的 text 已在上面的通话记录行里显示，不再重复一遍
+                            if (msg.kind != "text" && msg.kind != "call" && msg.text.isNotBlank()) {
                                 Text(
                                     msg.text,
                                     fontSize = 15.sp,
@@ -2100,7 +2178,7 @@ private fun PersonalSettingsCard(
                 }
             }
             Text(
-                "家庭 AI 管家 v0.4.1 · 数据保存在家里设备上。",
+                "家庭 AI 管家 v0.5.0 · 数据保存在家里设备上。",
                 fontSize = 12.sp,
                 color = MaterialTheme.colorScheme.onSurfaceVariant
             )

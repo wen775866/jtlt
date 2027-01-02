@@ -33,6 +33,14 @@ import type { AuthSnapshot } from "./backend/auth.ts";
 import { JsonStateFile } from "./backend/persist.ts";
 import type { PersistedState, SavedServiceConfig } from "./backend/persist.ts";
 import { detectSystem, recommendServices, SERVICES } from "./backend/systemInfo.ts";
+import {
+  CallError,
+  CallManager,
+  callConfigFromEnv,
+  callRecordText,
+} from "./backend/calls.ts";
+import type { CallMedia, CallSignalKind } from "./backend/calls.ts";
+import { CALL_PAGE_HTML } from "./backend/callPage.ts";
 import { AsrError, asrStatus, transcribeWav } from "./backend/asr.ts";
 import {
   callSmartDevice,
@@ -145,6 +153,33 @@ const chatStore = new ChatStore(savedState.chat as ChatSnapshot | undefined, sav
 const auditStore = new AuditStore(savedState.audit as AuditSnapshot | undefined, saveState);
 const nasStore = new NasStore(DATA_DIR, savedState.nas as NasSnapshot | undefined, saveState);
 nasStore.ensureDirs();
+
+// 语音/视频通话信令：状态只存内存（重启即结束，不进 state.json），
+// 结束时往双方私聊写一条 kind:"call" 记录；写记录落盘失败只记日志，
+// 不让信令接口崩（消息留在内存，下一次保存整份重试）。
+const callConfig = callConfigFromEnv();
+const callManager = new CallManager({
+  ringTimeoutMs: callConfig.ringTimeoutMs,
+  heartbeatTimeoutMs: callConfig.heartbeatTimeoutMs,
+  onEnded: (call) => {
+    try {
+      chatStore.send(
+        call.caller_device_id,
+        call.caller_name,
+        callRecordText(call),
+        call.callee_device_id,
+        {
+          kind: "call",
+          file_id: null,
+          file_name: null,
+          duration_sec: call.duration_sec,
+        },
+      );
+    } catch (err) {
+      console.error("[calls] 通话记录落盘失败（记录留在内存待下次保存）:", err);
+    }
+  },
+});
 
 /**
  * 已启用服务 = 管理员保存的方案；从未保存过则用推荐组合（全部已实现）。
@@ -453,6 +488,9 @@ function isRollbackExempt(req: Request): boolean {
     return true;
   }
   if (req.path === "/api/asr") return true;
+  // 通话信令状态只存内存、不改落盘状态（通话记录写入失败单独 catch 记日志），
+  // 长轮询与高频 ICE 信令都不走全量快照回滚
+  if (req.path === "/api/calls" || req.path.startsWith("/api/calls/")) return true;
   if (/^\/api\/(files|album|media)\/upload$/.test(req.path)) return true;
   if (req.path === "/api/chat/attachments") return true;
   if (/\/download$/.test(req.path) || /^\/api\/downloads\/\d+\/file$/.test(req.path)) {
@@ -562,6 +600,8 @@ app.use((err: unknown, _req: Request, res: Response, next: NextFunction) => {
 // 管理员保存方案/推荐/备份等配置接口不在此列，关掉服务也能重新打开。
 const SERVICE_ROUTE_PREFIXES: Array<[string, string]> = [
   ["/api/chat", "chat"],
+  // 通话信令随聊天服务走（/api/call.html 是静态页，不在此列，页内接口仍受 gating）
+  ["/api/calls", "chat"],
   ["/api/reminders", "ai_reminder"],
   ["/api/parse", "ai_reminder"],
   ["/api/asr", "ai_reminder"],
@@ -982,11 +1022,12 @@ app.get(
   }),
 );
 
-/** 会话列表摘要文案：图片/语音用占位符，正文不进摘要。 */
+/** 会话列表摘要文案：图片/语音用占位符，通话记录带 [通话] 前缀，正文不进摘要。 */
 function chatPreview(m: { sender: string; text: string; kind: string } | null): string | null {
   if (!m) return null;
   if (m.kind === "image") return `${m.sender}：[图片]`;
   if (m.kind === "voice") return `${m.sender}：[语音]`;
+  if (m.kind === "call") return `${m.sender}：[通话] ${m.text}`;
   return `${m.sender}：${m.text}`;
 }
 
@@ -1244,6 +1285,226 @@ app.delete(
     res.json({ ok: true, message: msg });
   }),
 );
+
+// ---- 语音/视频通话信令（WebRTC 点对点，后端只转发信令不转发媒体） ----
+// gating 归 chat 服务（见 SERVICE_ROUTE_PREFIXES，先 401 再 403）。
+
+function sendCallError(res: Response, err: CallError): void {
+  res.status(err.status).json({ ok: false, error: err.code, message: err.message });
+}
+
+app.get(
+  "/api/calls/config",
+  wrap((req, res) => {
+    const device = requireAuth(req, res);
+    if (!device) return;
+    res.json({
+      ok: true,
+      ice_servers: callConfig.ice_servers,
+      ring_timeout_sec: callConfig.ring_timeout_sec,
+    });
+  }),
+);
+
+app.post(
+  "/api/calls",
+  wrap((req, res) => {
+    const device = requireAuth(req, res);
+    if (!device) return;
+    const data = asBodyObj(req);
+    if (
+      typeof data.to_device_id !== "number" ||
+      !Number.isInteger(data.to_device_id) || data.to_device_id <= 0
+    ) {
+      res.status(400).json({
+        ok: false, error: "invalid_to_device_id", message: "请选择要呼叫的家人",
+      });
+      return;
+    }
+    if (data.to_device_id === device.id) {
+      res.status(400).json({
+        ok: false, error: "invalid_to_device_id", message: "不能呼叫自己",
+      });
+      return;
+    }
+    if (data.media !== "audio" && data.media !== "video") {
+      res.status(400).json({
+        ok: false, error: "invalid_media", message: "通话类型不对，只能是语音或视频",
+      });
+      return;
+    }
+    const peer = authStore.getDevice(data.to_device_id);
+    if (!peer || peer.revoked_at !== null) {
+      res.status(404).json({
+        ok: false, error: "peer_not_found", message: "对方不存在或已被移除",
+      });
+      return;
+    }
+    if (!allowRate("call_create", device.id, 20, 60_000)) {
+      rateLimited(res);
+      return;
+    }
+    try {
+      const call = callManager.create(
+        { id: device.id, name: device.user },
+        { id: peer.id, name: peer.user },
+        data.media as CallMedia,
+      );
+      res.status(201).json({ ok: true, call });
+    } catch (err) {
+      if (err instanceof CallError) {
+        sendCallError(res, err);
+        return;
+      }
+      throw err;
+    }
+  }),
+);
+
+// 事件长轮询：wait_ms 封顶 25 秒，无事件等满返回空；轮询即心跳
+app.get(
+  "/api/calls/events",
+  wrap(async (req, res) => {
+    const device = requireAuth(req, res);
+    if (!device) return;
+    let sinceSeq = 0;
+    let waitMs = 0;
+    if (req.query.since_seq !== undefined) {
+      const raw = String(req.query.since_seq);
+      if (!/^\d+$/.test(raw)) throw new BadRequest("invalid_since_seq");
+      sinceSeq = Number.parseInt(raw, 10);
+    }
+    if (req.query.wait_ms !== undefined) {
+      const raw = String(req.query.wait_ms);
+      if (!/^\d+$/.test(raw)) throw new BadRequest("invalid_wait_ms");
+      waitMs = Math.min(25_000, Number.parseInt(raw, 10));
+    }
+    const waiter = callManager.waitEvents(device.id, sinceSeq, waitMs);
+    res.on("close", () => {
+      if (!res.writableEnded) waiter.cancel();
+    });
+    const result = await waiter.promise;
+    if (res.destroyed || res.writableEnded) return;
+    res.json({ ok: true, ...result });
+  }),
+);
+
+const CALL_ACTIONS = new Set(["accept", "reject", "cancel", "hangup", "heartbeat"]);
+
+app.post(
+  "/api/calls/:id/:action",
+  wrap((req, res) => {
+    const device = requireAuth(req, res);
+    if (!device) return;
+    const callId = String(req.params.id);
+    const action = String(req.params.action);
+    if (action === "signal") {
+      const data = asBodyObj(req);
+      const kind = data.kind;
+      if (kind !== "offer" && kind !== "answer" && kind !== "ice") {
+        res.status(400).json({
+          ok: false, error: "invalid_signal_kind", message: "信令类型不对",
+        });
+        return;
+      }
+      const payload = validateCallSignalPayload(kind, data.payload);
+      if (!payload) {
+        res.status(400).json({
+          ok: false, error: "invalid_signal_payload", message: "信令内容不完整或过大",
+        });
+        return;
+      }
+      if (!allowRate("call_signal", device.id, 600, 60_000)) {
+        rateLimited(res);
+        return;
+      }
+      try {
+        callManager.signal(callId, device.id, kind as CallSignalKind, payload);
+        res.json({ ok: true });
+      } catch (err) {
+        if (err instanceof CallError) {
+          sendCallError(res, err);
+          return;
+        }
+        throw err;
+      }
+      return;
+    }
+    if (!CALL_ACTIONS.has(action)) {
+      res.status(404).json({ ok: false, error: "not_found" });
+      return;
+    }
+    try {
+      const call = action === "accept"
+        ? callManager.accept(callId, device.id)
+        : action === "reject"
+          ? callManager.reject(callId, device.id)
+          : action === "cancel"
+            ? callManager.cancel(callId, device.id)
+            : action === "hangup"
+              ? callManager.hangup(callId, device.id)
+              : callManager.heartbeat(callId, device.id);
+      res.json({ ok: true, call });
+    } catch (err) {
+      if (err instanceof CallError) {
+        sendCallError(res, err);
+        return;
+      }
+      throw err;
+    }
+  }),
+);
+
+/**
+ * 信令 payload 校验并只保留 WebRTC 需要的字段（防队列被塞大对象）：
+ * offer/answer 需 sdp 字符串 ≤64KB；ice 需 candidate 字符串 ≤4KB 或 null。
+ */
+function validateCallSignalPayload(
+  kind: CallSignalKind,
+  raw: unknown,
+): Record<string, unknown> | null {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
+  const payload = raw as Record<string, unknown>;
+  if (kind === "offer" || kind === "answer") {
+    if (typeof payload.sdp !== "string" || !payload.sdp || payload.sdp.length > 64 * 1024) {
+      return null;
+    }
+    return { type: kind, sdp: payload.sdp };
+  }
+  if (payload.candidate !== null &&
+      (typeof payload.candidate !== "string" || payload.candidate.length > 4 * 1024)) {
+    return null;
+  }
+  const clean: Record<string, unknown> = { candidate: payload.candidate };
+  if (payload.sdpMid !== undefined) {
+    if (payload.sdpMid !== null &&
+        (typeof payload.sdpMid !== "string" || payload.sdpMid.length > 256)) return null;
+    clean.sdpMid = payload.sdpMid;
+  }
+  if (payload.sdpMLineIndex !== undefined) {
+    if (payload.sdpMLineIndex !== null &&
+        (typeof payload.sdpMLineIndex !== "number" ||
+         !Number.isInteger(payload.sdpMLineIndex) || payload.sdpMLineIndex < 0)) return null;
+    clean.sdpMLineIndex = payload.sdpMLineIndex;
+  }
+  if (payload.usernameFragment !== undefined) {
+    if (payload.usernameFragment !== null &&
+        (typeof payload.usernameFragment !== "string" ||
+         payload.usernameFragment.length > 256)) return null;
+    clean.usernameFragment = payload.usernameFragment;
+  }
+  return clean;
+}
+
+// 独立通话页（静态 HTML，无家庭数据；页内 /api/calls* 接口仍需令牌 + chat gating）。
+// 网页 iframe 与 APK WebView 都加载这一页，参数见 backend/callPage.ts。
+app.get("/api/call.html", (_req, res) => {
+  res
+    .status(200)
+    .setHeader("Cache-Control", "no-store")
+    .type("text/html; charset=utf-8")
+    .send(CALL_PAGE_HTML);
+});
 
 app.post(
   "/api/parse",

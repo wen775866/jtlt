@@ -54,13 +54,17 @@ import androidx.work.WorkManager
 import com.familybutler.app.net.ButlerApi
 import java.util.concurrent.TimeUnit
 import com.familybutler.app.ui.ButlerScreen
+import com.familybutler.app.ui.CallUiState
+import com.familybutler.app.ui.CallWebViewScreen
 import com.familybutler.app.ui.ChatScreen
 import com.familybutler.app.ui.FamilyScreen
 import com.familybutler.app.ui.OpenChatTarget
 import com.familybutler.app.ui.ServicesScreen
 import com.familybutler.app.ui.SettingsScreen
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.suspendCancellableCoroutine
 import org.json.JSONObject
+import kotlin.coroutines.resume
 
 class MainActivity : ComponentActivity() {
     private val requestNotificationPerm = registerForActivityResult(
@@ -136,6 +140,47 @@ private fun postReminderNotification(context: Context, id: Int, title: String, b
     mgr.notify(id, note)
 }
 
+/** 一通正在响铃的来电（全局弹窗/接听覆盖层用） */
+private data class IncomingCall(
+    val id: String,
+    val callerDeviceId: Long,
+    val callerName: String,
+    val media: String // audio / video
+)
+
+// 通话事件 type/state 的兼容匹配：后端契约只给了字段没枚举取值，
+// 这里把常见命名都认下，type 和 state 任一命中即算。
+private val CALL_TERMINAL_WORDS = setOf(
+    "ended", "call_ended", "cancelled", "canceled", "call_cancelled",
+    "call_canceled", "rejected", "call_rejected", "timeout", "timed_out",
+    "missed", "call_missed", "hangup", "hung_up", "finished", "completed",
+    "declined", "busy"
+)
+private val CALL_INCOMING_TYPES = setOf(
+    "incoming", "call_incoming", "incoming_call", "ringing", "created",
+    "call_created", "invite", "invited", "ring"
+)
+private val CALL_RINGING_STATES = setOf(
+    "ringing", "incoming", "calling", "pending", "waiting", "invited"
+)
+private val CALL_ACTIVE_STATES = setOf(
+    "active", "connected", "in_call", "ongoing", "accepted", "answered"
+)
+
+private fun isTerminalCall(type: String, state: String): Boolean =
+    type in CALL_TERMINAL_WORDS || state in CALL_TERMINAL_WORDS
+
+private fun isIncomingCallEvent(type: String, state: String): Boolean =
+    type in CALL_INCOMING_TYPES || state in CALL_RINGING_STATES
+
+private fun callNotificationId(callId: String): Int =
+    900_000 + (callId.hashCode() and 0xFFFF)
+
+private fun cancelCallNotification(context: Context, callId: String) {
+    val mgr = context.getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager
+    mgr?.cancel(callNotificationId(callId))
+}
+
 private fun scaleTypography(base: Typography, factor: Float): Typography {
     fun TextUnit.s(): TextUnit = if (isSpecified) this * factor else this
     return base.copy(
@@ -170,6 +215,9 @@ fun FamilyButlerApp() {
     var pendingChatTarget by remember { mutableStateOf<OpenChatTarget?>(null) }
     var dueQueue by remember { mutableStateOf<List<JSONObject>>(emptyList()) }
     val notifiedKeys = remember { mutableSetOf<String>() }
+    // 正在响铃的来电（弹窗）与已接听的来电（通话覆盖层）
+    var incomingCall by remember { mutableStateOf<IncomingCall?>(null) }
+    var activeIncomingCall by remember { mutableStateOf<IncomingCall?>(null) }
 
     // 到时提醒轮询 + 系统通知 + 应用内弹窗
     LaunchedEffect(bindingVersion) {
@@ -205,6 +253,172 @@ fun FamilyButlerApp() {
                 dueQueue = emptyList()
             }
             delay(25_000)
+        }
+    }
+
+    // 全局来电长轮询：已绑定就一直挂着（wait 20 秒），失败退避重试。
+    // 原生与通话页（WebView）是双消费者：各自维护 since_seq 游标，
+    // 服务端按游标回放、互不消费，所以这里推进 seq 不会吞掉通话页的事件，
+    // 通话页推进也不会让原生漏掉来电。通话中本轮询继续跑，
+    // 新来电靠 CallUiState 判断忙线自动拒接。
+    LaunchedEffect(bindingVersion) {
+        var sinceSeq = 0L
+        var failureStreak = 0
+        val seenCallIds = mutableSetOf<String>()
+        // active_call 曾经确认过这通响铃来电的 id；之后 active_call 变 null
+        // 才据此自动关弹窗（若后端 active_call 只表示已接通的通话，
+        // 它永远不会等于响铃 id，关弹窗就只靠终局事件，不会误关）
+        var confirmedRingingId: String? = null
+
+        fun offerIncoming(api: ButlerApi, incoming: IncomingCall) {
+            if (CallUiState.isOpen || activeIncomingCall != null || incomingCall != null) {
+                // 正在通话（或已有来电在响）：自动拒接，不弹窗打断
+                api.rejectCall(incoming.id) { _, _ -> }
+            } else {
+                incomingCall = incoming
+                val label = if (incoming.media == "video") "视频通话" else "语音通话"
+                postReminderNotification(
+                    context,
+                    callNotificationId(incoming.id),
+                    if (incoming.media == "video") "视频来电" else "语音来电",
+                    "${incoming.callerName} 邀请你$label"
+                )
+            }
+        }
+
+        while (true) {
+            val api = ButlerApi(
+                prefs.getString("base_url", "") ?: "",
+                prefs.getString("token", "") ?: ""
+            )
+            if (!api.isBound) {
+                incomingCall = null
+                delay(5_000)
+                continue
+            }
+            val myDeviceId = prefs.getLong("device_id", 0L)
+            val (json, err) = suspendCancellableCoroutine<Pair<JSONObject?, String?>> { cont ->
+                api.callEvents(sinceSeq, 20_000) { j, e ->
+                    if (cont.isActive) cont.resume(j to e)
+                }
+            }
+            if (err != null || json == null || json.optBoolean("ok") != true) {
+                failureStreak++
+                delay(minOf(15_000L, 3_000L * failureStreak))
+                continue
+            }
+            failureStreak = 0
+            // 以服务端 next_seq 为准：后端重启后 seq 归零，游标要跟着回退，
+            // 否则 since_seq 永远大于现有最大 seq、每轮都回放全部旧事件
+            if (json.has("next_seq")) {
+                sinceSeq = json.optLong("next_seq", sinceSeq).coerceAtLeast(0L)
+            }
+
+            val events = json.optJSONArray("events")
+            val batch = mutableListOf<Pair<String, JSONObject>>()
+            if (events != null) {
+                for (i in 0 until events.length()) {
+                    val event = events.optJSONObject(i) ?: continue
+                    val call = event.optJSONObject("call") ?: continue
+                    val seq = event.optLong("seq")
+                    if (seq > sinceSeq) sinceSeq = seq
+                    batch.add(event.optString("type").lowercase() to call)
+                }
+            }
+            // 同一批里已经结束的通话（旧事件回放）不要先弹窗再关
+            val terminalIds = batch
+                .filter { (type, call) ->
+                    isTerminalCall(type, call.optString("state").lowercase())
+                }
+                .map { it.second.optString("id") }
+                .toSet()
+
+            for ((type, call) in batch) {
+                val id = call.optString("id")
+                if (id.isBlank() || id == "null") continue
+                val state = call.optString("state").lowercase()
+                if (isTerminalCall(type, state)) {
+                    // 对方取消/超时/挂断：自动关掉响铃弹窗
+                    seenCallIds.add(id)
+                    if (incomingCall?.id == id) {
+                        incomingCall = null
+                        cancelCallNotification(context, id)
+                    }
+                    if (confirmedRingingId == id) confirmedRingingId = null
+                    continue
+                }
+                if (state in CALL_ACTIVE_STATES) {
+                    // 已接通（多半是本机通话页在处理）：不弹窗，
+                    // 若还挂着它的响铃弹窗说明已在别处接听，关掉
+                    seenCallIds.add(id)
+                    if (incomingCall?.id == id) {
+                        incomingCall = null
+                        cancelCallNotification(context, id)
+                    }
+                    continue
+                }
+                if (!isIncomingCallEvent(type, state)) continue
+                val callerId = if (call.isNull("caller_device_id")) 0L
+                    else call.optLong("caller_device_id")
+                if (myDeviceId != 0L && callerId == myDeviceId) continue // 我拨出的
+                if (id in terminalIds) {
+                    seenCallIds.add(id)
+                    continue
+                }
+                if (!seenCallIds.add(id)) continue // 同一通来电只弹窗一次
+                offerIncoming(
+                    api,
+                    IncomingCall(
+                        id = id,
+                        callerDeviceId = callerId,
+                        callerName = call.optString("caller_name").ifBlank { "家人" },
+                        media = if (call.optString("media") == "video") "video" else "audio"
+                    )
+                )
+            }
+
+            // active_call 对账：补漏响铃来电 + 确认后消失自动关弹窗
+            if (json.has("active_call")) {
+                val active = json.optJSONObject("active_call")
+                if (active == null) {
+                    val ringing = incomingCall
+                    if (ringing != null && confirmedRingingId == ringing.id) {
+                        incomingCall = null
+                        confirmedRingingId = null
+                        cancelCallNotification(context, ringing.id)
+                    }
+                } else {
+                    val activeId = active.optString("id")
+                    val activeState = active.optString("state").lowercase()
+                    if (activeId.isNotBlank() && incomingCall?.id == activeId) {
+                        confirmedRingingId = activeId
+                    } else if (activeId.isNotBlank() && activeId !in seenCallIds &&
+                        activeId !in terminalIds &&
+                        activeState in CALL_RINGING_STATES &&
+                        !isTerminalCall("", activeState)
+                    ) {
+                        val callerId = if (active.isNull("caller_device_id")) 0L
+                            else active.optLong("caller_device_id")
+                        if (myDeviceId == 0L || callerId != myDeviceId) {
+                            seenCallIds.add(activeId)
+                            confirmedRingingId = activeId
+                            offerIncoming(
+                                api,
+                                IncomingCall(
+                                    id = activeId,
+                                    callerDeviceId = callerId,
+                                    callerName = active.optString("caller_name")
+                                        .ifBlank { "家人" },
+                                    media = if (active.optString("media") == "video")
+                                        "video" else "audio"
+                                )
+                            )
+                        }
+                    }
+                }
+            }
+            // 服务端若没真的长等，避免空转打满请求
+            delay(300)
         }
     }
 
@@ -292,6 +506,40 @@ fun FamilyButlerApp() {
             )
         }
 
+        // 来电弹窗：接听开 incoming 通话覆盖层，拒接调后端 reject；
+        // 点弹窗外/按返回也算拒接（不能让来电一直响着没人处理）
+        incomingCall?.let { call ->
+            fun rejectIncoming() {
+                incomingCall = null
+                cancelCallNotification(context, call.id)
+                ButlerApi(
+                    prefs.getString("base_url", "") ?: "",
+                    prefs.getString("token", "") ?: ""
+                ).rejectCall(call.id) { _, _ -> }
+            }
+            AlertDialog(
+                onDismissRequest = { rejectIncoming() },
+                title = { Text(if (call.media == "video") "视频来电" else "语音来电") },
+                text = {
+                    Text(
+                        "${call.callerName} 邀请你" +
+                            (if (call.media == "video") "视频通话" else "语音通话") +
+                            "，接听吗？"
+                    )
+                },
+                confirmButton = {
+                    TextButton(onClick = {
+                        incomingCall = null
+                        cancelCallNotification(context, call.id)
+                        activeIncomingCall = call
+                    }) { Text("接听") }
+                },
+                dismissButton = {
+                    TextButton(onClick = { rejectIncoming() }) { Text("拒接") }
+                }
+            )
+        }
+
         Scaffold(
             bottomBar = {
                 NavigationBar {
@@ -334,6 +582,22 @@ fun FamilyButlerApp() {
                     onBindingChanged = { bindingVersion++ }
                 )
             }
+        }
+
+        // 已接听来电的通话覆盖层（盖住底部导航，关掉后回到原界面）
+        activeIncomingCall?.let { call ->
+            CallWebViewScreen(
+                api = ButlerApi(
+                    prefs.getString("base_url", "") ?: "",
+                    prefs.getString("token", "") ?: ""
+                ),
+                mode = "incoming",
+                peerId = call.callerDeviceId.takeIf { it > 0L },
+                peerName = call.callerName,
+                media = call.media,
+                callId = call.id,
+                onClose = { activeIncomingCall = null }
+            )
         }
     }
 }

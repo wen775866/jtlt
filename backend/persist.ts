@@ -182,7 +182,7 @@ export function validatePersistedState(value: unknown): PersistedState {
         !isIdOrNullOrUndef(msg.to_device_id) ||
         !isStr(msg.sender) ||
         !isStr(msg.text) ||
-        !(msg.kind === undefined || msg.kind === "text" || msg.kind === "image" || msg.kind === "voice") ||
+        !(msg.kind === undefined || msg.kind === "text" || msg.kind === "image" || msg.kind === "voice" || msg.kind === "call") ||
         !isIdOrNullOrUndef(msg.file_id) ||
         !(msg.file_name === undefined || isStrOrNull(msg.file_name)) ||
         !(msg.duration_sec === undefined || msg.duration_sec === null || isNonNegNumber(msg.duration_sec)) ||

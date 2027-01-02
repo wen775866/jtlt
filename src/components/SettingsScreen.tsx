@@ -278,7 +278,7 @@ function PersonalSettingsCard({
       )}
 
       <div className="text-[12px] text-m3-on-surface-variant">
-        家庭 AI 管家 v0.4.1 · 所有提醒和聊天仅保存在家里设备上，不经第三方平台。
+        家庭 AI 管家 v0.5.0 · 所有提醒和聊天仅保存在家里设备上，不经第三方平台。
       </div>
 
       {notice && <p className="text-[13px] text-m3-on-surface-variant">{notice}</p>}
@@ -1166,7 +1166,7 @@ function UpdateCheckCard() {
     <div className="space-y-2.5 rounded-xl border border-m3-outline-variant/40 bg-m3-surface-container-low p-4 shadow-sm">
       <div className="text-[18px] font-semibold text-m3-on-surface">版本与更新</div>
       <p className="text-[13px] text-m3-on-surface-variant">
-        网页前端 v0.4.1。点下面按钮查看小主机后端版本和是否有新版。
+        网页前端 v0.5.0。点下面按钮查看小主机后端版本和是否有新版。
       </p>
       <button
         type="button"

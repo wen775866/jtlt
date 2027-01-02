@@ -6,6 +6,7 @@ import { FamilyScreen } from "./components/FamilyScreen";
 import { ButlerScreen } from "./components/ButlerScreen";
 import { SettingsScreen } from "./components/SettingsScreen";
 import { ServicesScreen } from "./components/ServicesScreen";
+import { CallOverlay } from "./components/CallOverlay";
 
 const TABS = [
   { id: 0, label: "聊天", icon: MessageSquare },
@@ -231,6 +232,8 @@ export function App() {
             );
           })}
         </nav>
+
+        <CallOverlay bindingVersion={bindingVersion} />
       </div>
     </div>
   );

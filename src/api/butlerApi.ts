@@ -71,12 +71,54 @@ export interface ChatMessageRow {
   to_device_id?: number | null;
   sender: string;
   text: string;
-  /** 缺失时按 text 处理（旧数据）。 */
-  kind?: "text" | "image" | "voice";
+  /** 缺失时按 text 处理（旧数据）。call = 通话记录，text 为中文记录文案。 */
+  kind?: "text" | "image" | "voice" | "call";
   file_id?: number | null;
   file_name?: string | null;
   duration_sec?: number | null;
   created_at: string;
+}
+
+export type CallMedia = "audio" | "video";
+export type CallState = "ringing" | "active" | "ended";
+export type CallEventType =
+  | "incoming"
+  | "accepted"
+  | "rejected"
+  | "cancelled"
+  | "ended"
+  | "timeout"
+  | "signal";
+export type CallSignalKind = "offer" | "answer" | "ice";
+export type CallAction = "accept" | "reject" | "cancel" | "hangup" | "heartbeat";
+
+export interface CallRow {
+  id: number;
+  caller_device_id: number;
+  caller_name: string;
+  callee_device_id: number;
+  callee_name: string;
+  media: CallMedia;
+  state: CallState;
+  created_at: string;
+  answered_at?: string | null;
+  ended_at?: string | null;
+  end_reason?: string | null;
+  duration_sec?: number | null;
+}
+
+export interface CallSignal {
+  kind: CallSignalKind;
+  /** offer/answer 为 RTCSessionDescriptionInit，ice 为 RTCIceCandidateInit。 */
+  payload: unknown;
+}
+
+export interface CallEvent {
+  seq: number;
+  type: CallEventType;
+  call: CallRow;
+  from_device_id: number;
+  signal?: CallSignal;
 }
 
 export interface BackupMetaRow {
@@ -292,6 +334,7 @@ async function rawRequest<T>(
   path: string,
   body?: Record<string, unknown> | null,
   extraHeaders?: Record<string, string>,
+  timeoutMs?: number,
 ): Promise<ApiResult<T>> {
   if (!isAllowedBaseUrl(baseUrl)) {
     return { data: null, error: "insecure_public_http" };
@@ -307,8 +350,8 @@ async function rawRequest<T>(
       headers,
       body: body !== undefined && body !== null ? JSON.stringify(body) : undefined,
       redirect: "manual",
-      // 后端半死时不能无限转圈：12 秒超时明确报错
-      signal: AbortSignal.timeout(12_000),
+      // 后端半死时不能无限转圈：默认 12 秒超时明确报错；长轮询可传更长
+      signal: AbortSignal.timeout(timeoutMs ?? 12_000),
     });
     if (resp.type === "opaqueredirect" || resp.status === 0) {
       return { data: null, error: "redirect_blocked" };
@@ -344,9 +387,10 @@ export class ButlerApi {
     path: string,
     body?: Record<string, unknown> | null,
     extraHeaders?: Record<string, string>,
+    timeoutMs?: number,
   ) {
     if (!this.isBound) return Promise.resolve<ApiResult<T>>({ data: null, error: "not_bound" });
-    return rawRequest<T>(this.baseUrl, this.token, method, path, body, extraHeaders);
+    return rawRequest<T>(this.baseUrl, this.token, method, path, body, extraHeaders, timeoutMs);
   }
 
   health() {
@@ -658,6 +702,44 @@ export class ButlerApi {
     return this.req("DELETE", `/api/chat/messages/${id}`);
   }
 
+  // ---------- 语音/视频通话（WebRTC 信令经后端转发） ----------
+
+  /** 发起通话；对方或自己忙线时后端返回 409 call_busy。 */
+  createCall(toDeviceId: number, media: CallMedia) {
+    return this.req<{ call?: CallRow }>("POST", "/api/calls", {
+      to_device_id: toDeviceId,
+      media,
+    });
+  }
+
+  /** 长轮询通话事件（后端封顶 25 秒）；fetch 超时给 wait + 5 秒余量。 */
+  callEvents(sinceSeq: number, waitMs: number) {
+    const params = new URLSearchParams({
+      since_seq: String(Math.max(0, sinceSeq)),
+      wait_ms: String(Math.max(0, waitMs)),
+    });
+    return this.req<{
+      events?: CallEvent[];
+      next_seq?: number;
+      active_call?: CallRow | null;
+    }>("GET", `/api/calls/events?${params.toString()}`, null, undefined, waitMs + 5_000);
+  }
+
+  callConfig() {
+    return this.req<{ ice_servers?: RTCIceServer[]; ring_timeout_sec?: number }>(
+      "GET",
+      "/api/calls/config",
+    );
+  }
+
+  callAction(id: number, action: CallAction) {
+    return this.req<{ call?: CallRow }>("POST", `/api/calls/${id}/${action}`, {});
+  }
+
+  callSignal(id: number, kind: CallSignalKind, payload: unknown) {
+    return this.req<{ call?: CallRow }>("POST", `/api/calls/${id}/signal`, { kind, payload });
+  }
+
   createPairingCode() {
     return this.req<{ code?: string; active_count?: number }>("POST", "/api/pairing-code", {});
   }
@@ -959,6 +1041,11 @@ const ERROR_CODE_TEXT: Record<string, string> = {
   over_budget: "所选服务超出安全内存预算",
   too_many_downloads: "同时进行的下载已达上限，请等完成后再试",
   invalid_backup_format: "备份文件损坏或格式不合法，已拒绝恢复，现有数据未受影响",
+  call_busy: "对方正在通话中（忙线），稍后再打",
+  call_not_found: "这通电话已不存在，可能已结束",
+  invalid_call_state: "通话状态已变化，这一步做不了了",
+  peer_not_found: "对方设备不存在，可能已被移除",
+  invalid_media: "通话类型不对，只能是语音或视频",
   empty_address: "请先填写小主机地址",
   invalid_response: "小主机返回了无法识别的内容，请确认后端版本",
 };

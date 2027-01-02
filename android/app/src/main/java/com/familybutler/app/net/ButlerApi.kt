@@ -325,6 +325,137 @@ class ButlerApi(
         onResult: (Boolean, String?) -> Unit
     ) = nasDownloadToFile("/api/chat/attachments/$fileId/download", dest, onResult)
 
+    // ---------- 语音/视频通话 ----------
+
+    /**
+     * 通话事件长轮询：GET /api/calls/events?since_seq=&wait_ms=
+     * 返回 {events:[{seq,type,call:{id,caller_device_id,caller_name,media,state}}],
+     *       next_seq, active_call}。
+     * 原生来电监听与通话页（WebView）各用自己的 since_seq 游标独立轮询，
+     * 服务端按游标回放、互不消费，所以两边推进 seq 不会互相吞事件。
+     * 读超时必须大于 wait_ms，否则长轮询还没返回就被本地掐断。
+     */
+    fun callEvents(sinceSeq: Long, waitMs: Int,
+                   onResult: (JSONObject?, String?) -> Unit) {
+        val wait = waitMs.coerceIn(0, 60_000)
+        request(
+            "GET", "/api/calls/events?since_seq=$sinceSeq&wait_ms=$wait", null,
+            onResult, readTimeoutMs = wait + 15_000
+        )
+    }
+
+    /** 拒接来电（忙线自动拒接也走这里） */
+    fun rejectCall(callId: String, onResult: (JSONObject?, String?) -> Unit) =
+        request(
+            "POST",
+            "/api/calls/${URLEncoder.encode(callId, "UTF-8")}/reject",
+            JSONObject(), onResult
+        )
+
+    /**
+     * 拉取独立通话页 HTML（GET /api/call.html，带令牌）。
+     * 通话页不直接加载小主机地址：原生拿到 HTML 后以 http://localhost/
+     * 为 base URL 注入 WebView（localhost 是安全上下文，getUserMedia 可用；
+     * 局域网 http 地址不是安全上下文，浏览器会拒绝摄像头/麦克风）。
+     * 页面里的 /api/calls* 相对请求由 proxyCallApiSync 代发并注入令牌。
+     */
+    fun fetchCallPage(onResult: (String?, String?) -> Unit) {
+        if (!isBound) { onResult(null, "not_bound"); return }
+        if (!isAllowedBaseUrl(baseUrl)) { onResult(null, "insecure_public_http"); return }
+        Thread {
+            var conn: HttpURLConnection? = null
+            try {
+                conn = (URL("$baseUrl/api/call.html").openConnection() as HttpURLConnection).apply {
+                    requestMethod = "GET"
+                    instanceFollowRedirects = false
+                    connectTimeout = 4000
+                    readTimeout = 15000
+                    setRequestProperty("Authorization", "Bearer $token")
+                }
+                val code = conn.responseCode
+                if (code !in 200..299) {
+                    onResult(null, "http_$code")
+                    return@Thread
+                }
+                val out = java.io.ByteArrayOutputStream()
+                conn.inputStream.use { ins ->
+                    val buf = ByteArray(64 * 1024)
+                    while (true) {
+                        val n = ins.read(buf)
+                        if (n <= 0) break
+                        if (out.size() + n > CALL_PAGE_MAX_BYTES) {
+                            onResult(null, "too_large")
+                            return@Thread
+                        }
+                        out.write(buf, 0, n)
+                    }
+                }
+                onResult(out.toString(Charsets.UTF_8.name()), null)
+            } catch (e: Exception) {
+                onResult(null, e.message ?: "network_error")
+            } finally {
+                conn?.disconnect()
+            }
+        }.start()
+    }
+
+    /**
+     * 同步转发通话页的 /api/calls* 请求到小主机并注入 Authorization。
+     * 只允许 /api/calls 开头的路径（通话页跑在 localhost 源下，
+     * 不能借这个代理摸到后端其他接口，更不能把令牌带去外部地址）。
+     * 在 WebView 拦截线程 / JS 桥后台线程同步调用，不要在主线程调用。
+     * 返回 (HTTP 状态码, 响应体文本)；失败也回 JSON 形态的错误体，
+     * 让页面 JS 能按 {ok:false,error:...} 统一处理。
+     */
+    fun proxyCallApiSync(pathWithQuery: String, method: String,
+                         bodyJson: String?): Pair<Int, String> {
+        fun fail(code: Int, error: String): Pair<Int, String> =
+            code to JSONObject().put("ok", false).put("error", error).toString()
+        val path = pathWithQuery.substringBefore('?')
+        val isCallPath = path == "/api/calls" || path.startsWith("/api/calls/")
+        if (!isCallPath || path.contains("..") || path.contains('\\') ||
+            pathWithQuery.any { it.code < 0x20 }
+        ) return fail(403, "forbidden")
+        val verb = method.uppercase()
+        if (verb !in setOf("GET", "POST", "PUT", "PATCH", "DELETE")) {
+            return fail(405, "method_not_allowed")
+        }
+        if (!isBound) return fail(401, "unauthorized")
+        if (!isAllowedBaseUrl(baseUrl)) return fail(403, "insecure_public_http")
+        // 长轮询（events?wait_ms=）读超时要盖过等待时长，其余信令 15 秒足够
+        val waitMs = Regex("[?&]wait_ms=(\\d+)").find(pathWithQuery)
+            ?.groupValues?.get(1)?.toIntOrNull() ?: 0
+        var conn: HttpURLConnection? = null
+        return try {
+            conn = (URL(baseUrl + pathWithQuery).openConnection() as HttpURLConnection).apply {
+                requestMethod = verb
+                instanceFollowRedirects = false
+                connectTimeout = 4000
+                readTimeout = waitMs.coerceIn(0, 60_000) + 15_000
+                setRequestProperty("Authorization", "Bearer $token")
+                // 无 body 的 POST/PUT/PATCH（挂断、接听等）补 {}，
+                // 后端 JSON 解析不至于因为空 body 报错
+                val effectiveBody = bodyJson
+                    ?: if (verb in setOf("POST", "PUT", "PATCH")) "{}" else null
+                if (effectiveBody != null && verb != "GET") {
+                    doOutput = true
+                    setRequestProperty("Content-Type", "application/json; charset=utf-8")
+                    OutputStreamWriter(outputStream, "UTF-8").use { it.write(effectiveBody) }
+                }
+            }
+            val code = conn.responseCode
+            val stream = if (code in 200..299) conn.inputStream else conn.errorStream
+            val text = stream?.bufferedReader(Charsets.UTF_8)?.use { it.readText() } ?: ""
+            code to text.ifBlank {
+                JSONObject().put("ok", code in 200..299).toString()
+            }
+        } catch (e: Exception) {
+            fail(502, "network_error")
+        } finally {
+            conn?.disconnect()
+        }
+    }
+
     // ---------- 语音识别（ASR） ----------
 
     fun asrStatus(onResult: (JSONObject?, String?) -> Unit) =
@@ -592,6 +723,8 @@ class ButlerApi(
 
     companion object {
         const val CHAT_ATTACHMENT_MAX_BYTES = 10L * 1024 * 1024
+        /** 通话页 HTML 上限（防异常响应把内存吃满） */
+        const val CALL_PAGE_MAX_BYTES = 2L * 1024 * 1024
 
         /**
          * 把后端 error code / 传输层 err 映射成中文提示，界面不要裸显英文 code。
@@ -627,6 +760,17 @@ class ButlerApi(
                 "asr_not_ready", "asr_unavailable", "asr_disabled" ->
                     "语音识别还没准备好（小主机需先装好识别模型），先用文字输入"
                 "asr_failed" -> "语音识别失败，再按住说一次"
+                "call_busy", "callee_busy", "peer_busy", "already_in_call" ->
+                    "对方正在通话中，稍后再打"
+                "caller_busy" -> "你已经在通话中了"
+                "call_not_found" -> "这通电话已经不存在了"
+                "call_ended", "call_cancelled", "call_canceled" -> "通话已结束"
+                "call_rejected" -> "对方拒接了"
+                "call_timeout", "call_missed" -> "对方没接听"
+                "peer_offline", "callee_offline" -> "对方不在线，打不通"
+                "invalid_call_state" -> "通话状态已变化，请重新拨打"
+                "not_in_call" -> "当前不在通话中"
+                "method_not_allowed" -> "操作不被支持"
                 else -> when {
                     code.startsWith("http_503") -> "小主机服务暂时不可用，请稍后再试"
                     code.startsWith("http_") -> "小主机返回异常，请稍后再试"
