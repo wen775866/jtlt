@@ -2,7 +2,13 @@ package com.familybutler.app.ui
 
 import android.Manifest
 import android.app.Activity
+import android.content.Context
 import android.content.pm.PackageManager
+import android.media.AudioAttributes
+import android.media.AudioDeviceInfo
+import android.media.AudioFocusRequest
+import android.media.AudioManager
+import android.os.Build
 import android.os.Handler
 import android.os.Looper
 import android.view.ViewGroup
@@ -18,16 +24,36 @@ import android.webkit.WebViewClient
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.animation.core.FastOutSlowInEasing
+import androidx.compose.animation.core.RepeatMode
+import androidx.compose.animation.core.animateFloat
+import androidx.compose.animation.core.infiniteRepeatable
+import androidx.compose.animation.core.rememberInfiniteTransition
+import androidx.compose.animation.core.tween
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.statusBarsPadding
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.Call
+import androidx.compose.material.icons.filled.CallEnd
+import androidx.compose.material.icons.filled.Videocam
 import androidx.compose.material3.Button
 import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
@@ -43,8 +69,13 @@ import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Brush
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
@@ -74,16 +105,28 @@ object CallUiState {
  */
 private class CallBridge(
     private val api: ButlerApi,
-    private val onCloseRequest: () -> Unit
+    private val onCloseRequest: () -> Unit,
+    private val onSpeakerToggle: (Boolean) -> Unit
 ) {
     @Volatile var webView: WebView? = null
     @Volatile var disposed: Boolean = false
+    @Volatile var speakerOn: Boolean = true
     private val main = Handler(Looper.getMainLooper())
 
     @JavascriptInterface
     fun close() {
         main.post { if (!disposed) onCloseRequest() }
     }
+
+    @JavascriptInterface
+    fun setSpeaker(enabled: Boolean): Boolean {
+        speakerOn = enabled
+        main.post { if (!disposed) onSpeakerToggle(enabled) }
+        return true
+    }
+
+    @JavascriptInterface
+    fun isSpeaker(): Boolean = speakerOn
 
     @JavascriptInterface
     fun proxyAsync(id: String, method: String, path: String, body: String?) {
@@ -298,7 +341,43 @@ fun CallWebViewScreen(
             currentOnClose()
         }
     }
-    val bridge = remember(api) { CallBridge(api) { closeOnce() } }
+    val audioManager = remember(context) {
+        context.applicationContext.getSystemService(Context.AUDIO_SERVICE) as? AudioManager
+    }
+    fun applySpeaker(enabled: Boolean) {
+        val am = audioManager ?: return
+        try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                if (enabled) {
+                    val speaker = am.availableCommunicationDevices.firstOrNull {
+                        it.type == AudioDeviceInfo.TYPE_BUILTIN_SPEAKER
+                    }
+                    if (speaker != null) {
+                        am.setCommunicationDevice(speaker)
+                    } else {
+                        @Suppress("DEPRECATION")
+                        am.isSpeakerphoneOn = true
+                    }
+                } else {
+                    am.clearCommunicationDevice()
+                    @Suppress("DEPRECATION")
+                    am.isSpeakerphoneOn = false
+                }
+            } else {
+                @Suppress("DEPRECATION")
+                am.isSpeakerphoneOn = enabled
+            }
+        } catch (_: Exception) {
+            // 个别定制 ROM 限制路由切换时不崩通话
+        }
+    }
+    val bridge = remember(api) {
+        CallBridge(
+            api = api,
+            onCloseRequest = { closeOnce() },
+            onSpeakerToggle = { on -> applySpeaker(on) }
+        )
+    }
     val webViewState = remember { mutableStateOf<WebView?>(null) }
 
     val permissionLauncher = rememberLauncherForActivityResult(
@@ -335,11 +414,55 @@ fun CallWebViewScreen(
 
     DisposableEffect(Unit) {
         CallUiState.isOpen = true
-        val window = (context as? Activity)?.window
+        val activity = context as? Activity
+        val window = activity?.window
         window?.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+
+        // 切到通话音频模式并默认开免提，同时让实体音量键调节通话音量
+        val prevMode = audioManager?.mode
+        @Suppress("DEPRECATION")
+        val prevSpeaker = audioManager?.isSpeakerphoneOn
+        val prevVolumeStream = activity?.volumeControlStream
+        val focusRequest = AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN_TRANSIENT)
+            .setAudioAttributes(
+                AudioAttributes.Builder()
+                    .setUsage(AudioAttributes.USAGE_VOICE_COMMUNICATION)
+                    .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
+                    .build()
+            )
+            .setAcceptsDelayedFocusGain(false)
+            .build()
+        try {
+            audioManager?.requestAudioFocus(focusRequest)
+            audioManager?.mode = AudioManager.MODE_IN_COMMUNICATION
+            applySpeaker(true)
+            bridge.speakerOn = true
+            activity?.volumeControlStream = AudioManager.STREAM_VOICE_CALL
+        } catch (_: Exception) {
+            // 忽略个体机型音频模式异常
+        }
+
         onDispose {
             CallUiState.isOpen = false
             window?.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+            try {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                    audioManager?.clearCommunicationDevice()
+                }
+                if (prevSpeaker != null) {
+                    @Suppress("DEPRECATION")
+                    audioManager?.isSpeakerphoneOn = prevSpeaker
+                }
+                if (prevMode != null) {
+                    audioManager?.mode = prevMode
+                }
+                audioManager?.abandonAudioFocusRequest(focusRequest)
+                if (prevVolumeStream != null) {
+                    activity?.volumeControlStream = prevVolumeStream
+                }
+            } catch (_: Exception) {
+                // ignore
+            }
             bridge.disposed = true
             webViewState.value?.apply {
                 evaluateJavascript("window.__jtltCleanupMedia && window.__jtltCleanupMedia();", null)
@@ -577,28 +700,255 @@ fun CallWebViewScreen(
                     }
                 }
             }
-            else -> Column(
+            else -> Box(
                 Modifier
                     .fillMaxSize()
+                    .background(Color(0xFF17121F))
                     .padding(24.dp),
-                verticalArrangement = Arrangement.Center,
-                horizontalAlignment = Alignment.CenterHorizontally
+                contentAlignment = Alignment.Center
             ) {
-                Text(
-                    if (peerName.isNotBlank()) "$peerName · $mediaLabel" else mediaLabel,
-                    fontSize = 20.sp,
-                    fontWeight = FontWeight.SemiBold
-                )
-                Spacer(Modifier.height(16.dp))
-                CircularProgressIndicator()
-                Spacer(Modifier.height(16.dp))
-                Text(
-                    if (permissionState == "pending") "正在申请权限…" else "正在连接通话…",
-                    color = MaterialTheme.colorScheme.onSurfaceVariant
-                )
-                Spacer(Modifier.height(16.dp))
-                TextButton(onClick = { closeOnce() }) { Text("取消") }
+                Column(
+                    verticalArrangement = Arrangement.Center,
+                    horizontalAlignment = Alignment.CenterHorizontally
+                ) {
+                    Text(
+                        if (peerName.isNotBlank()) "$peerName · $mediaLabel" else mediaLabel,
+                        fontSize = 20.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        color = Color.White
+                    )
+                    Spacer(Modifier.height(20.dp))
+                    CircularProgressIndicator(color = Color(0xFFD0BCFF))
+                    Spacer(Modifier.height(16.dp))
+                    Text(
+                        if (permissionState == "pending") "正在申请权限…" else "正在连接通话…",
+                        color = Color.White.copy(alpha = 0.72f)
+                    )
+                    Spacer(Modifier.height(20.dp))
+                    TextButton(onClick = { closeOnce() }) {
+                        Text("取消", color = Color.White.copy(alpha = 0.85f))
+                    }
+                }
             }
         }
     }
 }
+
+/**
+ * 全屏来电接听界面：替代默认的居中 AlertDialog，
+ * 深色渐变背景与通话页无缝衔接，底部左右大圆按钮方便单手拇指操作、不易误触。
+ */
+@Composable
+fun IncomingCallOverlay(
+    callerName: String,
+    media: String,
+    onAccept: () -> Unit,
+    onReject: () -> Unit
+) {
+    val isVideo = media == "video"
+    val callTypeText = if (isVideo) "视频来电" else "语音来电"
+    val inviteText = if (isVideo) "邀请你视频通话" else "邀请你语音通话"
+    val displayName = callerName.ifBlank { "家人" }
+    val avatarInitial = displayName.take(1)
+
+    BackHandler { onReject() }
+
+    val transition = rememberInfiniteTransition(label = "incoming_ripple")
+    val ring1 by transition.animateFloat(
+        initialValue = 0f,
+        targetValue = 1f,
+        animationSpec = infiniteRepeatable(
+            animation = tween(durationMillis = 2000, easing = FastOutSlowInEasing),
+            repeatMode = RepeatMode.Restart
+        ),
+        label = "ring1"
+    )
+    val ring2 by transition.animateFloat(
+        initialValue = 0f,
+        targetValue = 1f,
+        animationSpec = infiniteRepeatable(
+            animation = tween(
+                durationMillis = 2000,
+                delayMillis = 1000,
+                easing = FastOutSlowInEasing
+            ),
+            repeatMode = RepeatMode.Restart
+        ),
+        label = "ring2"
+    )
+
+    val bgBrush = Brush.verticalGradient(
+        colors = listOf(
+            Color(0xFF281D3A),
+            Color(0xFF17121F),
+            Color(0xFF0E0A14)
+        )
+    )
+
+    Box(
+        modifier = Modifier
+            .fillMaxSize()
+            .background(bgBrush)
+            .clickable(
+                interactionSource = remember { MutableInteractionSource() },
+                indication = null,
+                onClick = { /* 吞掉空白区域点击，防止误点下层聊天 */ }
+            )
+            .statusBarsPadding()
+            .navigationBarsPadding()
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxSize()
+                .padding(horizontal = 24.dp),
+            horizontalAlignment = Alignment.CenterHorizontally
+        ) {
+            Spacer(Modifier.height(36.dp))
+
+            Text(
+                text = callTypeText,
+                fontSize = 15.sp,
+                fontWeight = FontWeight.Medium,
+                color = Color.White.copy(alpha = 0.72f)
+            )
+
+            Spacer(Modifier.weight(0.85f))
+
+            // 来电者头像与柔和扩散光环
+            Box(
+                modifier = Modifier.size(188.dp),
+                contentAlignment = Alignment.Center
+            ) {
+                Box(
+                    modifier = Modifier
+                        .size(116.dp)
+                        .graphicsLayer {
+                            val s = 1f + ring1 * 0.62f
+                            scaleX = s
+                            scaleY = s
+                            alpha = (1f - ring1) * 0.36f
+                        }
+                        .clip(CircleShape)
+                        .border(2.dp, Color(0xFFC4B5FD), CircleShape)
+                )
+                Box(
+                    modifier = Modifier
+                        .size(116.dp)
+                        .graphicsLayer {
+                            val s = 1f + ring2 * 0.62f
+                            scaleX = s
+                            scaleY = s
+                            alpha = (1f - ring2) * 0.36f
+                        }
+                        .clip(CircleShape)
+                        .border(2.dp, Color(0xFFC4B5FD), CircleShape)
+                )
+                Box(
+                    modifier = Modifier
+                        .size(112.dp)
+                        .clip(CircleShape)
+                        .background(
+                            Brush.linearGradient(
+                                colors = listOf(
+                                    Color(0xFF7C5CBF),
+                                    Color(0xFF5B4396)
+                                )
+                            )
+                        )
+                        .border(2.dp, Color.White.copy(alpha = 0.18f), CircleShape),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Text(
+                        text = avatarInitial,
+                        fontSize = 44.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        color = Color.White
+                    )
+                }
+            }
+
+            Spacer(Modifier.height(22.dp))
+
+            Text(
+                text = displayName,
+                fontSize = 32.sp,
+                fontWeight = FontWeight.SemiBold,
+                color = Color.White,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis
+            )
+
+            Spacer(Modifier.height(10.dp))
+
+            Text(
+                text = inviteText,
+                fontSize = 16.sp,
+                color = Color.White.copy(alpha = 0.72f)
+            )
+
+            Spacer(Modifier.weight(1.15f))
+
+            // 底部拇指操作区：两个大圆按钮充分拉开间距，防止误触
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(bottom = 52.dp),
+                horizontalArrangement = Arrangement.SpaceEvenly,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                    Surface(
+                        onClick = onReject,
+                        modifier = Modifier.size(76.dp),
+                        shape = CircleShape,
+                        color = Color(0xFFDC2626),
+                        shadowElevation = 8.dp
+                    ) {
+                        Box(contentAlignment = Alignment.Center) {
+                            Icon(
+                                imageVector = Icons.Filled.CallEnd,
+                                contentDescription = "拒接",
+                                tint = Color.White,
+                                modifier = Modifier.size(32.dp)
+                            )
+                        }
+                    }
+                    Spacer(Modifier.height(12.dp))
+                    Text(
+                        text = "拒接",
+                        fontSize = 15.sp,
+                        fontWeight = FontWeight.Medium,
+                        color = Color.White.copy(alpha = 0.92f)
+                    )
+                }
+
+                Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                    Surface(
+                        onClick = onAccept,
+                        modifier = Modifier.size(76.dp),
+                        shape = CircleShape,
+                        color = Color(0xFF16A34A),
+                        shadowElevation = 8.dp
+                    ) {
+                        Box(contentAlignment = Alignment.Center) {
+                            Icon(
+                                imageVector = if (isVideo) Icons.Filled.Videocam else Icons.Filled.Call,
+                                contentDescription = "接听",
+                                tint = Color.White,
+                                modifier = Modifier.size(32.dp)
+                            )
+                        }
+                    }
+                    Spacer(Modifier.height(12.dp))
+                    Text(
+                        text = "接听",
+                        fontSize = 15.sp,
+                        fontWeight = FontWeight.Medium,
+                        color = Color.White.copy(alpha = 0.92f)
+                    )
+                }
+            }
+        }
+    }
+}
+

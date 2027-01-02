@@ -14,6 +14,8 @@ import android.widget.Toast
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.padding
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Chat
@@ -58,6 +60,7 @@ import com.familybutler.app.ui.CallUiState
 import com.familybutler.app.ui.CallWebViewScreen
 import com.familybutler.app.ui.ChatScreen
 import com.familybutler.app.ui.FamilyScreen
+import com.familybutler.app.ui.IncomingCallOverlay
 import com.familybutler.app.ui.OpenChatTarget
 import com.familybutler.app.ui.ServicesScreen
 import com.familybutler.app.ui.SettingsScreen
@@ -440,15 +443,23 @@ fun FamilyButlerApp() {
         onSurfaceVariant = Color(0xFF49454F)
     )
     val view = LocalView.current
-    LaunchedEffect(Unit) {
+    val isCallOverlayOpen = incomingCall != null || activeIncomingCall != null || CallUiState.isOpen
+    LaunchedEffect(isCallOverlayOpen) {
         val window = (view.context as? android.app.Activity)?.window
         if (window != null) {
-            window.statusBarColor = Color(0xFFF3EDF7).toArgb()
-            window.navigationBarColor = Color(0xFFFFFBFE).toArgb()
-            @Suppress("DEPRECATION")
-            window.decorView.systemUiVisibility =
-                android.view.View.SYSTEM_UI_FLAG_LIGHT_STATUS_BAR or
-                    android.view.View.SYSTEM_UI_FLAG_LIGHT_NAVIGATION_BAR
+            if (isCallOverlayOpen) {
+                window.statusBarColor = Color(0xFF281D3A).toArgb()
+                window.navigationBarColor = Color(0xFF0E0A14).toArgb()
+                @Suppress("DEPRECATION")
+                window.decorView.systemUiVisibility = 0
+            } else {
+                window.statusBarColor = Color(0xFFF3EDF7).toArgb()
+                window.navigationBarColor = Color(0xFFFFFBFE).toArgb()
+                @Suppress("DEPRECATION")
+                window.decorView.systemUiVisibility =
+                    android.view.View.SYSTEM_UI_FLAG_LIGHT_STATUS_BAR or
+                        android.view.View.SYSTEM_UI_FLAG_LIGHT_NAVIGATION_BAR
+            }
         }
     }
     MaterialTheme(colorScheme = colorScheme, typography = typography) {
@@ -506,98 +517,88 @@ fun FamilyButlerApp() {
             )
         }
 
-        // 来电弹窗：接听开 incoming 通话覆盖层，拒接调后端 reject；
-        // 点弹窗外/按返回也算拒接（不能让来电一直响着没人处理）
-        incomingCall?.let { call ->
-            fun rejectIncoming() {
-                incomingCall = null
-                cancelCallNotification(context, call.id)
-                ButlerApi(
-                    prefs.getString("base_url", "") ?: "",
-                    prefs.getString("token", "") ?: ""
-                ).rejectCall(call.id) { _, _ -> }
-            }
-            AlertDialog(
-                onDismissRequest = { rejectIncoming() },
-                title = { Text(if (call.media == "video") "视频来电" else "语音来电") },
-                text = {
-                    Text(
-                        "${call.callerName} 邀请你" +
-                            (if (call.media == "video") "视频通话" else "语音通话") +
-                            "，接听吗？"
+        // 来电全屏覆盖层：盖住底部导航；点拒接或按返回调后端 reject，接听无缝进入通话页
+        Box(Modifier.fillMaxSize()) {
+            Scaffold(
+                bottomBar = {
+                    NavigationBar {
+                        tabs.forEachIndexed { index, tab ->
+                            NavigationBarItem(
+                                selected = selected == index,
+                                onClick = { selected = index },
+                                icon = { Icon(tab.icon, contentDescription = tab.label) },
+                                label = { Text(tab.label) }
+                            )
+                        }
+                    }
+                }
+            ) { padding ->
+                val modifier = Modifier.padding(padding)
+                when (selected) {
+                    0 -> ChatScreen(
+                        modifier = modifier,
+                        bindingVersion = bindingVersion,
+                        initialTarget = pendingChatTarget,
+                        onClearInitialTarget = { pendingChatTarget = null }
                     )
-                },
-                confirmButton = {
-                    TextButton(onClick = {
+                    1 -> FamilyScreen(
+                        modifier = modifier,
+                        bindingVersion = bindingVersion,
+                        onOpenChat = { target ->
+                            pendingChatTarget = target
+                            selected = 0
+                        }
+                    )
+                    2 -> ButlerScreen(modifier = modifier, bindingVersion = bindingVersion)
+                    3 -> ServicesScreen(modifier = modifier, bindingVersion = bindingVersion)
+                    else -> SettingsScreen(
+                        modifier = modifier,
+                        largeText = largeText,
+                        onToggleLargeText = { next ->
+                            largeText = next
+                            prefs.edit().putBoolean("large_text", next).apply()
+                        },
+                        onBindingChanged = { bindingVersion++ }
+                    )
+                }
+            }
+
+            incomingCall?.let { call ->
+                fun rejectIncoming() {
+                    incomingCall = null
+                    cancelCallNotification(context, call.id)
+                    ButlerApi(
+                        prefs.getString("base_url", "") ?: "",
+                        prefs.getString("token", "") ?: ""
+                    ).rejectCall(call.id) { _, _ -> }
+                }
+                IncomingCallOverlay(
+                    callerName = call.callerName,
+                    media = call.media,
+                    onAccept = {
                         incomingCall = null
                         cancelCallNotification(context, call.id)
                         activeIncomingCall = call
-                    }) { Text("接听") }
-                },
-                dismissButton = {
-                    TextButton(onClick = { rejectIncoming() }) { Text("拒接") }
-                }
-            )
-        }
-
-        Scaffold(
-            bottomBar = {
-                NavigationBar {
-                    tabs.forEachIndexed { index, tab ->
-                        NavigationBarItem(
-                            selected = selected == index,
-                            onClick = { selected = index },
-                            icon = { Icon(tab.icon, contentDescription = tab.label) },
-                            label = { Text(tab.label) }
-                        )
-                    }
-                }
-            }
-        ) { padding ->
-            val modifier = Modifier.padding(padding)
-            when (selected) {
-                0 -> ChatScreen(
-                    modifier = modifier,
-                    bindingVersion = bindingVersion,
-                    initialTarget = pendingChatTarget,
-                    onClearInitialTarget = { pendingChatTarget = null }
-                )
-                1 -> FamilyScreen(
-                    modifier = modifier,
-                    bindingVersion = bindingVersion,
-                    onOpenChat = { target ->
-                        pendingChatTarget = target
-                        selected = 0
-                    }
-                )
-                2 -> ButlerScreen(modifier = modifier, bindingVersion = bindingVersion)
-                3 -> ServicesScreen(modifier = modifier, bindingVersion = bindingVersion)
-                else -> SettingsScreen(
-                    modifier = modifier,
-                    largeText = largeText,
-                    onToggleLargeText = { next ->
-                        largeText = next
-                        prefs.edit().putBoolean("large_text", next).apply()
                     },
-                    onBindingChanged = { bindingVersion++ }
+                    onReject = { rejectIncoming() }
                 )
             }
-        }
 
-        // 已接听来电的通话覆盖层（盖住底部导航，关掉后回到原界面）
-        activeIncomingCall?.let { call ->
-            CallWebViewScreen(
-                api = ButlerApi(
-                    prefs.getString("base_url", "") ?: "",
-                    prefs.getString("token", "") ?: ""
-                ),
-                mode = "incoming",
-                peerId = call.callerDeviceId.takeIf { it > 0L },
-                peerName = call.callerName,
-                media = call.media,
-                callId = call.id,
-                onClose = { activeIncomingCall = null }
-            )
+            // 已接听来电的通话覆盖层（盖住底部导航，关掉后回到原界面）
+            activeIncomingCall?.let { call ->
+                CallWebViewScreen(
+                    api = ButlerApi(
+                        prefs.getString("base_url", "") ?: "",
+                        prefs.getString("token", "") ?: ""
+                    ),
+                    mode = "incoming",
+                    peerId = call.callerDeviceId.takeIf { it > 0L },
+                    peerName = call.callerName,
+                    media = call.media,
+                    callId = call.id,
+                    onClose = { activeIncomingCall = null }
+                )
+            }
         }
     }
 }

@@ -5,6 +5,7 @@ import android.content.Context
 import android.content.pm.PackageManager
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
+import android.media.AudioAttributes
 import android.media.MediaPlayer
 import android.net.Uri
 import android.os.Handler
@@ -805,6 +806,13 @@ private fun LiveConversationScreen(
         val player = mediaPlayer ?: MediaPlayer().also { mediaPlayer = it }
         try {
             player.reset()
+            player.setAudioAttributes(
+                AudioAttributes.Builder()
+                    .setUsage(AudioAttributes.USAGE_MEDIA)
+                    .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
+                    .build()
+            )
+            player.setVolume(1f, 1f)
             player.setDataSource(file.absolutePath)
             player.setOnPreparedListener {
                 loadingVoiceId = null

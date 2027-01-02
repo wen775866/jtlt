@@ -94,6 +94,8 @@ export const CALL_PAGE_HTML = `<!DOCTYPE html>
   </div>
   <div id="controls">
     <button id="muteBtn" class="btn hidden" type="button">静音</button>
+    <button id="speakerBtn" class="btn hidden" type="button">免提</button>
+    <button id="boostBtn" class="btn hidden" type="button">放大</button>
     <button id="cameraBtn" class="btn hidden" type="button">关摄像头</button>
     <button id="switchBtn" class="btn hidden" type="button">切换摄像头</button>
     <button id="acceptBtn" class="btn accept hidden" type="button">接听</button>
@@ -125,8 +127,8 @@ export const CALL_PAGE_HTML = `<!DOCTYPE html>
 
   var el = {};
   ["remoteVideo", "localVideo", "avatarWrap", "avatar", "mediaLabel", "peerName",
-   "status", "timer", "muteBtn", "cameraBtn", "switchBtn", "acceptBtn",
-   "hangupBtn", "errorPanel", "errorText", "fallbackAudioBtn", "closeBtn"].forEach(function (id) {
+   "status", "timer", "muteBtn", "speakerBtn", "boostBtn", "cameraBtn", "switchBtn",
+   "acceptBtn", "hangupBtn", "errorPanel", "errorText", "fallbackAudioBtn", "closeBtn"].forEach(function (id) {
     el[id] = document.getElementById(id);
   });
   el.peerName.textContent = peerName;
@@ -159,6 +161,96 @@ export const CALL_PAGE_HTML = `<!DOCTYPE html>
   var camOff = false;
   var ringCtx = null;
   var ringInt = null;
+  var GAIN_LEVELS = [1.0, 1.8, 2.6];
+  var gainIndex = 1;
+  try {
+    var savedGain = parseFloat(localStorage.getItem("jtlt_call_gain_v1") || "");
+    if (savedGain === 1.0) gainIndex = 0;
+    else if (savedGain === 2.6) gainIndex = 2;
+  } catch (e) { /* ignore */ }
+  var hasNativeSpeaker = Boolean(
+    window.JtltNative && typeof window.JtltNative.setSpeaker === "function"
+  );
+  var speakerOn = true;
+  if (hasNativeSpeaker && typeof window.JtltNative.isSpeaker === "function") {
+    try { speakerOn = Boolean(window.JtltNative.isSpeaker()); } catch (e) { speakerOn = true; }
+  }
+  var boostCtx = null;
+  var boostSource = null;
+  var boostGain = null;
+  var boostComp = null;
+  var boostTrackIds = "";
+
+  function updateBoostBtn() {
+    var g = GAIN_LEVELS[gainIndex];
+    el.boostBtn.textContent = g === 1.0 ? "音量100%" : ("放大" + Math.round(g * 100) + "%");
+    el.boostBtn.classList.toggle("off", g > 1.0);
+  }
+  function updateSpeakerBtn() {
+    el.speakerBtn.textContent = speakerOn ? "免提开" : "听筒";
+    el.speakerBtn.classList.toggle("off", !speakerOn);
+  }
+  updateBoostBtn();
+  updateSpeakerBtn();
+
+  function teardownBoost() {
+    boostTrackIds = "";
+    if (boostSource) { try { boostSource.disconnect(); } catch (e) { /* ignore */ } boostSource = null; }
+    if (boostComp) { try { boostComp.disconnect(); } catch (e) { /* ignore */ } boostComp = null; }
+    if (boostGain) { try { boostGain.disconnect(); } catch (e) { /* ignore */ } boostGain = null; }
+    if (boostCtx) { try { boostCtx.close(); } catch (e) { /* ignore */ } boostCtx = null; }
+    try { el.remoteVideo.muted = false; el.remoteVideo.volume = 1.0; } catch (e) { /* ignore */ }
+  }
+
+  function applyBoost(stream) {
+    if (!stream) return;
+    el.remoteVideo.volume = 1.0;
+    var audioTracks = stream.getAudioTracks ? stream.getAudioTracks() : [];
+    if (audioTracks.length === 0) return;
+    var ids = audioTracks.map(function (t) { return t.id; }).join(",");
+    var AC = window.AudioContext || window.webkitAudioContext;
+    if (!AC) { el.remoteVideo.muted = false; return; }
+    var targetGain = GAIN_LEVELS[gainIndex];
+    if (boostCtx && boostGain && boostTrackIds === ids) {
+      try {
+        boostGain.gain.value = targetGain;
+        if (boostCtx.state === "suspended") boostCtx.resume().catch(function () { /* ignore */ });
+        el.remoteVideo.muted = boostCtx.state === "running";
+      } catch (e) {
+        el.remoteVideo.muted = false;
+      }
+      return;
+    }
+    teardownBoost();
+    try {
+      boostCtx = new AC();
+      boostSource = boostCtx.createMediaStreamSource(new MediaStream(audioTracks));
+      // 软限幅压缩：放大轻声的同时避免大声爆音
+      boostComp = boostCtx.createDynamicsCompressor();
+      boostComp.threshold.value = -14;
+      boostComp.knee.value = 18;
+      boostComp.ratio.value = 8;
+      boostComp.attack.value = 0.003;
+      boostComp.release.value = 0.15;
+      boostGain = boostCtx.createGain();
+      boostGain.gain.value = targetGain;
+      boostSource.connect(boostComp);
+      boostComp.connect(boostGain);
+      boostGain.connect(boostCtx.destination);
+      boostTrackIds = ids;
+      var syncMuted = function () {
+        if (!boostCtx) return;
+        el.remoteVideo.muted = boostCtx.state === "running";
+      };
+      boostCtx.onstatechange = syncMuted;
+      if (boostCtx.state === "suspended") {
+        boostCtx.resume().then(syncMuted).catch(function () { el.remoteVideo.muted = false; });
+      }
+      syncMuted();
+    } catch (e) {
+      teardownBoost();
+    }
+  }
 
   function setStatus(text) { el.status.textContent = text; }
 
@@ -192,6 +284,7 @@ export const CALL_PAGE_HTML = `<!DOCTYPE html>
 
   function cleanup() {
     stopRing();
+    teardownBoost();
     if (timerInt) { clearInterval(timerInt); timerInt = null; }
     if (heartbeatInt) { clearInterval(heartbeatInt); heartbeatInt = null; }
     if (pollAbort) { try { pollAbort.abort(); } catch (e) { /* ignore */ } pollAbort = null; }
@@ -291,6 +384,8 @@ export const CALL_PAGE_HTML = `<!DOCTYPE html>
 
   function showCallControls() {
     el.muteBtn.classList.remove("hidden");
+    if (hasNativeSpeaker) el.speakerBtn.classList.remove("hidden");
+    el.boostBtn.classList.remove("hidden");
     if (media === "video") {
       el.cameraBtn.classList.remove("hidden");
       el.switchBtn.classList.remove("hidden");
@@ -384,8 +479,14 @@ export const CALL_PAGE_HTML = `<!DOCTYPE html>
     });
   }
 
+  var AUDIO_PREF = {
+    echoCancellation: true,
+    noiseSuppression: true,
+    autoGainControl: true
+  };
+
   function openAudio() {
-    return navigator.mediaDevices.getUserMedia({ audio: true, video: false }).catch(function (err) {
+    return navigator.mediaDevices.getUserMedia({ audio: AUDIO_PREF, video: false }).catch(function (err) {
       if (!isRetryableMediaErr(err) || isMediaCancelled()) throw err;
       return delayMs(200).then(function () {
         if (isMediaCancelled()) throw err;
@@ -409,9 +510,9 @@ export const CALL_PAGE_HTML = `<!DOCTYPE html>
         .then(finishLocalStream)
         .catch(function (err) { throw markMediaErr(err, "mic"); });
     }
-    // 1) 首选前置摄像头 + 麦克风
+    // 1) 首选前置摄像头 + 带自动增益的麦克风
     return navigator.mediaDevices.getUserMedia({
-      audio: true,
+      audio: AUDIO_PREF,
       video: { facingMode: "user" }
     }).then(finishLocalStream).catch(function (err) {
       if (isMediaCancelled()) throw err;
@@ -497,6 +598,7 @@ export const CALL_PAGE_HTML = `<!DOCTYPE html>
         stream.addTrack(ev.track);
       }
       el.remoteVideo.srcObject = stream;
+      el.remoteVideo.volume = 1.0;
       el.remoteVideo.style.display = "block";
       if (media === "video") {
         document.body.classList.add("on-video");
@@ -504,6 +606,7 @@ export const CALL_PAGE_HTML = `<!DOCTYPE html>
       }
       var p = el.remoteVideo.play();
       if (p && p.catch) p.catch(function () { /* 自动播放被拦时等用户点按 */ });
+      applyBoost(stream);
     };
     pc.onconnectionstatechange = function () {
       if (!pc || finished) return;
@@ -665,6 +768,28 @@ export const CALL_PAGE_HTML = `<!DOCTYPE html>
     localStream.getAudioTracks().forEach(function (t) { t.enabled = !muted; });
     el.muteBtn.textContent = muted ? "取消静音" : "静音";
     el.muteBtn.classList.toggle("off", muted);
+  });
+
+  el.speakerBtn.addEventListener("click", function () {
+    if (!hasNativeSpeaker) return;
+    speakerOn = !speakerOn;
+    try { window.JtltNative.setSpeaker(speakerOn); } catch (e) { /* ignore */ }
+    updateSpeakerBtn();
+  });
+
+  el.boostBtn.addEventListener("click", function () {
+    gainIndex = (gainIndex + 1) % GAIN_LEVELS.length;
+    try { localStorage.setItem("jtlt_call_gain_v1", String(GAIN_LEVELS[gainIndex])); } catch (e) { /* ignore */ }
+    updateBoostBtn();
+    if (el.remoteVideo.srcObject) applyBoost(el.remoteVideo.srcObject);
+  });
+
+  document.getElementById("stage").addEventListener("click", function () {
+    if (boostCtx && boostCtx.state === "suspended") {
+      boostCtx.resume().then(function () {
+        if (boostCtx && boostCtx.state === "running") el.remoteVideo.muted = true;
+      }).catch(function () { /* ignore */ });
+    }
   });
 
   el.cameraBtn.addEventListener("click", function () {
