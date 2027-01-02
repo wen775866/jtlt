@@ -43,6 +43,15 @@ import type { CallMedia, CallSignalKind } from "./backend/calls.ts";
 import { CALL_PAGE_HTML } from "./backend/callPage.ts";
 import { AsrError, asrStatus, transcribeWav } from "./backend/asr.ts";
 import {
+  aiChat,
+  aiParseReminder,
+  loadWorkerAiConfig,
+  saveWorkerAiConfig,
+  validateWorkerAiInput,
+  workerAiPublicStatus,
+  workerAiReady,
+} from "./backend/workerAi.ts";
+import {
   callSmartDevice,
   IMAGE_EXTS,
   MAX_CONCURRENT_DOWNLOADS,
@@ -488,6 +497,8 @@ function isRollbackExempt(req: Request): boolean {
     return true;
   }
   if (req.path === "/api/asr") return true;
+  // Worker AI 配置单独存文件、AI 调用不改落盘状态，不走全量快照回滚
+  if (req.path === "/api/admin/worker-ai" || req.path === "/api/ai/chat") return true;
   // 通话信令状态只存内存、不改落盘状态（通话记录写入失败单独 catch 记日志），
   // 长轮询与高频 ICE 信令都不走全量快照回滚
   if (req.path === "/api/calls" || req.path.startsWith("/api/calls/")) return true;
@@ -1529,14 +1540,99 @@ app.get("/api/call.html", (_req, res) => {
     .send(CALL_PAGE_HTML);
 });
 
+/**
+ * 提醒解析：先规则引擎；没听懂（ask_time/not_reminder）且配了 Worker AI 时
+ * 让 AI 增强理解，AI 结果严格校验后才用，失败回退规则结果并标 ai_used。
+ */
+async function parseWithAiFallback(text: string) {
+  const rule = parseReminderText(text);
+  if (rule.action === "create" || rule.action === "postpone" || rule.action === "cancel") {
+    return { result: rule, ai_used: false };
+  }
+  const cfg = loadWorkerAiConfig(DATA_DIR);
+  if (!workerAiReady(cfg)) return { result: rule, ai_used: false };
+  const ai = await aiParseReminder(
+    cfg,
+    text,
+    authStore.listFamily().map((m) => m.user),
+  );
+  return ai ? { result: ai, ai_used: true } : { result: rule, ai_used: false };
+}
+
 app.post(
   "/api/parse",
-  wrap((req, res) => {
+  wrap(async (req, res) => {
     const device = requireAuth(req, res);
     if (!device) return;
     const data = asBodyObj(req);
     const text = requireStr(data, "text", 1000, true)!;
-    res.json({ ok: true, result: parseReminderText(text) });
+    const { result, ai_used } = await parseWithAiFallback(text);
+    res.json({ ok: true, result, ai_used });
+  }),
+);
+
+// Worker AI 配置（仅管理员）：GET 脱敏状态，POST 保存（token 留空保留已存）
+app.get(
+  "/api/admin/worker-ai",
+  wrap((req, res) => {
+    const device = requireAuth(req, res);
+    if (!device || !requireAdmin(device, res)) return;
+    res.json({ ok: true, worker_ai: workerAiPublicStatus(loadWorkerAiConfig(DATA_DIR)) });
+  }),
+);
+
+app.post(
+  "/api/admin/worker-ai",
+  wrap((req, res) => {
+    const device = requireAuth(req, res);
+    if (!device || !requireAdmin(device, res)) return;
+    let cfg;
+    try {
+      cfg = validateWorkerAiInput(asBodyObj(req), loadWorkerAiConfig(DATA_DIR));
+    } catch (err) {
+      throw new BadRequest(err instanceof Error ? err.message : "invalid_worker_ai");
+    }
+    saveWorkerAiConfig(DATA_DIR, cfg);
+    auditStore.log(
+      "save_worker_ai",
+      device.id,
+      device.user,
+      `保存 Worker AI 配置：${cfg.enabled ? "启用" : "停用"}，模型 ${cfg.model}`,
+    );
+    res.json({ ok: true, worker_ai: workerAiPublicStatus(cfg) });
+  }),
+);
+
+// AI 聊天助手（需已配置 Worker AI；未配置明确 503，不假装回答）
+app.post(
+  "/api/ai/chat",
+  wrap(async (req, res) => {
+    const device = requireAuth(req, res);
+    if (!device) return;
+    const text = requireStr(asBodyObj(req), "text", 1000, true)!;
+    const cfg = loadWorkerAiConfig(DATA_DIR);
+    if (!workerAiReady(cfg)) {
+      res.status(503).json({
+        ok: false,
+        error: "worker_ai_not_configured",
+        message: "AI 助手还没配置：请管理员在设置里填 Cloudflare Workers AI 的账号和令牌",
+      });
+      return;
+    }
+    if (!allowRate("ai_chat", device.id, 20, 60_000)) {
+      rateLimited(res);
+      return;
+    }
+    const answer = await aiChat(cfg, text);
+    if (!answer) {
+      res.status(502).json({
+        ok: false,
+        error: "worker_ai_failed",
+        message: "AI 助手暂时连不上（网络或额度问题），请稍后再试",
+      });
+      return;
+    }
+    res.json({ ok: true, answer });
   }),
 );
 
@@ -1567,12 +1663,12 @@ app.get(
 
 app.post(
   "/api/reminders",
-  wrap((req, res) => {
+  wrap(async (req, res) => {
     const device = requireAuth(req, res);
     if (!device) return;
     const data = asBodyObj(req);
     const text = requireStr(data, "text", 1000);
-    const parsed = text ? parseReminderText(text) : null;
+    const parsed = text ? (await parseWithAiFallback(text)).result : null;
     if (parsed && parsed.action === "ask_time") {
       res.json({ ok: false, need: "ask_time", question: parsed.question, result: parsed });
       return;

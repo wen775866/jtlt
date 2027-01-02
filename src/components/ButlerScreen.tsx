@@ -460,6 +460,12 @@ export function ButlerScreen({ bindingVersion = 0 }: { bindingVersion?: number }
       }
       return true;
     }
+    // 不是提醒：配了 Worker AI 就当聊天助手回答，没配/失败再提示没听懂
+    const ai = await api.aiChat(text);
+    if (!ai.error && ai.data?.ok && ai.data.answer) {
+      setNotice(ai.data.answer);
+      return true;
+    }
     setNotice("这句我没听懂，换个说法（如：明天早上提醒妈妈吃药），或点右上角「新建」");
     return true;
   };

@@ -12,6 +12,7 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { AuthStore } from "../backend/auth.ts";
 import { lunarToSolar, solarToLunar } from "../backend/lunar.ts";
+import { jtltConfigSummary, parseJtltConfig } from "../backend/jtltConfig.ts";
 
 function getFreePort() {
   return new Promise((resolve, reject) => {
@@ -44,6 +45,8 @@ function start() {
       ALLOW_PRIVATE_DOWNLOADS: "1",
       // 通话响铃超时缩短到 1.5 秒，方便测 timeout 记录（生产默认 45 秒）
       CALL_RING_TIMEOUT_MS: "1500",
+      // Worker AI 走本地 mock（测试里起小服务器），生产默认 Cloudflare 官方接口
+      WORKER_AI_API_BASE: process.env.WORKER_AI_API_BASE || "",
     },
     stdio: ["ignore", "pipe", "pipe"],
   });
@@ -95,7 +98,7 @@ try {
   assert(true, "health endpoint up (production, no vite)");
   const health = await (await fetch(`${base}/api/health`)).json();
   assert(
-    health.ok && health.service === "family-butler" && health.version === "0.5.0" &&
+    health.ok && health.service === "family-butler" && health.version === "0.6.0" &&
     typeof health.uptime_sec === "number" && health.port === PORT,
     "health reports version/uptime/port",
   );
@@ -1548,6 +1551,143 @@ try {
     cmStatuses.push(cm.status);
   }
   assert(cmStatuses.includes(429), "vault change-master rate limited with 429");
+
+
+  // jtlt-config 解析：合法配置、非法字段、摘要不含密钥
+  {
+    const cfg = parseJtltConfig({
+      version: 1,
+      tailscale_auth_key: "tskey-auth-abc123",
+      cloudflare_domain: "home.example.com",
+      cloudflare_tunnel_token: "tok-secret",
+      worker_ai: { account_id: "acc1", api_token: "ai-secret", model: "@cf/meta/llama-3.1-8b-instruct" },
+      ssh_public_key: "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAITestKeyMaterial1234567890abcd user@pc",
+      ssh_user: "wen",
+    });
+    assert(cfg.tailscale_auth_key === "tskey-auth-abc123", "jtlt-config parses tailscale key");
+    const summary = jtltConfigSummary(cfg).join(" ");
+    assert(
+      summary.includes("Tailscale") && summary.includes("Worker AI") &&
+      !summary.includes("tok-secret") && !summary.includes("ai-secret") &&
+      !summary.includes("tskey-auth"),
+      "jtlt-config summary lists items without secrets",
+    );
+    for (const [bad, label] of [
+      [{ tailscale_auth_key: "not-a-key" }, "bad tailscale key rejected"],
+      [{ ssh_public_key: "not a key" }, "bad ssh key rejected"],
+      [{ cloudflare_domain: "not a domain" }, "bad domain rejected"],
+      [{ worker_ai: { account_id: "bad id!" } }, "bad worker ai account rejected"],
+      ["nope", "non-object config rejected"],
+    ]) {
+      let threw = false;
+      try { parseJtltConfig(bad); } catch { threw = true; }
+      assert(threw, label);
+    }
+    assert(
+      jtltConfigSummary(parseJtltConfig({})).length === 0,
+      "empty jtlt-config means all skipped",
+    );
+  }
+
+  // Worker AI：未配置时 ai/chat 503、parse 回退规则；配置后 mock 成功/失败回退
+  {
+    const aiNoCfg = await api("POST", "/api/ai/chat", adminToken, { text: "你好" });
+    assert(
+      aiNoCfg.status === 503 && aiNoCfg.json.error === "worker_ai_not_configured",
+      "ai chat without config returns 503 not fake answer",
+    );
+    const memberCfg = await api("GET", "/api/admin/worker-ai", memberToken);
+    assert(memberCfg.status === 403, "worker ai config is admin only");
+
+    // 本地 mock Workers AI：按 system 提示区分解析/聊天，token=bad 时返回 500
+    let mockMode = "ok";
+    const mock = http.createServer((req, res) => {
+      let body = "";
+      req.on("data", (d) => { body += d; });
+      req.on("end", () => {
+        if ((req.headers.authorization || "").includes("bad-token") || mockMode === "fail") {
+          res.writeHead(500, { "content-type": "application/json" });
+          res.end(JSON.stringify({ success: false, errors: [{ message: "mock fail" }] }));
+          return;
+        }
+        const isParse = body.includes("提醒解析器");
+        const tomorrow = fmtLocal(new Date(Date.now() + 86400_000));
+        const response = isParse
+          ? JSON.stringify({
+              target: "我", matter: "给花浇水",
+              trigger_at: tomorrow, repeat: null,
+            })
+          : "你好，我是家庭管家助手。";
+        res.writeHead(200, { "content-type": "application/json" });
+        res.end(JSON.stringify({ success: true, result: { response } }));
+      });
+    });
+    await new Promise((r) => mock.listen(0, "127.0.0.1", r));
+    const mockPort = mock.address().port;
+    // 重启后端指向 mock（WORKER_AI_API_BASE 只在进程启动时读）
+    await stop(proc);
+    process.env.WORKER_AI_API_BASE = `http://127.0.0.1:${mockPort}/client/v4`;
+    proc = start();
+    await waitHealth();
+    try {
+      const save = await api("POST", "/api/admin/worker-ai", adminToken, {
+        enabled: true, account_id: "acc123", api_token: "good-token",
+        model: "@cf/meta/llama-3.1-8b-instruct",
+      });
+      assert(save.json.ok && save.json.worker_ai.ready === true, "worker ai config saved ready");
+      assert(
+        !JSON.stringify(save.json).includes("good-token"),
+        "worker ai status never echoes token",
+      );
+      const status = await api("GET", "/api/admin/worker-ai", adminToken);
+      assert(
+        status.json.worker_ai.has_token === true && status.json.worker_ai.account_id === "acc123",
+        "worker ai status masked with has_token",
+      );
+      const aiOk = await api("POST", "/api/ai/chat", memberToken, { text: "你好" });
+      assert(
+        aiOk.json.ok && aiOk.json.answer.includes("家庭管家"),
+        "ai chat answers via mock worker ai",
+      );
+      // 规则没听懂的说法走 AI 增强解析
+      const aiParse = await api("POST", "/api/parse", adminToken, {
+        text: "阳台那盆花别忘了浇啊",
+      });
+      assert(
+        aiParse.json.ai_used === true && aiParse.json.result.action === "create" &&
+        aiParse.json.result.matter === "给花浇水",
+        "ai enhanced parse used when rule fails",
+      );
+      // 规则能听懂的不浪费 AI
+      const ruleParse = await api("POST", "/api/parse", adminToken, {
+        text: "明天早上提醒妈妈吃药",
+      });
+      assert(
+        ruleParse.json.ai_used === false && ruleParse.json.result.action === "create",
+        "rule parse preferred without ai call",
+      );
+      // AI 失败回退规则结果，不假装
+      mockMode = "fail";
+      const aiFail = await api("POST", "/api/parse", adminToken, {
+        text: "阳台那盆花别忘了浇啊",
+      });
+      assert(
+        aiFail.json.ai_used === false && aiFail.json.result.action !== "create",
+        "ai failure falls back to rule result",
+      );
+      const chatFail = await api("POST", "/api/ai/chat", adminToken, { text: "你好" });
+      assert(chatFail.status === 502, "ai chat failure returns 502");
+      mockMode = "ok";
+      // 停用后回退
+      const off = await api("POST", "/api/admin/worker-ai", adminToken, { enabled: false });
+      assert(off.json.worker_ai.ready === false, "worker ai can be disabled");
+      const offChat = await api("POST", "/api/ai/chat", adminToken, { text: "你好" });
+      assert(offChat.status === 503, "disabled worker ai chat returns 503");
+    } finally {
+      mock.close();
+      delete process.env.WORKER_AI_API_BASE;
+    }
+  }
 
   console.log("\nALL BACKEND SMOKE TESTS PASSED");
 } finally {

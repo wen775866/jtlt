@@ -154,6 +154,7 @@ export function SettingsScreen({
           />
         ) : (
           <div className="space-y-3">
+            <WorkerAiCard />
             <UpdateCheckCard />
             <ServiceConfigCard />
             <MemberManageCard />
@@ -278,7 +279,7 @@ function PersonalSettingsCard({
       )}
 
       <div className="text-[12px] text-m3-on-surface-variant">
-        家庭 AI 管家 v0.5.0 · 所有提醒和聊天仅保存在家里设备上，不经第三方平台。
+        家庭 AI 管家 v0.6.0 · 所有提醒和聊天仅保存在家里设备上，不经第三方平台。
       </div>
 
       {notice && <p className="text-[13px] text-m3-on-surface-variant">{notice}</p>}
@@ -1157,6 +1158,76 @@ function AuditLogCard() {
   );
 }
 
+function WorkerAiCard() {
+  const api = fromPrefs();
+  const [enabled, setEnabled] = useState(false);
+  const [accountId, setAccountId] = useState("");
+  const [token, setToken] = useState("");
+  const [model, setModel] = useState("@cf/meta/llama-3.1-8b-instruct");
+  const [hasToken, setHasToken] = useState(false);
+  const [notice, setNotice] = useState<string | null>(null);
+  const [busy, setBusy] = useState(false);
+
+  useEffect(() => {
+    if (!api.isBound) return;
+    api.workerAiStatus().then(({ data }) => {
+      const w = data?.worker_ai;
+      if (!w) return;
+      setEnabled(Boolean(w.enabled));
+      setAccountId(w.account_id ?? "");
+      setModel(w.model || "@cf/meta/llama-3.1-8b-instruct");
+      setHasToken(Boolean(w.has_token));
+    });
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
+  const inputCls =
+    "w-full rounded-lg border border-m3-outline-variant/60 bg-m3-surface px-3 py-2 text-sm text-m3-on-surface";
+  return (
+    <div className="space-y-2.5 rounded-xl border border-m3-outline-variant/40 bg-m3-surface-container-low p-4 shadow-sm">
+      <div className="text-[18px] font-semibold text-m3-on-surface">Worker AI（可选）</div>
+      <p className="text-[13px] text-m3-on-surface-variant">
+        用你自己的 Cloudflare Workers AI 增强提醒理解和聊天助手。令牌只存在小主机本地，
+        请在 Cloudflare 建最小权限令牌（只给 Workers AI）。不填也能用，提醒走规则引擎。
+      </p>
+      <label className="flex items-center gap-2 text-sm text-m3-on-surface">
+        <input type="checkbox" checked={enabled} onChange={(e) => setEnabled(e.target.checked)} />
+        启用 Worker AI
+      </label>
+      <input className={inputCls} placeholder="Cloudflare Account ID" value={accountId}
+        onChange={(e) => setAccountId(e.target.value)} />
+      <input className={inputCls} type="password"
+        placeholder={hasToken ? "API Token（已保存，留空不改）" : "API Token"}
+        value={token} onChange={(e) => setToken(e.target.value)} />
+      <input className={inputCls} placeholder="模型名，如 @cf/meta/llama-3.1-8b-instruct" value={model}
+        onChange={(e) => setModel(e.target.value)} />
+      <button
+        type="button"
+        disabled={busy || !api.isBound}
+        onClick={async () => {
+          setBusy(true);
+          const { data, error } = await api.saveWorkerAi({
+            enabled, account_id: accountId.trim(),
+            api_token: token.trim() || undefined, model: model.trim(),
+          });
+          setBusy(false);
+          if (!error && data?.ok) {
+            setToken("");
+            setHasToken(hasToken || Boolean(token.trim()));
+            setNotice(data.worker_ai?.ready ? "已保存，Worker AI 已启用" : "已保存（未启用或还没填全）");
+          } else {
+            setNotice(`保存失败：${chineseError(data, error, "请检查填写后重试")}`);
+          }
+        }}
+        className="w-full rounded-full bg-m3-primary py-2.5 text-sm font-medium text-m3-on-primary disabled:opacity-50"
+      >
+        {busy ? "保存中…" : "保存 Worker AI 配置"}
+      </button>
+      {notice && <p className="text-[13px] text-m3-on-surface-variant">{notice}</p>}
+    </div>
+  );
+}
+
 function UpdateCheckCard() {
   const api = fromPrefs();
   const [busy, setBusy] = useState(false);
@@ -1166,7 +1237,7 @@ function UpdateCheckCard() {
     <div className="space-y-2.5 rounded-xl border border-m3-outline-variant/40 bg-m3-surface-container-low p-4 shadow-sm">
       <div className="text-[18px] font-semibold text-m3-on-surface">版本与更新</div>
       <p className="text-[13px] text-m3-on-surface-variant">
-        网页前端 v0.5.0。点下面按钮查看小主机后端版本和是否有新版。
+        网页前端 v0.6.0。点下面按钮查看小主机后端版本和是否有新版。
       </p>
       <button
         type="button"

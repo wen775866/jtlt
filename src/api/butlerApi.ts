@@ -413,6 +413,29 @@ export class ButlerApi {
     }>("GET", "/api/admin/update-check");
   }
 
+  /** Worker AI 配置状态（管理员，脱敏不含 token）。 */
+  workerAiStatus() {
+    return this.req<{
+      worker_ai?: {
+        enabled?: boolean; configured?: boolean; ready?: boolean;
+        account_id?: string; model?: string; has_token?: boolean;
+      };
+    }>("GET", "/api/admin/worker-ai");
+  }
+
+  saveWorkerAi(payload: {
+    enabled: boolean; account_id: string; api_token?: string; model: string;
+  }) {
+    return this.req<{ worker_ai?: { ready?: boolean } }>(
+      "POST", "/api/admin/worker-ai", payload,
+    );
+  }
+
+  /** AI 聊天助手（未配置后端返回 503 + message）。 */
+  aiChat(text: string) {
+    return this.req<{ answer?: string }>("POST", "/api/ai/chat", { text }, undefined, 30000);
+  }
+
   asrStatus() {
     return this.req<{ ready?: boolean; reason?: string }>("GET", "/api/asr/status");
   }

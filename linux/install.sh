@@ -141,3 +141,11 @@ for ip in $IPS; do echo "      $ip:$PORT"; done
 echo "    首次配对码看日志：journalctl -u jtlt --no-pager | grep 配对码 | tail -1"
 echo "    配对码 30 分钟过期；过期就 sudo systemctl restart jtlt 再看新码。"
 echo "    第一个绑定的设备自动成为管理员；数据在 $DATA_DIR，备份就是备份这个目录。"
+
+# 预配置（可选）：刷机工具生成的 jtlt-config.json 在 U 盘/当前目录时自动应用
+# Tailscale/Cloudflare 域名/Worker AI/SSH；失败不影响后端已装好
+if [ -f "$INSTALL_DIR/linux/firstboot.sh" ]; then
+  echo
+  echo "==> 检查预配置 jtlt-config.json（Tailscale/域名/Worker AI/SSH，填了才启用）"
+  JTLT_PORT="$PORT" JTLT_DATA_DIR="$DATA_DIR" bash "$INSTALL_DIR/linux/firstboot.sh" || true
+fi

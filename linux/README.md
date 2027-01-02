@@ -218,3 +218,18 @@ sudo systemctl restart jtlt
 `sherpa-onnx-node` 会被清掉，更新后需重装一次。
 目前后端接口 `/api/asr`（16kHz PCM16 WAV，base64，最长 20 秒）已接通；
 APK/网页的录音按钮还没接，界面仍提示先用文字输入，不会假装识别。
+
+
+## 可选：远程与 AI 预配置（jtlt-config.json）
+
+刷机工具「③ 远程与 AI 配置」页签可生成 `jtlt-config.json`（Tailscale
+组网、Cloudflare Tunnel 域名、Worker AI、SSH 远程维护，全部可选）。
+Debian 装好后把文件拷到 U 盘插上小主机，`install.sh` 末尾会自动
+搜索并应用；也可手动重跑（幂等）：
+
+```bash
+sudo bash linux/firstboot.sh /media/<用户>/<卷标>/jtlt-config.json
+```
+
+四项怎么填、哪里获取、风险与关闭方法见仓库根 README「远程与 AI
+预配置」一节。配置文件含密钥，应用后删除 U 盘副本。

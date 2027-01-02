@@ -5,7 +5,6 @@ import android.content.Context
 import android.content.pm.PackageManager
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
-import android.media.AudioAttributes
 import android.media.MediaPlayer
 import android.net.Uri
 import android.os.Handler
@@ -64,8 +63,8 @@ import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.mutableStateOf
@@ -806,13 +805,6 @@ private fun LiveConversationScreen(
         val player = mediaPlayer ?: MediaPlayer().also { mediaPlayer = it }
         try {
             player.reset()
-            player.setAudioAttributes(
-                AudioAttributes.Builder()
-                    .setUsage(AudioAttributes.USAGE_MEDIA)
-                    .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
-                    .build()
-            )
-            player.setVolume(1f, 1f)
             player.setDataSource(file.absolutePath)
             player.setOnPreparedListener {
                 loadingVoiceId = null
@@ -2177,6 +2169,7 @@ fun SettingsScreen(
                     )
                 }
             } else {
+                item { WorkerAiCard() }
                 item { ServiceConfigCard() }
                 item { MemberManageCard() }
                 item { BackupCard(onRestored = onBindingChanged) }
@@ -2247,7 +2240,7 @@ private fun PersonalSettingsCard(
                 }
             }
             Text(
-                "家庭 AI 管家 v0.5.0 · 数据保存在家里设备上。",
+                "家庭 AI 管家 v0.6.0 · 数据保存在家里设备上。",
                 fontSize = 12.sp,
                 color = MaterialTheme.colorScheme.onSurfaceVariant
             )
@@ -2343,6 +2336,94 @@ private fun MemberManageCard() {
                 }
                 OutlinedButton(onClick = { reload() }, modifier = Modifier.fillMaxWidth()) { Text("刷新列表") }
             }
+            notice?.let { Text(it, color = MaterialTheme.colorScheme.onSurfaceVariant) }
+        }
+    }
+}
+
+@Composable
+private fun WorkerAiCard() {
+    val context = LocalContext.current
+    val prefs = remember { context.getSharedPreferences("butler", Context.MODE_PRIVATE) }
+    val main = remember { Handler(Looper.getMainLooper()) }
+    val boundBase = prefs.getString("base_url", "") ?: ""
+    val boundToken = prefs.getString("token", "") ?: ""
+    var enabled by remember { mutableStateOf(false) }
+    var accountId by remember { mutableStateOf("") }
+    var apiToken by remember { mutableStateOf("") }
+    var model by remember { mutableStateOf("@cf/meta/llama-3.1-8b-instruct") }
+    var hasToken by remember { mutableStateOf(false) }
+    var notice by remember { mutableStateOf<String?>(null) }
+    var busy by remember { mutableStateOf(false) }
+
+    LaunchedEffect(Unit) {
+        if (boundBase.isBlank() || boundToken.isBlank()) return@LaunchedEffect
+        ButlerApi(boundBase, boundToken).workerAiStatus { json, err ->
+            main.post {
+                val w = json?.optJSONObject("worker_ai")
+                if (err == null && w != null) {
+                    enabled = w.optBoolean("enabled")
+                    accountId = w.optString("account_id")
+                    model = w.optString("model").ifBlank { "@cf/meta/llama-3.1-8b-instruct" }
+                    hasToken = w.optBoolean("has_token")
+                }
+            }
+        }
+    }
+
+    Card(Modifier.fillMaxWidth()) {
+        Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+            Text("Worker AI（可选）", fontSize = 18.sp, fontWeight = FontWeight.SemiBold)
+            Text(
+                "用你自己的 Cloudflare Workers AI 增强提醒理解和聊天助手。" +
+                    "令牌只存在小主机本地，请建最小权限令牌（只给 Workers AI）。" +
+                    "不填也能用，提醒走规则引擎。",
+                color = MaterialTheme.colorScheme.onSurfaceVariant
+            )
+            Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                Text("启用 Worker AI", Modifier.weight(1f))
+                Switch(checked = enabled, onCheckedChange = { enabled = it })
+            }
+            OutlinedTextField(
+                value = accountId, onValueChange = { accountId = it },
+                label = { Text("Cloudflare Account ID") },
+                singleLine = true, modifier = Modifier.fillMaxWidth()
+            )
+            OutlinedTextField(
+                value = apiToken, onValueChange = { apiToken = it },
+                label = { Text(if (hasToken) "API Token（已保存，留空不改）" else "API Token") },
+                singleLine = true, modifier = Modifier.fillMaxWidth()
+            )
+            OutlinedTextField(
+                value = model, onValueChange = { model = it },
+                label = { Text("模型名") },
+                singleLine = true, modifier = Modifier.fillMaxWidth()
+            )
+            Button(
+                enabled = !busy && boundBase.isNotBlank(),
+                modifier = Modifier.fillMaxWidth(),
+                onClick = {
+                    busy = true
+                    ButlerApi(boundBase, boundToken).saveWorkerAi(
+                        enabled, accountId.trim(), apiToken.trim(), model.trim()
+                    ) { json, err ->
+                        main.post {
+                            busy = false
+                            if (err == null && json?.optBoolean("ok") == true) {
+                                if (apiToken.isNotBlank()) hasToken = true
+                                apiToken = ""
+                                val ready = json.optJSONObject("worker_ai")
+                                    ?.optBoolean("ready") == true
+                                notice = if (ready) "已保存，Worker AI 已启用"
+                                else "已保存（未启用或还没填全）"
+                            } else {
+                                notice = "保存失败：" +
+                                    apiErrorText(json, err, "小主机连不上")
+                            }
+                        }
+                    }
+                }
+            ) { Text("保存 Worker AI 配置") }
             notice?.let { Text(it, color = MaterialTheme.colorScheme.onSurfaceVariant) }
         }
     }

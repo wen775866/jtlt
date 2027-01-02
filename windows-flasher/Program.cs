@@ -6,8 +6,9 @@ namespace JtltFlasher;
 
 /// <summary>
 /// 家庭 AI 管家 · Linux 启动盘制作工具。
-/// 两个页签：双系统分区向导（只读检测+引导，不自动分区）；
-/// 制作启动盘（把 Linux ISO 原始写入可移动 U 盘）。
+/// 三个页签：双系统分区向导（只读检测+引导，不自动分区）；
+/// 制作启动盘（把 Linux ISO 原始写入可移动 U 盘）；
+/// 远程与 AI 配置（生成 jtlt-config.json，装好后 firstboot 应用）。
 /// 不自动分区、不改 BIOS、不关 Secure Boot。
 /// </summary>
 internal static class Program
@@ -37,7 +38,7 @@ internal sealed class MainForm : Form
 
     public MainForm()
     {
-        Text = "家庭 AI 管家 · 双系统分区向导 + Linux 启动盘制作";
+        Text = "家庭 AI 管家 · 双系统分区向导 + Linux 启动盘制作 + 远程/AI 配置";
         Width = 640;
         Height = 720;
         FormBorderStyle = FormBorderStyle.FixedSingle;
@@ -49,8 +50,11 @@ internal sealed class MainForm : Form
         var wizardTab = new TabPage("① 双系统分区向导");
         wizardTab.Controls.Add(new PartitionWizardPanel());
         var flashTab = new TabPage("② 制作启动盘");
+        var configTab = new TabPage("③ 远程与 AI 配置");
+        configTab.Controls.Add(new ConfigPanel());
         tabs.TabPages.Add(wizardTab);
         tabs.TabPages.Add(flashTab);
+        tabs.TabPages.Add(configTab);
         Controls.Add(tabs);
 
         var layout = new FlowLayoutPanel
@@ -113,7 +117,9 @@ internal sealed class MainForm : Form
                 "写完后：重启小主机，开机按 F12/F7/Del（各品牌不同）选 U 盘启动，\n" +
                 "进 Debian 安装程序，分区时选「向导 - 使用最大的连续空闲空间」，\n" +
                 "不要动 Windows/EFI/恢复分区。装好进系统后运行\n" +
-                "linux/install.sh 一条命令装后端，详见仓库 linux/README.md。",
+                "linux/install.sh 一条命令装后端，详见仓库 linux/README.md。\n" +
+                "想预配置 Tailscale/域名/Worker AI/SSH，先去「③ 远程与 AI 配置」\n" +
+                "生成 jtlt-config.json 存到 U 盘，装后端时会自动应用。",
         };
         layout.Controls.Add(guide);
 

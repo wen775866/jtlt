@@ -496,6 +496,22 @@ class ButlerApi(
     fun rotateToken(onResult: (JSONObject?, String?) -> Unit) =
         request("POST", "/api/token/rotate", JSONObject(), onResult)
 
+    /** Worker AI 配置状态（管理员，脱敏不含 token） */
+    fun workerAiStatus(onResult: (JSONObject?, String?) -> Unit) =
+        request("GET", "/api/admin/worker-ai", null, onResult)
+
+    fun saveWorkerAi(
+        enabled: Boolean, accountId: String, apiToken: String, model: String,
+        onResult: (JSONObject?, String?) -> Unit
+    ) {
+        val body = JSONObject()
+            .put("enabled", enabled)
+            .put("account_id", accountId)
+            .put("model", model)
+        if (apiToken.isNotBlank()) body.put("api_token", apiToken)
+        request("POST", "/api/admin/worker-ai", body, onResult)
+    }
+
     /** 管理员检查更新：{current_version,latest_version,update_available,message} */
     fun updateCheck(onResult: (JSONObject?, String?) -> Unit) =
         request("GET", "/api/admin/update-check", null, onResult)

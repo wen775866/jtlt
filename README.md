@@ -13,8 +13,8 @@
 ├── backend/                 # 后端逻辑：鉴权、提醒/群聊存储、提醒解析、系统检测
 ├── server.ts                # Express 后端入口（默认端口 3000，绑定 0.0.0.0）
 ├── src/                     # 网页前端（React，开发/可选托管）
-├── linux/                   # Linux 小主机一键安装脚本与双系统说明
-├── windows-flasher/         # Windows 刷机工具源码（制作 Linux 启动盘 EXE）
+├── linux/                   # Linux 小主机一键安装脚本与双系统说明（含 firstboot 预配置）
+├── windows-flasher/         # Windows 刷机工具源码（分区向导+启动盘+远程/AI 配置 EXE）
 ├── termux/                  # 闲置手机 Termux 部署脚本与说明
 ├── tests/                   # 后端冒烟测试
 └── .github/workflows/       # CI：网页构建检查 + Android 正式签名 APK 发布
@@ -146,6 +146,30 @@ npm run test:backend   # 后端冒烟测试：配对/提醒/群聊/重启持久�
   `/api/call.html` 独立通话页，令牌由 APK 注入；网页端读
   localStorage 里的绑定令牌）。
 
+## 远程与 AI 预配置（v0.6.0，全部可选）
+
+刷机工具 EXE 新增「③ 远程与 AI 配置」页签，生成 `jtlt-config.json`。
+启动盘是 ISO 原始写入、没有可写分区，配置文件请另存到 U 盘/电脑；
+Debian 装好后插上 U 盘运行 `sudo bash linux/install.sh` 会自动找到
+并应用（`linux/firstboot.sh`，幂等可重跑，单项失败不阻断后端）。
+也可手动：`sudo bash linux/firstboot.sh /path/to/jtlt-config.json`。
+⚠ 配置文件含密钥：U 盘保管好，应用后删除 U 盘副本（本机副本在
+`/etc/jtlt/jtlt-config.json`，权限 0600；密钥不进仓库、不进日志）。
+
+| 项目 | 填什么 | 哪里获取 | 风险与关闭 |
+| --- | --- | --- | --- |
+| Tailscale 组网 | `tailscale_auth_key`（+可选主机名） | login.tailscale.com → Settings → Keys → Generate auth key（建议一次性） | 加入你自己的 tailnet，APK 可用 100.x.x.x IP 异地绑定；关闭：`sudo tailscale down` 或后台删设备 |
+| Cloudflare 域名 | `cloudflare_tunnel_token`（+域名记录） | Cloudflare → Zero Trust → Networks → Tunnels → Create tunnel，主机名指向 `http://localhost:3000`，复制 token | 域名公开可达，配对码/令牌别外泄；关闭：`sudo systemctl disable --now jtlt-cloudflared` |
+| Worker AI | `worker_ai.account_id/api_token/model` | Cloudflare 后台看 Account ID；My Profile → API Tokens 建最小权限令牌（只给 Workers AI） | 提醒文本会发给 Cloudflare 模型处理；令牌只存小主机本地（0600，不进备份）；关闭：APK 设置里停用 |
+| SSH 远程维护 | `ssh_public_key` + `ssh_user` | 维护者自己的公钥（`ssh-keygen` 生成，私钥不给任何人） | 默认关闭，填了才装 openssh-server；谁持有私钥谁能登录，只填信任的人；关闭：删 `~/.ssh/authorized_keys` 对应行或 `sudo systemctl disable --now ssh`；建议只经 Tailscale 连，别把 22 端口映射公网 |
+
+Worker AI 也可装好后在 APK/网页管理员设置里填（存 `DATA_DIR/worker-ai.json`，
+0600，不进备份）。作用：规则引擎没听懂的提醒说法让 AI 增强理解
+（结果严格校验才用，失败回退规则），管家页非提醒问题当聊天助手回答。
+未配置/停用时明确提示，不假装。Termux 部署同样可在设置里配 Worker AI
+（Tailscale/域名/SSH 预配置是 Linux 小主机路径）。
+
+
 ## 功能状态
 
 | 功能 | 状态 | 说明 |
@@ -169,6 +193,8 @@ npm run test:backend   # 后端冒烟测试：配对/提醒/群聊/重启持久�
 | 智能家居 | 已实现 | 模拟设备 + 局域网 HTTP 开关设备（管理员添加） |
 | 下载机 | 已实现 | 后台下载/进度/取消，SSRF 防护，2GB 上限 |
 | 服务自动安装/重启/卸载（Docker 部署等） | 规划中 | 目前只保存服务方案配置，未真正执行安装动作 |
+| Tailscale/Cloudflare 域名/SSH 预配置（firstboot） | 已实现（脚本+EXE 配置页），待真机验证 | jtlt-config.json 填了才启用，失败不阻断后端 |
+| Worker AI 增强解析/聊天助手 | 已实现（后端+两端设置），待真账号验证 | 管理员自备 Cloudflare 账号，失败回退规则引擎 |
 
 ## 部署方式三：Windows 小主机装双系统
 
