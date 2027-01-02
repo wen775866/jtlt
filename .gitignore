@@ -49,3 +49,8 @@ android/dist/
 .env.*
 !/.env.example
 job-logs*.txt
+
+# 授权私钥绝不入库
+license-keys/private.pem
+*.pem
+!license-keys/public.pem
