@@ -1726,16 +1726,48 @@ try {
     assert(act.json.ok && act.json.license.activated && act.json.license.licensee === "测试家庭", "license activated offline");
     const memberAct = await api("POST", "/api/license/activate", memberToken, { code });
     assert(memberAct.status === 403, "member cannot activate license");
-    // 访客只读
-    const guestCode = await api("POST", "/api/pairing-code", adminToken, {});
-    const guestPair = await api("POST", "/api/pair", null, { code: guestCode.json.code, device_name: "访客手机", user: "访客甲" });
-    assert(guestPair.json.ok, "guest device paired");
+    // 篡改磁盘上的 license.json 后重启，后端必须重新验签并拒绝加载
+    const licFile = path.join(dataDir, "license.json");
+    const savedLic = JSON.parse(fs.readFileSync(licFile, "utf8"));
+    assert(typeof savedLic.code === "string" && savedLic.code.length > 0, "license.json stores signed code");
+    const forgedPayload = { ...payload, max_devices: 999 };
+    const forgedBody = Buffer.from(JSON.stringify(forgedPayload)).toString("base64url");
+    fs.writeFileSync(licFile, JSON.stringify({ code: forgedBody + "." + savedLic.code.split(".")[1], payload: forgedPayload }));
+    await stop(proc);
+    proc = start();
+    await waitHealth();
+    const stTampered = await api("GET", "/api/license/status", adminToken);
+    assert(stTampered.json.license.enabled === true && stTampered.json.license.activated === false, "tampered license.json rejected on restart");
+    // 设备上限拦截：不泄漏给错误配对码，且正确配对码不被消耗
+    const smallPayload = { v: 1, licensee: "上限测试", plan: "basic", max_devices: 1, issued_at: new Date().toISOString(), expires_at: null, features: [] };
+    const smallBody = Buffer.from(JSON.stringify(smallPayload)).toString("base64url");
+    const smallCode = smallBody + "." + crypto.sign(null, Buffer.from(smallBody), privateKey).toString("base64url");
+    const actSmall = await api("POST", "/api/license/activate", adminToken, { code: smallCode });
+    assert(actSmall.json.ok && actSmall.json.license.max_devices === 1, "small-limit license activated");
+    const badCodeWhenFull = await api("POST", "/api/pair", null, { code: "000000", device_name: "探针", user: "探针用户" });
+    assert(badCodeWhenFull.status === 401 && badCodeWhenFull.json.error === "invalid_code", "wrong code does not leak license limit");
+    const fullCode = await api("POST", "/api/pairing-code", adminToken, {});
+    const fullPairBlocked = await api("POST", "/api/pair", null, { code: fullCode.json.code, device_name: "超限手机", user: "超限用户" });
+    assert(fullPairBlocked.status === 403 && fullPairBlocked.json.error === "license_device_limit", "valid code blocked by license device limit");
+    // 升级授权码后，刚才被拦截的同一个配对码仍可使用（未被浪费）
+    const actUpgrade = await api("POST", "/api/license/activate", adminToken, { code });
+    assert(actUpgrade.json.ok === true, "license upgraded");
+    // 访客只读 + 可申请只读播放票据 + 可轮换自身令牌
+    const guestPair = await api("POST", "/api/pair", null, { code: fullCode.json.code, device_name: "访客手机", user: "访客甲" });
+    assert(guestPair.json.ok, "guest device paired with unburned code after license upgrade");
     const setGuest = await api("POST", `/api/devices/${guestPair.json.device.id}/role`, adminToken, { role: "guest" });
     assert(setGuest.json.ok && setGuest.json.device.role === "guest", "role set to guest");
     const guestRead = await api("GET", "/api/family", guestPair.json.token);
     assert(guestRead.json.ok, "guest can read");
     const guestWrite = await api("POST", "/api/chat/messages", guestPair.json.token, { text: "访客发言" });
     assert(guestWrite.status === 403 && guestWrite.json.error === "guest_readonly", "guest write rejected readonly");
+    const guestFiles = await api("GET", "/api/files", guestPair.json.token);
+    if (guestFiles.json.files?.length > 0) {
+      const guestTk = await api("POST", `/api/files/${guestFiles.json.files[0].id}/ticket`, guestPair.json.token, {});
+      assert(guestTk.status === 200 && guestTk.json.ok && guestTk.json.ticket, "guest can issue read-only file ticket");
+    }
+    const deact = await api("DELETE", "/api/license", adminToken);
+    assert(deact.json.ok && deact.json.license.activated === false, "admin can deactivate license");
     delete process.env.LICENSE_PUBLIC_KEY;
   }
 

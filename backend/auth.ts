@@ -197,6 +197,7 @@ export class AuthStore {
     deviceName: string,
     user: string,
     sourceIp = "",
+    beforeCommit?: () => string | null,
   ): [string | null, PublicDevice | string] {
     const now = Date.now();
     const ip = sourceIp || "";
@@ -225,6 +226,12 @@ export class AuthStore {
       }
       this.failuresByIp.set(ip, failures);
       return [null, "invalid_code"];
+    }
+
+    // 授权校验放在配对码验证之后、消耗之前：无效配对码不泄漏授权状态，被拦截也不浪费一次性配对码
+    const blockErr = beforeCommit?.();
+    if (blockErr) {
+      return [null, blockErr];
     }
 
     this.failuresByIp.delete(ip);

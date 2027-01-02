@@ -2180,14 +2180,23 @@ fun SettingsScreen(
 private fun ReliabilityCard() {
     val context = LocalContext.current
     var tick by remember { mutableStateOf(0) }
-    val notifOk = if (Build.VERSION.SDK_INT >= 33)
-        context.checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) == PackageManager.PERMISSION_GRANTED else true
-    val alarmMgr = context.getSystemService(Context.ALARM_SERVICE) as AlarmManager
-    val exactOk = if (Build.VERSION.SDK_INT >= 31) alarmMgr.canScheduleExactAlarms() else true
-    val powerMgr = context.getSystemService(Context.POWER_SERVICE) as PowerManager
-    val batteryOk = powerMgr.isIgnoringBatteryOptimizations(context.packageName)
-    val nm = context.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
-    val fullOk = if (Build.VERSION.SDK_INT >= 34) nm.canUseFullScreenIntent() else true
+    val notifOk = remember(tick) {
+        if (Build.VERSION.SDK_INT >= 33)
+            context.checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) == PackageManager.PERMISSION_GRANTED
+        else true
+    }
+    val exactOk = remember(tick) {
+        val alarmMgr = context.getSystemService(Context.ALARM_SERVICE) as AlarmManager
+        if (Build.VERSION.SDK_INT >= 31) alarmMgr.canScheduleExactAlarms() else true
+    }
+    val batteryOk = remember(tick) {
+        val powerMgr = context.getSystemService(Context.POWER_SERVICE) as PowerManager
+        powerMgr.isIgnoringBatteryOptimizations(context.packageName)
+    }
+    val fullOk = remember(tick) {
+        val nm = context.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+        if (Build.VERSION.SDK_INT >= 34) nm.canUseFullScreenIntent() else true
+    }
     @Composable
     fun Row2(label: String, ok: Boolean, action: () -> Unit) {
         Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
@@ -2200,26 +2209,32 @@ private fun ReliabilityCard() {
             Text("后台提醒与来电可靠性", fontSize = 18.sp, fontWeight = FontWeight.SemiBold)
             Text("四项都开启，提醒和来电最不容易被系统拦截。", color = MaterialTheme.colorScheme.onSurfaceVariant)
             Row2("通知权限", notifOk) {
-                context.startActivity(Intent(Settings.ACTION_APP_NOTIFICATION_SETTINGS)
-                    .putExtra(Settings.EXTRA_APP_PACKAGE, context.packageName))
+                try {
+                    context.startActivity(Intent(Settings.ACTION_APP_NOTIFICATION_SETTINGS)
+                        .putExtra(Settings.EXTRA_APP_PACKAGE, context.packageName))
+                } catch (_: Exception) { }
             }
             Row2("精确闹钟", exactOk) {
-                if (Build.VERSION.SDK_INT >= 31) context.startActivity(
-                    Intent(Settings.ACTION_REQUEST_SCHEDULE_EXACT_ALARM, Uri.parse("package:" + context.packageName)))
+                if (Build.VERSION.SDK_INT >= 31) try {
+                    context.startActivity(
+                        Intent(Settings.ACTION_REQUEST_SCHEDULE_EXACT_ALARM, Uri.parse("package:" + context.packageName)))
+                } catch (_: Exception) { }
             }
             Row2("电池白名单", batteryOk) {
                 try {
                     context.startActivity(Intent(Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS,
                         Uri.parse("package:" + context.packageName)))
-                } catch (e: Exception) {
-                    context.startActivity(Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS))
+                } catch (_: Exception) {
+                    try {
+                        context.startActivity(Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS))
+                    } catch (_: Exception) { }
                 }
             }
             Row2("来电全屏弹窗", fullOk) {
                 if (Build.VERSION.SDK_INT >= 34) try {
                     context.startActivity(Intent(Settings.ACTION_MANAGE_APP_USE_FULL_SCREEN_INTENT,
                         Uri.parse("package:" + context.packageName)))
-                } catch (e: Exception) { }
+                } catch (_: Exception) { }
             }
             OutlinedButton(onClick = { tick++ }) { Text("刷新状态") }
         }
@@ -2233,34 +2248,92 @@ private fun LicenseCard() {
     val api = remember { ButlerApi(prefs.getString("base_url", "") ?: "", prefs.getString("token", "") ?: "") }
     val main = remember { Handler(Looper.getMainLooper()) }
     var lic by remember { mutableStateOf<JSONObject?>(null) }
+    var loadError by remember { mutableStateOf<String?>(null) }
     var code by remember { mutableStateOf("") }
     var notice by remember { mutableStateOf<String?>(null) }
+    var confirmDeactivate by remember { mutableStateOf(false) }
     var busy by remember { mutableStateOf(false) }
-    fun reload() { if (api.isBound) api.licenseStatus { json, _ -> main.post { lic = json?.optJSONObject("license") } } }
+    fun reload() {
+        if (!api.isBound) return
+        loadError = null
+        api.licenseStatus { json, err -> main.post {
+            val l = json?.optJSONObject("license")
+            if (err == null && json?.optBoolean("ok") == true && l != null) {
+                lic = l
+            } else {
+                loadError = apiErrorText(json, err, "授权状态拉取失败，请检查小主机连接")
+            }
+        } }
+    }
     LaunchedEffect(Unit) { reload() }
     Card(Modifier.fillMaxWidth()) {
         Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-            Text("软件授权", fontSize = 18.sp, fontWeight = FontWeight.SemiBold)
+            Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                Text("软件授权", fontSize = 18.sp, fontWeight = FontWeight.SemiBold, modifier = Modifier.weight(1f))
+                if (api.isBound) {
+                    TextButton(enabled = !busy, onClick = { reload() }) { Text("刷新") }
+                }
+            }
             val l = lic
+            val activated = l?.optBoolean("activated") == true
+            val limitReached = activated && l != null &&
+                !l.isNull("max_devices") && l.optInt("device_count") >= l.optInt("max_devices")
             Text(when {
                 !api.isBound -> "绑定小主机后可查看授权状态。"
-                l == null -> "正在拉取授权状态…"
+                l == null -> loadError ?: "正在拉取授权状态…"
                 !l.optBoolean("enabled") -> "本机未启用授权校验，无需激活。"
-                l.optBoolean("activated") -> "已激活：" + l.optString("licensee") + " · " + l.optString("plan") +
+                activated -> "已激活：" + l.optString("licensee") + " · " + l.optString("plan") +
                     " · 设备 " + l.optInt("device_count") + "/" + l.optInt("max_devices") +
-                    if (l.isNull("expires_at")) " · 永久" else " · 到期 " + l.optString("expires_at").take(10)
-                else -> "尚未激活。把卖方给的授权码粘贴到下面激活（离线校验，不联网）。"
+                    (if (l.isNull("expires_at")) " · 永久" else " · 到期 " + l.optString("expires_at").take(10)) +
+                    (if (l.optBoolean("expired")) "（已过期）" else "") +
+                    (if (limitReached) "（已达设备上限）" else "")
+                else -> "尚未激活" +
+                    (if (l.optBoolean("required")) "，激活前不能新增家人设备" else "") +
+                    "。把卖方给的授权码粘贴到下面激活（离线校验，不联网）。"
             }, color = MaterialTheme.colorScheme.onSurfaceVariant)
+            if (api.isBound && activated) {
+                if (confirmDeactivate) {
+                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Button(enabled = !busy, onClick = {
+                            busy = true
+                            api.deactivateLicense { json, err -> main.post {
+                                busy = false
+                                confirmDeactivate = false
+                                if (err == null && json?.optBoolean("ok") == true) {
+                                    notice = "已停用本机授权"
+                                    reload()
+                                } else {
+                                    notice = apiErrorText(json, err, "停用授权失败，请重试")
+                                }
+                            } }
+                        }) { Text("确认停用") }
+                        OutlinedButton(onClick = { confirmDeactivate = false }) { Text("取消") }
+                    }
+                } else {
+                    OutlinedButton(enabled = !busy, onClick = { confirmDeactivate = true }) { Text("停用授权") }
+                }
+            }
             if (api.isBound && l?.optBoolean("enabled") == true) {
                 Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    OutlinedTextField(value = code, onValueChange = { code = it }, modifier = Modifier.weight(1f),
-                        placeholder = { Text("粘贴授权码") }, singleLine = true)
+                    OutlinedTextField(
+                        value = code,
+                        onValueChange = { code = it },
+                        modifier = Modifier.weight(1f),
+                        placeholder = { Text(if (activated) "粘贴新授权码更换/续期" else "粘贴授权码") },
+                        singleLine = true
+                    )
                     Button(enabled = !busy && code.isNotBlank(), onClick = {
                         busy = true
                         api.activateLicense(code.trim()) { json, err -> main.post {
                             busy = false
-                            if (err == null && json?.optBoolean("ok") == true) { notice = "授权激活成功"; code = ""; reload() }
-                            else notice = apiErrorText(json, err, "授权码无效，请核对后重试")
+                            if (err == null && json?.optBoolean("ok") == true) {
+                                notice = "授权激活成功"
+                                code = ""
+                                confirmDeactivate = false
+                                reload()
+                            } else {
+                                notice = apiErrorText(json, err, "授权码无效，请核对后重试")
+                            }
                         } }
                     }) { Text("激活") }
                 }
@@ -2389,35 +2462,53 @@ private fun MemberManageCard() {
                             color = MaterialTheme.colorScheme.onSurfaceVariant
                         )
                         if (!revoked && id != myId) {
-                            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                                OutlinedButton(enabled = !busy, onClick = {
-                                    busy = true
-                                    val target = if (dev.optString("role") == "admin") "member" else "admin"
-                                    api.setDeviceRole(id, target) { json, err ->
-                                        main.post {
-                                            busy = false
-                                            notice = if (err == null && json?.optBoolean("ok") == true) "已改角色"
-                                            else if (json?.optString("error") == "last_admin") "最后一个管理员不能降级"
-                                            else "改角色失败"
-                                            reload()
-                                        }
-                                    }
-                                }) { Text(if (dev.optString("role") == "admin") "降为成员" else "升为管理员") }
-                                if (confirmRevokeId == id) {
-                                    Button(enabled = !busy, onClick = {
+                            val role = dev.optString("role")
+                            Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                    OutlinedButton(enabled = !busy, onClick = {
                                         busy = true
-                                        api.revokeDevice(id) { json, err ->
+                                        val target = if (role == "admin") "member" else "admin"
+                                        api.setDeviceRole(id, target) { json, err ->
                                             main.post {
-                                                busy = false; confirmRevokeId = 0L
-                                                notice = if (err == null && json?.optBoolean("ok") == true) "已移除"
-                                                else "移除失败"
+                                                busy = false
+                                                notice = if (err == null && json?.optBoolean("ok") == true) "已改角色"
+                                                else if (json?.optString("error") == "last_admin") "最后一个管理员不能降级"
+                                                else apiErrorText(json, err, "改角色失败")
                                                 reload()
                                             }
                                         }
-                                    }) { Text("确认移除") }
-                                    OutlinedButton(onClick = { confirmRevokeId = 0L }) { Text("取消") }
-                                } else {
-                                    OutlinedButton(enabled = !busy, onClick = { confirmRevokeId = id }) { Text("移除") }
+                                    }) { Text(if (role == "admin") "降为成员" else "升为管理员") }
+                                    OutlinedButton(enabled = !busy, onClick = {
+                                        busy = true
+                                        val target = if (role == "guest") "member" else "guest"
+                                        api.setDeviceRole(id, target) { json, err ->
+                                            main.post {
+                                                busy = false
+                                                notice = if (err == null && json?.optBoolean("ok") == true) {
+                                                    if (target == "guest") "已设为访客（只读）" else "已恢复为成员"
+                                                } else apiErrorText(json, err, "改角色失败")
+                                                reload()
+                                            }
+                                        }
+                                    }) { Text(if (role == "guest") "恢复成员" else "设为访客") }
+                                }
+                                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                    if (confirmRevokeId == id) {
+                                        Button(enabled = !busy, onClick = {
+                                            busy = true
+                                            api.revokeDevice(id) { json, err ->
+                                                main.post {
+                                                    busy = false; confirmRevokeId = 0L
+                                                    notice = if (err == null && json?.optBoolean("ok") == true) "已移除"
+                                                    else apiErrorText(json, err, "移除失败")
+                                                    reload()
+                                                }
+                                            }
+                                        }) { Text("确认移除") }
+                                        OutlinedButton(onClick = { confirmRevokeId = 0L }) { Text("取消") }
+                                    } else {
+                                        OutlinedButton(enabled = !busy, onClick = { confirmRevokeId = id }) { Text("移除") }
+                                    }
                                 }
                             }
                         }
@@ -2698,12 +2789,12 @@ private fun BindingCard(onBindingChanged: (Boolean, String) -> Unit = { _, _ -> 
                                         boundBase = base; boundToken = token; boundUser = user; boundRole = role
                                         code = ""
                                         onBindingChanged(true, role)
-                                        notice = "绑定成功，你是${if (role == "admin") "管理员" else "成员"}"
+                                        notice = "绑定成功，你是${if (role == "admin") "管理员" else if (role == "guest") "访客（只读）" else "成员"}"
                                     }
                                     json?.optString("error") == "pairing_locked" -> notice = "输错太多次，5 分钟后再试"
                                     json?.optString("error") == "nickname_taken" ->
                                         notice = json.optString("message").ifBlank { "昵称已被占用或为保留词，请换一个" }
-                                    else -> notice = "配对码不对或已过期"
+                                    else -> notice = apiErrorText(json, err, "配对码不对或已过期")
                                 }
                             }
                         }

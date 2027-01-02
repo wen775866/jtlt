@@ -610,10 +610,15 @@ app.use((err: unknown, _req: Request, res: Response, next: NextFunction) => {
   next(err);
 });
 
-// 访客只读：guest 只能读（已读回执除外），所有写操作统一拒绝
+// 访客只读：guest 只能读（已读回执、到时提醒确认、自身令牌轮换、只读播放票据除外），所有写操作统一拒绝
 app.use((req, res, next) => {
   if (req.method === "GET" || req.method === "HEAD" || req.method === "OPTIONS") { next(); return; }
-  if (req.path === "/api/chat/read") { next(); return; }
+  if (
+    req.path === "/api/chat/read" ||
+    req.path === "/api/token/rotate" ||
+    /^\/api\/reminders\/\d+\/ack$/.test(req.path) ||
+    /^\/api\/(files|album|media|downloads)\/\d+\/ticket$/.test(req.path)
+  ) { next(); return; }
   const device = getDevice(req);
   if (device?.role === "guest") {
     res.status(403).json({ ok: false, error: "guest_readonly", message: "访客账号只能查看，不能修改" });
@@ -851,19 +856,24 @@ app.post(
     // 配对失败锁定按来源 IP 计数，一个 IP 输错多次不连累其他家人
     const sourceIp = (req.ip || req.socket.remoteAddress || "")
       .replace(/^::ffff:/, "");
-    const licenseBlock = licenseStore.pairingBlock(authStore.listFamily().length);
-    if (licenseBlock) {
-      res.status(403).json({
-        ok: false,
-        error: licenseBlock,
-        message: licenseBlock === "license_device_limit"
-          ? "已达到授权设备上限，请联系管理员移除旧设备或升级授权"
-          : "软件尚未激活授权，请管理员先在设置里激活",
-      });
-      return;
-    }
-    const [token, result] = authStore.pair(code, deviceName, user, sourceIp);
+    const [token, result] = authStore.pair(
+      code,
+      deviceName,
+      user,
+      sourceIp,
+      () => licenseStore.pairingBlock(authStore.listFamily().length),
+    );
     if (token === null || typeof result === "string") {
+      if (result === "license_device_limit" || result === "license_required") {
+        res.status(403).json({
+          ok: false,
+          error: result,
+          message: result === "license_device_limit"
+            ? "已达到授权设备上限，请联系管理员移除旧设备或升级授权"
+            : "软件尚未激活授权，请管理员先在设置里激活",
+        });
+        return;
+      }
       if (result === "pairing_locked") {
         res.status(429).json({
           ok: false,
@@ -2057,6 +2067,10 @@ app.get("/api/license/status", wrap((req, res) => {
 app.post("/api/license/activate", wrap((req, res) => {
   const device = requireAuth(req, res);
   if (!device || !requireAdmin(device, res)) return;
+  if (!allowRate("license_activate", device.id, 20, 600_000)) {
+    rateLimited(res);
+    return;
+  }
   const code = requireStr(asBodyObj(req), "code", 4096, true)!.trim();
   const err = licenseStore.activate(code);
   if (err) {
@@ -3138,11 +3152,19 @@ function runMaintenance(): void {
   if (AUTO_BACKUP_HOURS <= 0) return;
   try {
     const backups = stateFile.listBackups();
-    const latest = backups[0] ? Date.parse(backups[0].created_at) : 0;
-    if (Date.now() - latest >= AUTO_BACKUP_HOURS * 3600_000) {
-      const backup = stateFile.createBackup(currentStateSnapshot(), "auto");
+    const autoBackups = backups.filter((b) => /-auto\d*\.json$/.test(b.name));
+    const latestAuto = autoBackups.reduce(
+      (max, b) => Math.max(max, Date.parse(b.created_at) || 0),
+      0,
+    );
+    if (Date.now() - latestAuto >= AUTO_BACKUP_HOURS * 3600_000) {
+      const backup = stateFile.createBackup(
+        currentStateSnapshot(),
+        "auto",
+        Math.max(20, AUTO_BACKUP_KEEP + 6),
+      );
       console.log(`[maintenance] 自动备份 ${backup.name}`);
-      const autos = stateFile.listBackups().filter((b) => b.name.includes("-auto."));
+      const autos = stateFile.listBackups().filter((b) => /-auto\d*\.json$/.test(b.name));
       for (const old of autos.slice(AUTO_BACKUP_KEEP)) stateFile.deleteBackup(old.name);
     }
   } catch (err) { console.error("[maintenance] 自动备份失败:", err); }

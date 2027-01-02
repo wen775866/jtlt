@@ -14,7 +14,31 @@ import path from "node:path";
 const args = process.argv.slice(2);
 function arg(name, fallback = "") {
   const i = args.indexOf(`--${name}`);
-  return i >= 0 && args[i + 1] ? args[i + 1] : fallback;
+  if (i < 0) return fallback;
+  const val = args[i + 1];
+  if (!val || val.startsWith("--")) {
+    console.error(`参数 --${name} 缺少取值`);
+    process.exit(1);
+  }
+  return val;
+}
+
+function parseExpiresDate(raw) {
+  if (!raw) return null;
+  const m = /^(\d{4})-(\d{2})-(\d{2})$/.exec(raw.trim());
+  if (!m) {
+    console.error(`--expires 格式必须是 YYYY-MM-DD（收到：${raw}）`);
+    process.exit(1);
+  }
+  const y = Number(m[1]);
+  const mo = Number(m[2]);
+  const d = Number(m[3]);
+  const dt = new Date(Date.UTC(y, mo - 1, d, 23, 59, 59));
+  if (dt.getUTCFullYear() !== y || dt.getUTCMonth() + 1 !== mo || dt.getUTCDate() !== d) {
+    console.error(`--expires 不是有效日期（收到：${raw}）`);
+    process.exit(1);
+  }
+  return dt.toISOString();
 }
 
 if (args.includes("--genkey")) {
@@ -26,8 +50,9 @@ if (args.includes("--genkey")) {
     process.exit(1);
   }
   const { publicKey, privateKey } = crypto.generateKeyPairSync("ed25519");
-  fs.mkdirSync(out, { recursive: true });
+  fs.mkdirSync(out, { recursive: true, mode: 0o700 });
   fs.writeFileSync(privPath, privateKey.export({ type: "pkcs8", format: "pem" }), { mode: 0o600 });
+  try { fs.chmodSync(privPath, 0o600); } catch { /* Windows 等忽略 */ }
   const pubPem = publicKey.export({ type: "spki", format: "pem" });
   fs.writeFileSync(pubPath, pubPem);
   const pubB64 = publicKey.export({ type: "spki", format: "der" }).toString("base64");
@@ -39,9 +64,18 @@ if (args.includes("--genkey")) {
 
 if (args.includes("--issue")) {
   const keyPath = arg("key");
-  const licensee = arg("licensee");
+  const licensee = arg("licensee").trim();
   if (!keyPath || !licensee) {
     console.error("用法：--issue --key <private.pem> --licensee <名称> [--plan standard] [--max-devices 8] [--expires YYYY-MM-DD] [--features a,b]");
+    process.exit(1);
+  }
+  if (licensee.length > 100) {
+    console.error("--licensee 长度不能超过 100 字符");
+    process.exit(1);
+  }
+  const plan = arg("plan", "standard").trim();
+  if (plan.length > 50) {
+    console.error("--plan 长度不能超过 50 字符");
     process.exit(1);
   }
   const maxDevices = Number.parseInt(arg("max-devices", "8"), 10);
@@ -49,18 +83,33 @@ if (args.includes("--issue")) {
     console.error("--max-devices 必须是 1-1000 的整数");
     process.exit(1);
   }
-  const expires = arg("expires");
+  const expiresAt = parseExpiresDate(arg("expires"));
+  const features = arg("features").split(",").map((s) => s.trim()).filter(Boolean);
+  if (features.length > 50 || features.some((f) => f.length > 64)) {
+    console.error("--features 最多 50 项，每项不超过 64 字符");
+    process.exit(1);
+  }
+  let privateKey;
+  try {
+    privateKey = crypto.createPrivateKey(fs.readFileSync(keyPath, "utf8"));
+  } catch (err) {
+    console.error(`读取私钥失败（${keyPath}）：${err instanceof Error ? err.message : err}`);
+    process.exit(1);
+  }
+  if (privateKey.asymmetricKeyType !== "ed25519") {
+    console.error(`私钥必须是 Ed25519 类型（当前：${privateKey.asymmetricKeyType}）`);
+    process.exit(1);
+  }
   const payload = {
     v: 1,
     licensee,
-    plan: arg("plan", "standard"),
+    plan,
     max_devices: maxDevices,
     issued_at: new Date().toISOString(),
-    expires_at: expires ? new Date(`${expires}T23:59:59`).toISOString() : null,
-    features: arg("features").split(",").map((s) => s.trim()).filter(Boolean),
+    expires_at: expiresAt,
+    features,
   };
   const body = Buffer.from(JSON.stringify(payload), "utf8").toString("base64url");
-  const privateKey = crypto.createPrivateKey(fs.readFileSync(keyPath, "utf8"));
   const sig = crypto.sign(null, Buffer.from(body, "utf8"), privateKey).toString("base64url");
   console.log(`${body}.${sig}`);
   process.exit(0);

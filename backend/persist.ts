@@ -382,19 +382,22 @@ export class JsonStateFile {
     return resolved;
   }
 
-  createBackup(state: PersistedState, suffix?: string): BackupMeta {
+  createBackup(state: PersistedState, suffix?: string, maxBackups = MAX_BACKUPS): BackupMeta {
     fs.mkdirSync(this.backupDir, { recursive: true });
-    const cleanSuffix = suffix ? `-${suffix.toLowerCase().replace(/[^a-z0-9]/g, "").slice(0, 8)}` : "";
-    let name = `backup-${formatBackupStamp()}${cleanSuffix}.json`;
+    const rawSuffix = suffix ? suffix.toLowerCase().replace(/[^a-z0-9]/g, "").slice(0, 8) : "";
+    const cleanSuffix = rawSuffix ? `-${rawSuffix}` : "";
+    const stamp = formatBackupStamp();
+    let name = `backup-${stamp}${cleanSuffix}.json`;
     let fullPath = path.join(this.backupDir, name);
     let seq = 1;
     while (fs.existsSync(fullPath) && seq < 100) {
-      name = `backup-${formatBackupStamp()}-${seq}.json`;
+      const seqSuffix = rawSuffix ? `-${rawSuffix.slice(0, 6)}${seq}` : `-${seq}`;
+      name = `backup-${stamp}${seqSuffix}.json`;
       fullPath = path.join(this.backupDir, name);
       seq++;
     }
     writeFileAtomic(fullPath, JSON.stringify(state, null, 2));
-    this.pruneBackups();
+    this.pruneBackups(maxBackups);
     const stat = fs.statSync(fullPath);
     return {
       name,
@@ -449,9 +452,10 @@ export class JsonStateFile {
     return true;
   }
 
-  private pruneBackups(): void {
+  private pruneBackups(maxBackups = MAX_BACKUPS): void {
+    const limit = Math.max(MAX_BACKUPS, maxBackups);
     const list = this.listBackups();
-    for (const old of list.slice(MAX_BACKUPS)) {
+    for (const old of list.slice(limit)) {
       const fullPath = this.resolveBackupPath(old.name);
       if (fullPath) {
         try { fs.rmSync(fullPath, { force: true }); } catch { /* ignore */ }

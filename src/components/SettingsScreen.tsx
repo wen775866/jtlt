@@ -495,7 +495,7 @@ function BindingCard({
               } else if (data?.error === "pairing_locked") {
                 setNotice("配对码输错太多次，5 分钟后再试");
               } else {
-                setNotice("配对码不对或已过期，请核对后重试");
+                setNotice(chineseError(data, error, "配对码不对或已过期，请核对后重试"));
               }
             }}
             className="w-full rounded-full bg-m3-primary py-2.5 text-sm font-medium text-m3-on-primary disabled:opacity-50"
@@ -1179,35 +1179,136 @@ function AuditLogCard() {
 function LicenseCard() {
   const api = fromPrefs();
   const [lic, setLic] = useState<import("../api/butlerApi").LicenseRow | null>(null);
+  const [loadErr, setLoadErr] = useState<string | null>(null);
   const [code, setCode] = useState("");
   const [notice, setNotice] = useState<string | null>(null);
+  const [confirmDeactivate, setConfirmDeactivate] = useState(false);
   const [busy, setBusy] = useState(false);
-  const reload = () => { if (api.isBound) api.licenseStatus().then(({ data }) => setLic(data?.license ?? null)); };
+  const reload = () => {
+    if (!api.isBound) return;
+    setLoadErr(null);
+    api.licenseStatus().then(({ data, error }) => {
+      if (!error && data?.ok && data.license) {
+        setLic(data.license);
+      } else {
+        setLoadErr(chineseError(data, error, "授权状态拉取失败，请检查小主机连接"));
+      }
+    });
+  };
   useEffect(reload, [api.isBound]);
+  const limitReached = Boolean(
+    lic?.activated &&
+    typeof lic.max_devices === "number" &&
+    typeof lic.device_count === "number" &&
+    lic.device_count >= lic.max_devices,
+  );
   return (
     <div className="space-y-2.5 rounded-xl border border-m3-outline-variant/40 bg-m3-surface-container-low p-4 shadow-sm">
-      <div className="text-[18px] font-semibold text-m3-on-surface">软件授权</div>
-      {!api.isBound ? <p className="text-[14px] text-m3-on-surface-variant">绑定小主机后可查看授权状态。</p>
-      : lic === null ? <p className="text-[14px] text-m3-on-surface-variant">正在拉取授权状态…</p>
-      : !lic.enabled ? <p className="text-[14px] text-m3-on-surface-variant">本机未启用授权校验，无需激活。</p>
-      : lic.activated ? (
+      <div className="flex items-center justify-between">
+        <div className="text-[18px] font-semibold text-m3-on-surface">软件授权</div>
+        {api.isBound && (
+          <button
+            type="button"
+            disabled={busy}
+            onClick={reload}
+            className="text-xs font-medium text-m3-primary disabled:opacity-50"
+          >
+            刷新
+          </button>
+        )}
+      </div>
+      {!api.isBound ? (
+        <p className="text-[14px] text-m3-on-surface-variant">绑定小主机后可查看授权状态。</p>
+      ) : lic === null ? (
+        <p className="text-[14px] text-m3-on-surface-variant">{loadErr ?? "正在拉取授权状态…"}</p>
+      ) : !lic.enabled ? (
+        <p className="text-[14px] text-m3-on-surface-variant">本机未启用授权校验，无需激活。</p>
+      ) : lic.activated ? (
+        <div className="space-y-2">
+          <p className="text-[14px] text-m3-on-surface-variant">
+            已激活：{lic.licensee} · {lic.plan} · 设备 {lic.device_count}/{lic.max_devices}
+            {lic.expires_at ? ` · 到期 ${lic.expires_at.slice(0, 10)}` : " · 永久"}
+            {lic.expired ? "（已过期）" : ""}
+            {limitReached ? "（已达设备上限）" : ""}
+          </p>
+          {confirmDeactivate ? (
+            <div className="flex items-center gap-2">
+              <span className="text-[13px] text-m3-error">
+                {lic.required ? "停用后将无法新增家人设备，确定停用？" : "确定停用本机授权？"}
+              </span>
+              <button
+                type="button"
+                disabled={busy}
+                onClick={async () => {
+                  setBusy(true);
+                  const { data, error } = await api.deactivateLicense();
+                  setBusy(false);
+                  setConfirmDeactivate(false);
+                  if (!error && data?.ok) {
+                    setNotice("已停用本机授权");
+                    reload();
+                  } else {
+                    setNotice(chineseError(data, error, "停用授权失败，请重试"));
+                  }
+                }}
+                className="rounded-full bg-m3-error px-3 py-1 text-xs font-medium text-white disabled:opacity-50"
+              >
+                确认停用
+              </button>
+              <button
+                type="button"
+                onClick={() => setConfirmDeactivate(false)}
+                className="rounded-full border border-m3-outline px-3 py-1 text-xs text-m3-primary"
+              >
+                取消
+              </button>
+            </div>
+          ) : (
+            <button
+              type="button"
+              disabled={busy}
+              onClick={() => setConfirmDeactivate(true)}
+              className="rounded-full border border-m3-outline px-3.5 py-1 text-xs font-medium text-m3-error disabled:opacity-50"
+            >
+              停用授权
+            </button>
+          )}
+        </div>
+      ) : (
         <p className="text-[14px] text-m3-on-surface-variant">
-          已激活：{lic.licensee} · {lic.plan} · 设备 {lic.device_count}/{lic.max_devices}
-          {lic.expires_at ? ` · 到期 ${lic.expires_at.slice(0, 10)}` : " · 永久"}
-          {lic.expired ? "（已过期）" : ""}
+          尚未激活{lic.required ? "，激活前不能新增家人设备" : ""}。把卖方给的授权码粘贴到下面激活（离线校验，不联网）。
         </p>
-      ) : <p className="text-[14px] text-m3-on-surface-variant">尚未激活{lic.required ? "，激活前不能新增家人设备" : ""}。把卖方给的授权码粘贴到下面激活（离线校验，不联网）。</p>}
+      )}
       {api.isBound && lic?.enabled && (
         <div className="flex gap-2">
-          <input type="text" value={code} onChange={(e) => setCode(e.target.value)} placeholder="粘贴授权码" aria-label="授权码"
-            className="h-10 flex-1 rounded-md border border-m3-outline bg-transparent px-3 text-[14px] text-m3-on-surface focus:border-m3-primary focus:outline-none" />
-          <button type="button" disabled={busy || !code.trim()} onClick={async () => {
-            setBusy(true);
-            const { data, error } = await api.activateLicense(code.trim());
-            setBusy(false);
-            if (!error && data?.ok) { setNotice("授权激活成功"); setCode(""); reload(); }
-            else setNotice(chineseError(data, error, "授权码无效，请核对后重试"));
-          }} className="rounded-full bg-m3-primary px-4 py-1.5 text-sm font-medium text-m3-on-primary disabled:opacity-50">激活</button>
+          <input
+            type="text"
+            value={code}
+            onChange={(e) => setCode(e.target.value)}
+            placeholder={lic.activated ? "粘贴新授权码以更换/续期" : "粘贴授权码"}
+            aria-label="授权码"
+            className="h-10 flex-1 rounded-md border border-m3-outline bg-transparent px-3 text-[14px] text-m3-on-surface focus:border-m3-primary focus:outline-none"
+          />
+          <button
+            type="button"
+            disabled={busy || !code.trim()}
+            onClick={async () => {
+              setBusy(true);
+              const { data, error } = await api.activateLicense(code.trim());
+              setBusy(false);
+              if (!error && data?.ok) {
+                setNotice("授权激活成功");
+                setCode("");
+                setConfirmDeactivate(false);
+                reload();
+              } else {
+                setNotice(chineseError(data, error, "授权码无效，请核对后重试"));
+              }
+            }}
+            className="rounded-full bg-m3-primary px-4 py-1.5 text-sm font-medium text-m3-on-primary disabled:opacity-50"
+          >
+            激活
+          </button>
         </div>
       )}
       {notice && <p className="text-[13px] text-m3-on-surface-variant">{notice}</p>}
