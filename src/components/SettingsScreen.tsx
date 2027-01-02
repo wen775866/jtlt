@@ -1,6 +1,8 @@
 import { useEffect, useState } from "react";
 import {
   ButlerApi,
+  chineseBackendText,
+  chineseError,
   clearPrefs,
   fromPrefs,
   loadPrefs,
@@ -22,8 +24,8 @@ interface ServiceOption {
 }
 
 const DEFAULT_OPTIONS: ServiceOption[] = [
-  { key: "ai_reminder", name: "家庭AI管家（提醒）", desc: "规则引擎提醒（语音转文字待接通）", memoryGb: 0.35, recommended: true, implemented: true },
-  { key: "chat", name: "家庭聊天", desc: "纯文本，记录不占手机空间", memoryGb: 0.3, recommended: true, implemented: true },
+  { key: "ai_reminder", name: "家庭AI管家（提醒）", desc: "规则引擎提醒，语音转文字已接通（需后端安装离线识别模型）", memoryGb: 0.35, recommended: true, implemented: true },
+  { key: "chat", name: "家庭聊天", desc: "文字、图片和语音，记录不占手机空间", memoryGb: 0.3, recommended: true, implemented: true },
   { key: "files", name: "文件共享", desc: "说明书、通知、家庭资料", memoryGb: 0.15, recommended: true, implemented: true },
   { key: "password", name: "密码保险箱", desc: "家庭账号统一管理", memoryGb: 0.05, recommended: true, implemented: true },
   { key: "album", name: "家庭相册", desc: "手机照片备份", memoryGb: 0.2, recommended: true, implemented: true },
@@ -48,15 +50,20 @@ export function SettingsScreen({
   const initial = loadPrefs();
   const [bound, setBound] = useState(Boolean(initial.base_url && initial.token));
   const [demoAdmin, setDemoAdmin] = useState(false);
-  const [boundRole, setBoundRole] = useState(initial.role);
+  // 角色以 /api/me 最新结果为准：确认前先按普通成员处理，
+  // 避免缓存里是管理员、实际已被降级时误显管理员区
+  const [boundRole, setBoundRole] = useState("");
+  const [roleChecked, setRoleChecked] = useState(false);
   const [authNotice, setAuthNotice] = useState<string | null>(null);
   const [adminUnlocked, setAdminUnlocked] = useState(false);
 
-  const isAdmin = bound ? boundRole === "admin" : demoAdmin;
+  const isAdmin = bound ? roleChecked && boundRole === "admin" : demoAdmin;
 
   useEffect(() => {
     if (!bound) {
       setAuthNotice(null);
+      setRoleChecked(false);
+      setBoundRole("");
       return;
     }
     let active = true;
@@ -64,11 +71,24 @@ export function SettingsScreen({
       if (!active) return;
       const role = data?.me?.role ?? "";
       if (!error && data?.ok && (role === "admin" || role === "member")) {
-        savePrefs({ role, user: data.me?.user ?? initial.user });
+        savePrefs({
+          role,
+          user: data.me?.user ?? loadPrefs().user,
+          device_id: data.me?.id ?? loadPrefs().device_id,
+        });
         setBoundRole(role);
+        setRoleChecked(true);
+        if (role !== "admin") setAdminUnlocked(false);
         setAuthNotice(null);
       } else if (!error && data?.error === "unauthorized") {
+        setRoleChecked(true);
+        setBoundRole("");
+        setAdminUnlocked(false);
         setAuthNotice("本机绑定已失效（可能已被管理员移除），请先解除绑定再重新绑定");
+      } else {
+        // 连不上时不拿缓存角色冒充：管理员区先隐藏，重进本页会再确认
+        setRoleChecked(false);
+        setAuthNotice("暂时连不上小主机，无法确认你的角色，管理员区先隐藏；检查连接后重进本页");
       }
     });
     return () => {
@@ -92,9 +112,18 @@ export function SettingsScreen({
       />
 
       <BindingCard
+        confirmedRole={bound ? (roleChecked ? boundRole : "") : ""}
         onBindingChanged={(isNowBound, role) => {
           setBound(isNowBound);
-          setBoundRole(role);
+          // 刚绑定时角色来自后端当次响应，可直接采用；刷新令牌不带角色时保留已确认的；
+          // 之后进设置页仍会用 /api/me 复核
+          if (!isNowBound) {
+            setBoundRole("");
+            setRoleChecked(false);
+          } else if (role === "admin" || role === "member") {
+            setBoundRole(role);
+            setRoleChecked(true);
+          }
           if (!isNowBound) {
             setAdminUnlocked(false);
             setAuthNotice(null);
@@ -125,6 +154,7 @@ export function SettingsScreen({
           />
         ) : (
           <div className="space-y-3">
+            <UpdateCheckCard />
             <ServiceConfigCard />
             <MemberManageCard />
             <BackupCard onRestored={() => onBindingChanged?.()} />
@@ -233,11 +263,11 @@ function PersonalSettingsCard({
                 setNotice(`昵称已改为「${data.device.user}」`);
                 onRenamed();
               } else if (data?.error === "nickname_taken") {
-                setNotice(data.message || "昵称已被占用或为保留词，请换一个");
+                setNotice(chineseError(data, error, "昵称已被占用或为保留词，请换一个"));
               } else if (data?.error === "unauthorized") {
                 setNotice("登录已失效，请重新绑定设备");
               } else {
-                setNotice(data?.message || "修改昵称失败，请检查小主机连接");
+                setNotice(chineseError(data, error, "修改昵称失败，请检查小主机连接"));
               }
             }}
             className="rounded-full border border-m3-outline px-4 py-1.5 text-sm font-medium text-m3-primary disabled:opacity-50"
@@ -248,7 +278,7 @@ function PersonalSettingsCard({
       )}
 
       <div className="text-[12px] text-m3-on-surface-variant">
-        家庭 AI 管家 v0.4.0 · 所有提醒和聊天仅保存在家里设备上，不经第三方平台。
+        家庭 AI 管家 v0.4.1 · 所有提醒和聊天仅保存在家里设备上，不经第三方平台。
       </div>
 
       {notice && <p className="text-[13px] text-m3-on-surface-variant">{notice}</p>}
@@ -257,15 +287,19 @@ function PersonalSettingsCard({
 }
 
 function BindingCard({
+  confirmedRole,
   onBindingChanged,
 }: {
+  /** /api/me 确认过的角色；"" = 还没确认（先按成员显示，不露管理员入口）。 */
+  confirmedRole: string;
   onBindingChanged: (isNowBound: boolean, role: string) => void;
 }) {
   const prefs = loadPrefs();
   const [boundBase, setBoundBase] = useState(prefs.base_url);
   const [boundToken, setBoundToken] = useState(prefs.token);
   const [boundUser, setBoundUser] = useState(prefs.user);
-  const [boundRole, setBoundRole] = useState(prefs.role);
+  const [confirmRotate, setConfirmRotate] = useState(false);
+  const boundRole = confirmedRole;
   const [address, setAddress] = useState("");
   const [code, setCode] = useState("");
   const [nickname, setNickname] = useState("");
@@ -282,7 +316,7 @@ function BindingCard({
       {isBound ? (
         <>
           <div className="whitespace-pre-line text-[14px] text-m3-on-surface">
-            {`已绑定：${boundBase}\n${boundUser} · ${boundRole === "admin" ? "管理员" : "成员"}`}
+            {`已绑定：${boundBase}\n${boundUser} · ${boundRole === "admin" ? "管理员" : boundRole === "member" ? "成员" : "正在确认角色…"}`}
           </div>
 
           {boundRole === "admin" && (
@@ -324,6 +358,55 @@ function BindingCard({
             </>
           )}
 
+          {confirmRotate ? (
+            <div className="space-y-2 rounded-xl border border-m3-primary/40 bg-m3-surface-container p-3">
+              <p className="text-[14px] text-m3-on-surface">
+                确认刷新令牌？刷新后旧令牌立即失效，本机自动换用新令牌；如果旧令牌被别人拿到了，这样就能让它作废。
+              </p>
+              <div className="flex gap-2">
+                <button
+                  type="button"
+                  disabled={busy}
+                  onClick={async () => {
+                    setBusy(true);
+                    const { data, error } = await new ButlerApi(boundBase, boundToken).rotateToken();
+                    setBusy(false);
+                    setConfirmRotate(false);
+                    if (!error && data?.ok && data.token) {
+                      savePrefs({ token: data.token });
+                      setBoundToken(data.token);
+                      setNotice("令牌已刷新，旧令牌已失效，本机已自动换用新令牌");
+                      onBindingChanged(true, boundRole);
+                    } else {
+                      setNotice(
+                        `刷新令牌失败：${chineseError(data, error, "请检查小主机连接后重试")}`,
+                      );
+                    }
+                  }}
+                  className="rounded-full bg-m3-primary px-5 py-2 text-sm font-medium text-m3-on-primary disabled:opacity-50"
+                >
+                  确认刷新
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setConfirmRotate(false)}
+                  className="rounded-full border border-m3-outline px-5 py-2 text-sm font-medium text-m3-primary"
+                >
+                  取消
+                </button>
+              </div>
+            </div>
+          ) : (
+            <button
+              type="button"
+              disabled={busy}
+              onClick={() => setConfirmRotate(true)}
+              className="w-full rounded-full border border-m3-outline py-2.5 text-sm font-medium text-m3-primary disabled:opacity-50"
+            >
+              刷新令牌（旧令牌立即失效）
+            </button>
+          )}
+
           <button
             type="button"
             onClick={() => {
@@ -331,8 +414,8 @@ function BindingCard({
               setBoundBase("");
               setBoundToken("");
               setBoundUser("");
-              setBoundRole("");
               setFamilyCode(null);
+              setConfirmRotate(false);
               onBindingChanged(false, "");
               setNotice("已解除绑定，本机令牌已清除");
             }}
@@ -382,7 +465,7 @@ function BindingCard({
               } else if (error) {
                 setNotice("连不上小主机，检查地址和 Wi-Fi 是否同一局域网");
               } else if (data?.error === "nickname_taken") {
-                setNotice(data.message ?? "昵称已被家人占用，换一个再绑定");
+                setNotice(chineseError(data, error, "昵称已被家人占用，换一个再绑定"));
               } else if (data?.ok) {
                 const base = normalizeBaseUrl(address);
                 const token = String(data.token ?? "");
@@ -404,7 +487,6 @@ function BindingCard({
                 setBoundBase(base);
                 setBoundToken(token);
                 setBoundUser(user);
-                setBoundRole(role);
                 setCode("");
                 onBindingChanged(true, role);
                 setNotice(`绑定成功，你是${role === "admin" ? "管理员" : "成员"}`);
@@ -512,11 +594,11 @@ function MemberManageCard() {
                           if (dev.id === myId && data.device) savePrefs({ user: data.device.user });
                           reload();
                         } else if (data?.error === "nickname_taken") {
-                          setNotice(data.message || "昵称已被占用或为保留词，请换一个");
+                          setNotice(chineseError(data, error, "昵称已被占用或为保留词，请换一个"));
                         } else if (data?.error === "unauthorized") {
                           setNotice("登录已失效，请重新绑定设备");
                         } else {
-                          setNotice(data?.message || "修改昵称失败");
+                          setNotice(chineseError(data, error, "修改昵称失败"));
                         }
                       }}
                       className="rounded-full bg-m3-primary px-3 py-1 text-xs font-medium text-m3-on-primary disabled:opacity-50"
@@ -821,7 +903,7 @@ function ServiceConfigCard() {
             setBusy(false);
             if (!error && data?.need === "confirm") {
               setPendingInstallConfirm(true);
-              setNotice(data.message || "确认要保存所选服务方案吗？");
+              setNotice(chineseBackendText(data.message, "确认要保存所选服务方案吗？"));
             } else if (data?.error === "service_not_implemented") {
               setNotice("所选服务包含规划中项目，暂未实现");
             } else if (data?.error === "over_budget") {
@@ -857,6 +939,7 @@ function ServiceConfigCard() {
 function BackupCard({ onRestored }: { onRestored: () => void }) {
   const api = fromPrefs();
   const [backups, setBackups] = useState<BackupMetaRow[]>([]);
+  const [backupsLoaded, setBackupsLoaded] = useState(false);
   const [confirmRestore, setConfirmRestore] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
@@ -864,6 +947,7 @@ function BackupCard({ onRestored }: { onRestored: () => void }) {
   const reload = async () => {
     if (!api.isBound) return;
     const { data, error } = await api.listBackups();
+    setBackupsLoaded(true);
     if (!error && data?.ok && data.backups) {
       setBackups(data.backups);
     } else if (!error && data?.error === "unauthorized") {
@@ -918,7 +1002,9 @@ function BackupCard({ onRestored }: { onRestored: () => void }) {
           </div>
 
           {backups.length === 0 ? (
-            <p className="text-[13px] text-m3-on-surface-variant">暂无备份文件。</p>
+            <p className="text-[13px] text-m3-on-surface-variant">
+              {backupsLoaded ? "暂无备份文件，点「立即备份」创建第一份。" : "正在拉取备份列表…"}
+            </p>
           ) : (
             <div className="space-y-2">
               {backups.slice(0, 8).map((b) => (
@@ -1014,11 +1100,13 @@ function BackupCard({ onRestored }: { onRestored: () => void }) {
 function AuditLogCard() {
   const api = fromPrefs();
   const [entries, setEntries] = useState<AuditEntryRow[]>([]);
+  const [entriesLoaded, setEntriesLoaded] = useState(false);
   const [notice, setNotice] = useState<string | null>(null);
 
   const reload = async () => {
     if (!api.isBound) return;
     const { data, error } = await api.auditLogs();
+    setEntriesLoaded(true);
     if (!error && data?.ok && data.entries) {
       setEntries(data.entries);
       setNotice(null);
@@ -1050,7 +1138,9 @@ function AuditLogCard() {
           绑定小主机后，配对、改角色、踢人、改名、备份恢复等关键操作都会记录在这里。
         </p>
       ) : entries.length === 0 ? (
-        <p className="text-[13px] text-m3-on-surface-variant">{notice ?? "暂无记录。"}</p>
+        <p className="text-[13px] text-m3-on-surface-variant">
+          {notice ?? (entriesLoaded ? "暂无记录。" : "正在拉取审计日志…")}
+        </p>
       ) : (
         <div className="max-h-56 space-y-1.5 overflow-y-auto pr-1">
           {entries.slice(0, 30).map((e) => (
@@ -1067,6 +1157,55 @@ function AuditLogCard() {
   );
 }
 
+function UpdateCheckCard() {
+  const api = fromPrefs();
+  const [busy, setBusy] = useState(false);
+  const [result, setResult] = useState<string | null>(null);
+
+  return (
+    <div className="space-y-2.5 rounded-xl border border-m3-outline-variant/40 bg-m3-surface-container-low p-4 shadow-sm">
+      <div className="text-[18px] font-semibold text-m3-on-surface">版本与更新</div>
+      <p className="text-[13px] text-m3-on-surface-variant">
+        网页前端 v0.4.1。点下面按钮查看小主机后端版本和是否有新版。
+      </p>
+      <button
+        type="button"
+        disabled={busy || !api.isBound}
+        onClick={async () => {
+          setBusy(true);
+          setResult("正在检查更新…");
+          const { data, error } = await api.updateCheck();
+          setBusy(false);
+          if (!error && data?.ok) {
+            const current = data.current_version || "未知";
+            const latest = data.latest_version || "未知";
+            const lines = [
+              `后端当前版本：${current}`,
+              `最新版本：${latest}`,
+              data.update_available
+                ? "有新版本可用，请按部署说明更新小主机后端"
+                : "已经是最新版本",
+            ];
+            if (data.message) lines.push(data.message);
+            setResult(lines.join("\n"));
+          } else {
+            setResult(`检查更新失败：${chineseError(data, error, "请检查小主机连接后重试")}`);
+          }
+        }}
+        className="w-full rounded-full bg-m3-primary py-2.5 text-sm font-medium text-m3-on-primary disabled:opacity-50"
+      >
+        {busy ? "检查中…" : "检查更新"}
+      </button>
+      {!api.isBound && (
+        <p className="text-[13px] text-m3-on-surface-variant">绑定小主机后才能检查后端更新。</p>
+      )}
+      {result && (
+        <p className="whitespace-pre-line text-[13px] text-m3-on-surface-variant">{result}</p>
+      )}
+    </div>
+  );
+}
+
 function NetworkInfoCard() {
   const api = fromPrefs();
   const [healthText, setHealthText] = useState("尚未检测");
@@ -1078,7 +1217,11 @@ function NetworkInfoCard() {
       action={api.isBound ? "检测连通性" : null}
       onAction={() => {
         api.health().then(({ data, error }) => {
-          setHealthText(!error && data?.ok ? "正常在线" : "连不上后端");
+          if (!error && data?.ok) {
+            setHealthText(data.version ? `正常在线（后端 v${data.version}）` : "正常在线");
+          } else {
+            setHealthText("连不上后端");
+          }
         });
       }}
     />

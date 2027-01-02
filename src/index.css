@@ -16,6 +16,8 @@
   --color-m3-outline: #79747e;
   --color-m3-outline-variant: #cac4d0;
   --color-m3-error: #b3261e;
+  --color-m3-error-container: #f9dedc;
+  --color-m3-on-error-container: #410e0b;
 }
 
 html,

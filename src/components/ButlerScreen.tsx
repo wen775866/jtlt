@@ -1,6 +1,7 @@
 import { useEffect, useState } from "react";
 import { Plus } from "lucide-react";
-import { fromPrefs, loadPrefs, type ReminderItem } from "../api/butlerApi";
+import { chineseError, fromPrefs, loadPrefs, type ReminderItem } from "../api/butlerApi";
+import { blobToBase64, type VoiceRecording } from "../api/wavRecorder";
 import { InfoCard } from "./InfoCard";
 import { WeChatInputBar } from "./WeChatInputBar";
 
@@ -16,15 +17,54 @@ const REPEAT_OPTIONS = [
   { value: "", label: "不重复" },
   { value: "daily", label: "每天" },
   { value: "weekly", label: "每周" },
-  { value: "monthly", label: "每月" },
+  { value: "monthly", label: "每月（按提醒日期）" },
+  { value: "yearly", label: "每年（按提醒月日，如生日）" },
+  { value: "lunar", label: "每年农历（月日按下面所选日期填写）" },
 ];
+
+const ADVANCE_OPTIONS = [
+  { value: 0, label: "不提前提醒" },
+  { value: 5, label: "提前 5 分钟" },
+  { value: 10, label: "提前 10 分钟" },
+  { value: 15, label: "提前 15 分钟" },
+  { value: 30, label: "提前 30 分钟" },
+  { value: 60, label: "提前 60 分钟" },
+];
+
+const LUNAR_MONTHS = ["正月", "二月", "三月", "四月", "五月", "六月", "七月", "八月", "九月", "十月", "冬月", "腊月"];
+const LUNAR_DAY_ONES = ["", "一", "二", "三", "四", "五", "六", "七", "八", "九"];
+
+function lunarDayLabel(day: number): string {
+  if (day >= 1 && day <= 10) return day === 10 ? "初十" : `初${LUNAR_DAY_ONES[day]}`;
+  if (day > 10 && day < 20) return `十${LUNAR_DAY_ONES[day - 10]}`;
+  if (day === 20) return "二十";
+  if (day > 20 && day < 30) return `廿${LUNAR_DAY_ONES[day - 20]}`;
+  if (day === 30) return "三十";
+  return `${day}日`;
+}
 
 function repeatLabel(rep?: string | null): string | null {
   if (!rep) return null;
   if (rep === "daily") return "每天";
   if (rep === "weekly") return "每周";
+  const monthly = /^monthly:(\d{1,2})$/.exec(rep);
+  if (monthly) return `每月${Number(monthly[1])}日`;
   if (rep.startsWith("monthly")) return "每月";
+  const yearly = /^yearly:(\d{2})-(\d{2})$/.exec(rep);
+  if (yearly) return `每年${Number(yearly[1])}月${Number(yearly[2])}日`;
+  const lunar = /^lunar:(\d{2})-(\d{2})$/.exec(rep);
+  if (lunar) {
+    const month = LUNAR_MONTHS[Number(lunar[1]) - 1];
+    if (month) return `每年农历${month}${lunarDayLabel(Number(lunar[2]))}`;
+    return `每年农历 ${lunar[1]}-${lunar[2]}`;
+  }
   return "重复";
+}
+
+/** repeat 字段的种类部分（monthly:15 → monthly），表单下拉用。 */
+function repeatKind(rep?: string | null): string {
+  if (!rep) return "";
+  return rep.split(":")[0];
 }
 
 function toLocalDatetimeInput(iso?: string | null): string {
@@ -68,6 +108,10 @@ export function ButlerScreen({ bindingVersion = 0 }: { bindingVersion?: number }
   const [formMatter, setFormMatter] = useState("");
   const [formTime, setFormTime] = useState(toLocalDatetimeInput());
   const [formRepeat, setFormRepeat] = useState("");
+  const [formAdvance, setFormAdvance] = useState(0);
+  const [formRepeatUntil, setFormRepeatUntil] = useState("");
+  const [asrBusy, setAsrBusy] = useState(false);
+  const [voicePrefill, setVoicePrefill] = useState<{ text: string; nonce: number } | null>(null);
 
   const loadAll = (tab: FilterTab = filter) => {
     if (!api.isBound) {
@@ -171,6 +215,8 @@ export function ButlerScreen({ bindingVersion = 0 }: { bindingVersion?: number }
     setFormMatter("");
     setFormTime(toLocalDatetimeInput());
     setFormRepeat("");
+    setFormAdvance(0);
+    setFormRepeatUntil("");
     setFormOpen(true);
   };
 
@@ -188,7 +234,9 @@ export function ButlerScreen({ bindingVersion = 0 }: { bindingVersion?: number }
     }
     setFormMatter(r.matter);
     setFormTime(toLocalDatetimeInput(r.trigger_at));
-    setFormRepeat(r.repeat?.startsWith("monthly") ? "monthly" : r.repeat || "");
+    setFormRepeat(repeatKind(r.repeat));
+    setFormAdvance(r.advance_minutes ?? 0);
+    setFormRepeatUntil(r.repeat_until ? r.repeat_until.slice(0, 10) : "");
     setFormOpen(true);
   };
 
@@ -199,10 +247,22 @@ export function ButlerScreen({ bindingVersion = 0 }: { bindingVersion?: number }
       return;
     }
     const triggerAt = formTime.length === 16 ? `${formTime}:00` : formTime;
-    const repeat =
-      formRepeat === "monthly"
-        ? `monthly:${new Date(triggerAt).getDate() || 1}`
-        : formRepeat || null;
+    // 编辑且重复种类没变时保留原后缀（农历的月日和公历触发日期对不上，不能按触发日期重算）
+    const originalRepeat = editing?.repeat || null;
+    let repeat: string | null = null;
+    if (formRepeat) {
+      if (originalRepeat && repeatKind(originalRepeat) === formRepeat && originalRepeat.includes(":")) {
+        repeat = originalRepeat;
+      } else if (formRepeat === "monthly") {
+        repeat = `monthly:${new Date(triggerAt).getDate() || 1}`;
+      } else if (formRepeat === "yearly" || formRepeat === "lunar") {
+        repeat = `${formRepeat}:${triggerAt.slice(5, 10)}`;
+      } else {
+        repeat = formRepeat;
+      }
+    }
+    const advanceMinutes = formAdvance > 0 ? formAdvance : 0;
+    const repeatUntil = repeat && formRepeatUntil ? formRepeatUntil : null;
     const chosen =
       familyTargets.find((o) => o.key === formTargetKey) ?? {
         key: "self",
@@ -215,7 +275,15 @@ export function ButlerScreen({ bindingVersion = 0 }: { bindingVersion?: number }
         setReminders((prev) =>
           prev.map((r) =>
             r.id === editing.id
-              ? { ...r, target: chosen.target, matter, trigger_at: triggerAt, repeat }
+              ? {
+                  ...r,
+                  target: chosen.target,
+                  matter,
+                  trigger_at: triggerAt,
+                  repeat,
+                  advance_minutes: advanceMinutes,
+                  repeat_until: repeatUntil,
+                }
               : r,
           ),
         );
@@ -228,6 +296,8 @@ export function ButlerScreen({ bindingVersion = 0 }: { bindingVersion?: number }
             matter,
             trigger_at: triggerAt,
             repeat,
+            advance_minutes: advanceMinutes,
+            repeat_until: repeatUntil,
             status: "confirmed",
           },
           ...prev,
@@ -250,12 +320,16 @@ export function ButlerScreen({ bindingVersion = 0 }: { bindingVersion?: number }
           matter,
           trigger_at: triggerAt,
           repeat,
+          advance_minutes: advanceMinutes,
+          repeat_until: repeatUntil,
         })
       : await api.createReminder({
           ...targetPayload,
           matter,
           trigger_at: triggerAt,
           repeat,
+          advance_minutes: advanceMinutes,
+          repeat_until: repeatUntil,
           confirmed: true,
         });
     setBusy(false);
@@ -275,7 +349,45 @@ export function ButlerScreen({ bindingVersion = 0 }: { bindingVersion?: number }
     } else if (res.data?.error === "rate_limited") {
       setNotice("操作太频繁，请稍后再试");
     } else {
-      setNotice("保存失败，请检查时间和网络");
+      setNotice(chineseError(res.data, res.error, "保存失败，请检查时间和网络"));
+    }
+  };
+
+  // 语音 → 后端离线 ASR 转文字 → 填回输入框，用户确认后再走文字提醒流程
+  const sendVoice = async (recording: VoiceRecording) => {
+    if (!api.isBound) {
+      setNotice("演示模式不能用语音，绑定小主机后就能按住说话设提醒");
+      return;
+    }
+    if (asrBusy) return;
+    setAsrBusy(true);
+    setNotice("正在识别语音…");
+    try {
+      const audioBase64 = await blobToBase64(recording.blob);
+      const { data, error, status } = await api.asrTranscribe(audioBase64);
+      if (!error && data?.ok && typeof data.text === "string") {
+        const text = data.text.trim();
+        if (!text) {
+          setNotice("没听清，请靠近一点再说一遍，或用文字输入");
+          return;
+        }
+        setVoicePrefill({ text, nonce: Date.now() });
+        setNotice(`已识别：「${text}」，确认没错就点发送`);
+        return;
+      }
+      // 503 = 后端还没装离线识别模型等未就绪情况，把后端说明原样告诉用户
+      if (status === 503 || data?.error === "asr_not_ready") {
+        setNotice(
+          data?.message ||
+            "语音识别还没准备好：小主机上还没安装离线识别模型，请管理员安装后再试，先用文字输入",
+        );
+        return;
+      }
+      setNotice(`语音识别失败：${chineseError(data, error, "请再说一遍或用文字输入")}`);
+    } catch {
+      setNotice("语音识别失败，请再说一遍或用文字输入");
+    } finally {
+      setAsrBusy(false);
     }
   };
 
@@ -515,6 +627,39 @@ export function ButlerScreen({ bindingVersion = 0 }: { bindingVersion?: number }
                   </option>
                 ))}
               </select>
+              {formRepeat === "lunar" && (
+                <p className="text-[12px] text-m3-on-surface-variant">
+                  {editing && repeatKind(editing.repeat) === "lunar"
+                    ? `农历月日保持已保存的（${repeatLabel(editing.repeat) ?? "每年农历"}），上面的日期是下一次提醒时间`
+                    : "新建时按上面所选日期的月日作为农历月日（如选 8 月 15 日 = 每年农历八月十五）"}
+                </p>
+              )}
+              <select
+                value={formAdvance}
+                onChange={(e) => setFormAdvance(Number(e.target.value))}
+                aria-label="提前提醒"
+                className="h-10 w-full rounded-md border border-m3-outline bg-m3-surface px-3 text-[15px] text-m3-on-surface focus:border-m3-primary focus:outline-none"
+              >
+                {ADVANCE_OPTIONS.map((o) => (
+                  <option key={o.value} value={o.value}>
+                    {o.label}
+                  </option>
+                ))}
+                {formAdvance > 0 && !ADVANCE_OPTIONS.some((o) => o.value === formAdvance) && (
+                  <option value={formAdvance}>提前 {formAdvance} 分钟</option>
+                )}
+              </select>
+              {formRepeat && (
+                <label className="block text-[12px] text-m3-on-surface-variant">
+                  重复到哪天为止（不填 = 一直重复）
+                  <input
+                    type="date"
+                    value={formRepeatUntil}
+                    onChange={(e) => setFormRepeatUntil(e.target.value)}
+                    className="mt-1 h-10 w-full rounded-md border border-m3-outline bg-m3-surface px-3 text-[15px] text-m3-on-surface focus:border-m3-primary focus:outline-none"
+                  />
+                </label>
+              )}
               <div className="flex gap-2 pt-1">
                 <button
                   type="button"
@@ -550,6 +695,12 @@ export function ButlerScreen({ bindingVersion = 0 }: { bindingVersion?: number }
             const tags: string[] = [];
             const rep = repeatLabel(reminder.repeat);
             if (rep) tags.push(rep);
+            if (reminder.advance_minutes && reminder.advance_minutes > 0) {
+              tags.push(`提前${reminder.advance_minutes}分钟`);
+            }
+            if (reminder.repeat_until) {
+              tags.push(`到${reminder.repeat_until.slice(0, 10)}为止`);
+            }
             if (reminder.status === "triggered") tags.push("已到时");
             if (reminder.status === "pending") tags.push("待确认");
             if (reminder.status === "done") tags.push("已完成");
@@ -728,9 +879,17 @@ export function ButlerScreen({ bindingVersion = 0 }: { bindingVersion?: number }
       </div>
 
       <WeChatInputBar
-        placeholder="说一句话设提醒，如：半小时后提醒我关火"
+        placeholder={asrBusy ? "正在识别语音…" : "说一句话设提醒，如：半小时后提醒我关火"}
         onSendText={sendText}
-        onSendVoice={(msg) => setNotice(msg ?? "语音功能待接通，先用文字")}
+        onSendVoice={sendVoice}
+        onVoiceError={(msg) => setNotice(msg)}
+        voiceEnabled={api.isBound && !asrBusy}
+        voiceDisabledHint={
+          asrBusy
+            ? "上一句还在识别中，请稍等"
+            : "演示模式不能用语音，绑定小主机后就能按住说话设提醒"
+        }
+        prefill={voicePrefill}
         quickActions={[
           { label: "手动新建提醒", onClick: openCreateForm },
           { label: "查看历史记录", onClick: () => setFilter("history") },

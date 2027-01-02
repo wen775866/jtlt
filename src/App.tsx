@@ -121,7 +121,7 @@ export function App() {
     >
       <div className="relative flex h-full w-full max-w-md flex-col bg-m3-surface shadow-sm">
         {activeDue && (
-          <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/40 p-4">
+          <div className="fixed inset-0 z-50 flex items-center justify-center bg-m3-on-surface/40 p-4">
             <div className="w-full max-w-sm space-y-3 rounded-2xl bg-m3-surface p-5 shadow-xl">
               <div className="flex items-center gap-2 text-m3-primary">
                 <Bell className="h-5 w-5" />

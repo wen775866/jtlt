@@ -71,6 +71,12 @@ export function FamilyScreen({
 
       {notice && <p className="text-[14px] text-m3-error">{notice}</p>}
 
+      {api.isBound && members !== null && members.length === 0 && !notice && (
+        <p className="text-[14px] text-m3-on-surface-variant">
+          暂无家人名单。让家人在「设置」里用配对码绑定小主机后，就会出现在这里。
+        </p>
+      )}
+
       <div className="space-y-2.5 pt-1">
         {shown.map((member, idx) => {
           const isMe = member.id === myId && myId !== 0;

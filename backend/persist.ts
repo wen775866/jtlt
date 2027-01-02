@@ -112,6 +112,15 @@ export function validatePersistedState(value: unknown): PersistedState {
       if (!checkNextId(auth, "nextCodeId", codeIds)) bad();
     }
     if (auth.lockedUntilMs !== undefined && !isNonNegNumber(auth.lockedUntilMs)) bad();
+    if (auth.pairLocks !== undefined) {
+      if (!Array.isArray(auth.pairLocks)) bad();
+      for (const pair of auth.pairLocks as unknown[]) {
+        if (
+          !Array.isArray(pair) || pair.length !== 2 ||
+          !isStr(pair[0]) || !isNonNegNumber(pair[1])
+        ) bad();
+      }
+    }
   }
 
   if (state.reminders !== undefined) {
@@ -132,6 +141,15 @@ export function validatePersistedState(value: unknown): PersistedState {
         !isStr(rem.trigger_at) ||
         Number.isNaN(new Date(rem.trigger_at as string).getTime()) ||
         !(rem.repeat === undefined || isStrOrNull(rem.repeat)) ||
+        (typeof rem.repeat === "string" && rem.repeat !== "" &&
+          !/^(daily|weekly|monthly(:([1-9]|[12]\d|3[01]))?|yearly:(0[1-9]|1[0-2])-(0[1-9]|[12]\d|3[01])|lunar:(0[1-9]|1[0-2])-(0[1-9]|[12]\d|30))$/.test(rem.repeat)) ||
+        !(rem.advance_minutes === undefined ||
+          (typeof rem.advance_minutes === "number" &&
+            Number.isInteger(rem.advance_minutes) &&
+            rem.advance_minutes >= 0 && rem.advance_minutes <= 10080)) ||
+        !(rem.repeat_until === undefined || isStrOrNull(rem.repeat_until)) ||
+        (typeof rem.repeat_until === "string" &&
+          Number.isNaN(new Date(rem.repeat_until).getTime())) ||
         !isStr(rem.status) || !REMINDER_STATUSES.has(rem.status as string) ||
         !isStr(rem.created_at)
       ) bad();
@@ -164,6 +182,10 @@ export function validatePersistedState(value: unknown): PersistedState {
         !isIdOrNullOrUndef(msg.to_device_id) ||
         !isStr(msg.sender) ||
         !isStr(msg.text) ||
+        !(msg.kind === undefined || msg.kind === "text" || msg.kind === "image" || msg.kind === "voice") ||
+        !isIdOrNullOrUndef(msg.file_id) ||
+        !(msg.file_name === undefined || isStrOrNull(msg.file_name)) ||
+        !(msg.duration_sec === undefined || msg.duration_sec === null || isNonNegNumber(msg.duration_sec)) ||
         !isStr(msg.created_at)
       ) bad();
       ids.push(msg.id as number);
@@ -176,6 +198,18 @@ export function validatePersistedState(value: unknown): PersistedState {
         if (!isPlainObject(d)) bad();
         const entry = d as Record<string, unknown>;
         if (!isPosInt(entry.id) || !isStr(entry.channel)) bad();
+      }
+    }
+    if (chat.reads !== undefined) {
+      if (!Array.isArray(chat.reads)) bad();
+      for (const r of chat.reads as unknown[]) {
+        if (!isPlainObject(r)) bad();
+        const entry = r as Record<string, unknown>;
+        if (
+          !isPosInt(entry.device_id) || !isStr(entry.channel) ||
+          !(typeof entry.last_read_id === "number" &&
+            Number.isInteger(entry.last_read_id) && entry.last_read_id >= 0)
+        ) bad();
       }
     }
   }

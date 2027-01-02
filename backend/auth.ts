@@ -69,7 +69,10 @@ export interface AuthSnapshot {
   nextCodeId: number;
   devices: DeviceRecord[];
   codes: PairingCodeRecord[];
+  /** 旧版全局配对锁定截止（epoch ms）；新版按来源 IP 锁定，见 pairLocks。 */
   lockedUntilMs: number;
+  /** 按来源 IP 的配对锁定：[ip, lockedUntilMs]，只落盘未过期的锁定。 */
+  pairLocks?: Array<[string, number]>;
 }
 
 export class AuthStore {
@@ -78,8 +81,9 @@ export class AuthStore {
   private nextCodeId = 1;
   private devices = new Map<number, DeviceRecord>();
   private codes: PairingCodeRecord[] = [];
-  private failures: number[] = [];
-  private lockedUntilMs = 0;
+  /** 配对失败按来源 IP 分开计数/锁定：一个 IP 输错多次不连累其他家人。 */
+  private failuresByIp = new Map<string, number[]>();
+  private lockedUntilByIp = new Map<string, number>();
 
   constructor(
     snapshot?: AuthSnapshot | null,
@@ -94,14 +98,23 @@ export class AuthStore {
     this.nextCodeId = 1;
     this.devices.clear();
     this.codes = [];
-    this.failures = [];
-    this.lockedUntilMs = 0;
+    this.failuresByIp.clear();
+    this.lockedUntilByIp.clear();
     if (snapshot) {
       this.nextDeviceId = snapshot.nextDeviceId || 1;
       this.nextCodeId = snapshot.nextCodeId || 1;
       for (const d of snapshot.devices || []) this.devices.set(d.id, { ...d, revoked_at: d.revoked_at ?? null });
       this.codes = snapshot.codes || [];
-      this.lockedUntilMs = snapshot.lockedUntilMs || 0;
+      const now = Date.now();
+      for (const [ip, until] of snapshot.pairLocks || []) {
+        if (typeof ip === "string" && typeof until === "number" && until > now) {
+          this.lockedUntilByIp.set(ip, until);
+        }
+      }
+      // 旧备份的全局锁定只迁移到「未知来源」一档，不再连累所有 IP
+      if ((snapshot.lockedUntilMs || 0) > now && !this.lockedUntilByIp.has("")) {
+        this.lockedUntilByIp.set("", snapshot.lockedUntilMs);
+      }
     }
   }
 
@@ -111,12 +124,16 @@ export class AuthStore {
   }
 
   snapshot(): AuthSnapshot {
+    const now = Date.now();
+    const pairLocks = Array.from(this.lockedUntilByIp.entries())
+      .filter(([, until]) => until > now);
     return {
       nextDeviceId: this.nextDeviceId,
       nextCodeId: this.nextCodeId,
       devices: Array.from(this.devices.values()),
       codes: this.codes,
-      lockedUntilMs: this.lockedUntilMs,
+      lockedUntilMs: this.lockedUntilByIp.get("") || 0,
+      pairLocks,
     };
   }
 
@@ -179,9 +196,11 @@ export class AuthStore {
     code: string,
     deviceName: string,
     user: string,
+    sourceIp = "",
   ): [string | null, PublicDevice | string] {
     const now = Date.now();
-    if (now < this.lockedUntilMs) {
+    const ip = sourceIp || "";
+    if (now < (this.lockedUntilByIp.get(ip) || 0)) {
       return [null, "pairing_locked"];
     }
     const candidateHash = sha256(code);
@@ -195,18 +214,21 @@ export class AuthStore {
     }
 
     if (!matched) {
-      this.failures = this.failures.filter((t) => now - t < PAIR_LOCK_SECONDS * 1000);
-      this.failures.push(now);
-      if (this.failures.length >= MAX_PAIR_FAILURES) {
-        this.lockedUntilMs = now + PAIR_LOCK_SECONDS * 1000;
-        this.failures = [];
+      const failures = (this.failuresByIp.get(ip) || [])
+        .filter((t) => now - t < PAIR_LOCK_SECONDS * 1000);
+      failures.push(now);
+      if (failures.length >= MAX_PAIR_FAILURES) {
+        this.lockedUntilByIp.set(ip, now + PAIR_LOCK_SECONDS * 1000);
+        this.failuresByIp.delete(ip);
         this.changed();
         return [null, "pairing_locked"];
       }
+      this.failuresByIp.set(ip, failures);
       return [null, "invalid_code"];
     }
 
-    this.failures = [];
+    this.failuresByIp.delete(ip);
+    this.lockedUntilByIp.delete(ip);
     matched.used_at = nowLocalIso();
     // 清理已使用/过期配对码
     this.codes = this.codes.filter((c) => c.used_at === null && c.expires_at > now);
@@ -243,6 +265,20 @@ export class AuthStore {
       }
     }
     return null;
+  }
+
+  /**
+   * 轮换本设备令牌：生成新令牌并立即作废旧令牌（哈希直接替换）。
+   * 令牌不设强制过期，怀疑泄露时由本人在设置里主动轮换。
+   * 设备不存在/已移除返回 null。
+   */
+  rotateToken(deviceId: number): string | null {
+    const d = this.devices.get(deviceId);
+    if (!d || d.revoked_at !== null) return null;
+    const token = crypto.randomBytes(32).toString("base64url");
+    d.token_hash = sha256(token);
+    this.changed();
+    return token;
   }
 
   getDevice(deviceId: number): PublicDevice | null {

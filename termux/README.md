@@ -56,17 +56,29 @@ bash termux/start.sh
 
 ## 开机自启
 
-另外安装 **Termux:Boot**（和 Termux 同一来源安装）并打开一次，
-之后手机重启会自动启动后端（安装脚本已把自启脚本写到 `~/.termux/boot/jtlt.sh`）。
+另外安装 **Termux:Boot** 并打开一次，之后手机重启会自动启动后端
+（安装脚本已把自启脚本写到 `~/.termux/boot/jtlt.sh`）。注意：
+
+- Termux:Boot 必须和 Termux **同一来源**安装（都从 F-Droid 或都从官网），
+  来源不同签名不一致，Boot 无法拉起 Termux。
+- 装好后**打开一次** Termux:Boot（不用做任何设置），系统才会允许它开机运行；
+  部分国产 ROM 还要在设置里允许 Termux:Boot 与 Termux「自启动/后台运行」，
+  并把两者的电池优化设为不限制。
+- 自启脚本会先保持唤醒（wakelock）再后台启动后端，日志写到
+  `~/jtlt-data/server.log`；重启后连不上时先看这个日志。
+- 验证方法：重启手机，等一两分钟，浏览器打开
+  `http://手机IP:3000/api/health` 能返回 `{"ok":true,...}` 即自启成功。
 
 ## 更新
 
 ```bash
 bash termux/update.sh
-bash termux/start.sh
 ```
 
-数据在 `~/jtlt-data`，更新代码不会丢。备份数据就是备份这个目录。
+更新脚本拉新代码、重装依赖后会**自动重启后端并做健康检查**，
+不用再手动 `bash termux/start.sh`；健康检查没过会打印日志尾部和
+回滚提示。数据在 `~/jtlt-data`，更新代码不会丢，家人 APK 不用重新绑定。
+备份数据就是备份这个目录。
 
 ## 常见问题
 

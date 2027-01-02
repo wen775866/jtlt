@@ -99,15 +99,16 @@ private fun displayNameOf(context: Context, uri: Uri): String {
     return name.ifBlank { "上传文件" }
 }
 
-private fun errorText(json: JSONObject?, err: String?): String = when {
-    json?.optString("message")?.isNotBlank() == true -> json.optString("message")
-    json?.optString("error") == "service_disabled" -> "这个服务未启用，请管理员在设置里勾选"
-    json?.optString("error") == "unauthorized" -> "登录已失效，请去设置重新绑定"
-    json?.optString("error") == "too_large" -> "文件超过上限"
-    json?.optString("error") == "too_many_downloads" -> "同时进行的下载已达上限，请等完成后再试"
-    err == "not_bound" -> "还没绑定小主机，去设置绑定"
-    err != null -> "连接失败：$err"
-    else -> "操作失败"
+private fun errorText(json: JSONObject?, err: String?): String =
+    ButlerApi.errorMessage(json, err, "操作失败")
+
+/** 后端 last_error 可能是中文说明也可能是英文 code，code 要映射中文再展示 */
+private fun lastErrorText(raw: String): String = when {
+    raw.isBlank() -> ""
+    raw.any { it.code in 0x4E00..0x9FFF } -> raw
+    else -> ButlerApi.errorMessage(
+        JSONObject().put("error", raw), null, "下载失败，请重试"
+    )
 }
 
 @Composable
@@ -331,7 +332,7 @@ private fun NasFilesSection(
                         notice = null
                     }
                 } else {
-                    notice = "下载失败：${err ?: ""}"
+                    notice = "下载失败：${errorText(null, err)}"
                 }
             }
         }
@@ -1214,7 +1215,7 @@ private fun DownloadsSection(api: ButlerApi, main: Handler) {
                             } else "下载中 ${formatSize(row.received)}"
                         "done" -> "已完成 ${formatSize(row.received)}"
                         "cancelled" -> "已取消"
-                        else -> "失败${if (row.error.isNotBlank()) "：${row.error}" else ""}"
+                        else -> "失败${if (row.error.isNotBlank()) "：${lastErrorText(row.error)}" else ""}"
                     }
                     Text(statusText, color = MaterialTheme.colorScheme.onSurfaceVariant)
                     Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -1236,7 +1237,7 @@ private fun DownloadsSection(api: ButlerApi, main: Handler) {
                                 api.nasDownloadToFile("/api/downloads/${row.id}/file", dest) { ok, err ->
                                     main.post {
                                         notice = if (ok) "已保存到手机：${dest.absolutePath}"
-                                        else "保存失败：${err ?: ""}"
+                                        else "保存失败：${errorText(null, err)}"
                                     }
                                 }
                             }) { Text("保存到手机") }

@@ -105,6 +105,7 @@ export function mimeOf(name: string): string {
     ".mp4": "video/mp4", ".m4v": "video/x-m4v", ".mov": "video/quicktime",
     ".webm": "video/webm", ".mkv": "video/x-matroska", ".avi": "video/x-msvideo",
     ".mp3": "audio/mpeg", ".wav": "audio/wav", ".flac": "audio/flac",
+    ".m4a": "audio/mp4", ".ogg": "audio/ogg",
     ".pdf": "application/pdf", ".txt": "text/plain; charset=utf-8",
     ".md": "text/markdown; charset=utf-8", ".json": "application/json",
     ".zip": "application/zip", ".doc": "application/msword",
@@ -265,6 +266,14 @@ export class NasStore {
     this.vaultSessions.clear();
     this.applySnapshot(snapshot);
     this.changed();
+  }
+
+  /**
+   * 落盘失败回滚专用：只恢复元数据，不取消正在进行的下载、不清保险箱会话，
+   * 也不触发落盘（调用方 wrap 已保证磁盘仍是回滚前状态）。
+   */
+  rollbackToSnapshot(snapshot?: NasSnapshot | null): void {
+    this.applySnapshot(snapshot);
   }
 
   snapshot(): NasSnapshot {

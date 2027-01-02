@@ -1,5 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import {
+  chineseBackendText,
+  chineseError,
   fromPrefs,
   loadPrefs,
   savePrefs,
@@ -27,14 +29,9 @@ function formatSize(bytes: number): string {
 }
 
 function errText(data: { message?: string; error?: string } | null, error: string | null): string {
-  if (data?.message) return data.message;
-  if (data?.error === "service_disabled") return "这个服务未启用，请管理员在设置里勾选";
-  if (data?.error === "unauthorized") return "登录已失效，请去设置重新绑定";
-  if (data?.error === "too_large") return "文件超过上限";
-  if (data?.error === "too_many_downloads") return "同时进行的下载已达上限，请等完成后再试";
-  if (error === "not_bound") return "还没绑定小主机，去设置绑定";
-  if (error === "timeout") return "上传超时，请检查网络后重试";
-  return error ? `连接失败：${error}` : "操作失败";
+  // 统一中文映射，不把英文错误码/网络报错裸展示给家人
+  if (error === "timeout" && !data?.error) return "上传超时，请检查网络后重试";
+  return chineseError(data, error, "操作失败，请检查小主机连接后重试");
 }
 
 function isHttpUrl(raw: string): boolean {
@@ -145,6 +142,7 @@ export function ServicesScreen({ bindingVersion = 0 }: { bindingVersion?: number
 function NasFiles({ category }: { category: string }) {
   const api = fromPrefs();
   const [files, setFiles] = useState<NasFileRow[]>([]);
+  const [filesLoaded, setFilesLoaded] = useState(false);
   const [notice, setNotice] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
   const [uploadPct, setUploadPct] = useState<number | null>(null);
@@ -154,6 +152,7 @@ function NasFiles({ category }: { category: string }) {
 
   const reload = useCallback(async () => {
     const { data, error } = await api.nasList(category);
+    setFilesLoaded(true);
     if (!error && data?.ok && data.files) {
       setFiles(data.files);
       setNotice(data.files.length === 0 ? "还没有内容，点下面按钮上传。" : null);
@@ -229,6 +228,9 @@ function NasFiles({ category }: { category: string }) {
         {uploadPct !== null ? `上传中 ${uploadPct}%…` : busy ? "处理中…" : uploadLabel}
       </button>
       {notice && <p className="text-sm text-m3-on-surface-variant">{notice}</p>}
+      {!filesLoaded && !notice && (
+        <p className="text-sm text-m3-on-surface-variant">正在拉取内容…</p>
+      )}
       {preview && (
         <div className={cardCls}>
           <p className="font-semibold text-m3-on-surface">{preview.name}</p>
@@ -623,6 +625,11 @@ function Vault({ isAdmin }: { isAdmin: boolean }) {
               </button>
             </div>
           )}
+          {entries.length === 0 && (
+            <p className="text-sm text-m3-on-surface-variant">
+              暂无条目，点「新增条目」把家里账号存进来。
+            </p>
+          )}
           {entries.map((row) => (
             <div key={row.id} className={cardCls}>
               <p className="font-semibold text-m3-on-surface">{row.title}</p>
@@ -714,6 +721,7 @@ function Vault({ isAdmin }: { isAdmin: boolean }) {
 function SmartHome({ isAdmin }: { isAdmin: boolean }) {
   const api = fromPrefs();
   const [devices, setDevices] = useState<SmartDeviceRow[]>([]);
+  const [devicesLoaded, setDevicesLoaded] = useState(false);
   const [notice, setNotice] = useState<string | null>(null);
   const [name, setName] = useState("");
   const [onUrl, setOnUrl] = useState("");
@@ -731,6 +739,7 @@ function SmartHome({ isAdmin }: { isAdmin: boolean }) {
 
   const reload = useCallback(async () => {
     const { data, error } = await api.smartDevices();
+    setDevicesLoaded(true);
     if (!error && data?.ok && data.devices) setDevices(data.devices);
     else setNotice(errText(data, error));
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -806,6 +815,14 @@ function SmartHome({ isAdmin }: { isAdmin: boolean }) {
           </button>
         </div>
       )}
+      {devicesLoaded && devices.length === 0 && (
+        <p className="text-sm text-m3-on-surface-variant">
+          {isAdmin ? "暂无设备，在上面添加第一个（如客厅灯）。" : "暂无设备，请管理员添加。"}
+        </p>
+      )}
+      {!devicesLoaded && !notice && (
+        <p className="text-sm text-m3-on-surface-variant">正在拉取设备列表…</p>
+      )}
       {devices.map((row) => (
         <div key={row.id} className={cardCls}>
           <div className="flex items-center justify-between gap-2">
@@ -814,7 +831,9 @@ function SmartHome({ isAdmin }: { isAdmin: boolean }) {
               <p className="text-[13px] text-m3-on-surface-variant">
                 {row.kind === "http" ? `局域网设备 (${row.method ?? "GET"})` : "演示设备"} ·{" "}
                 {row.state === "on" ? "已打开" : row.state === "off" ? "已关闭" : "状态未知"}
-                {row.last_error ? ` · ${row.last_error}` : ""}
+                {row.last_error
+                  ? ` · ${chineseBackendText(row.last_error, "上次操作失败，请检查设备地址和网络")}`
+                  : ""}
               </p>
             </div>
             <button
@@ -962,6 +981,7 @@ function SmartHome({ isAdmin }: { isAdmin: boolean }) {
 function Downloads() {
   const api = fromPrefs();
   const [downloads, setDownloads] = useState<DownloadRow[]>([]);
+  const [downloadsLoaded, setDownloadsLoaded] = useState(false);
   const [notice, setNotice] = useState<string | null>(null);
   const [url, setUrl] = useState("");
   const [confirmDeleteId, setConfirmDeleteId] = useState<number | null>(null);
@@ -969,6 +989,7 @@ function Downloads() {
 
   const reload = useCallback(async () => {
     const { data, error } = await api.downloads();
+    setDownloadsLoaded(true);
     if (!error && data?.ok && data.downloads) setDownloads(data.downloads);
     else setNotice(errText(data, error));
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -1021,6 +1042,12 @@ function Downloads() {
         </button>
       </div>
       {notice && <p className="text-sm text-m3-on-surface-variant">{notice}</p>}
+      {downloadsLoaded && downloads.length === 0 && (
+        <p className="text-sm text-m3-on-surface-variant">暂无下载任务，把直链粘贴到上面就能开始。</p>
+      )}
+      {!downloadsLoaded && !notice && (
+        <p className="text-sm text-m3-on-surface-variant">正在拉取下载任务…</p>
+      )}
       {downloads.map((row) => (
         <div key={row.id} className={cardCls}>
           <p className="font-semibold text-m3-on-surface">{row.name}</p>
@@ -1033,7 +1060,7 @@ function Downloads() {
                 ? `已完成 ${formatSize(row.received)}`
                 : row.status === "cancelled"
                   ? "已取消"
-                  : `失败${row.error ? `：${row.error}` : ""}`}
+                  : `失败：${chineseBackendText(row.error, "请检查链接是否有效后重试")}`}
           </p>
           <div className="flex flex-wrap gap-2">
             {row.status === "downloading" && (

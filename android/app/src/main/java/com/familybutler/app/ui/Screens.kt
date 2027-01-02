@@ -1,8 +1,19 @@
 package com.familybutler.app.ui
 
+import android.Manifest
 import android.content.Context
+import android.content.pm.PackageManager
+import android.graphics.Bitmap
+import android.graphics.BitmapFactory
+import android.media.MediaPlayer
+import android.net.Uri
 import android.os.Handler
 import android.os.Looper
+import android.provider.OpenableColumns
+import android.util.Base64
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.detectTapGestures
@@ -16,6 +27,8 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
@@ -24,8 +37,11 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
+import androidx.compose.material.icons.filled.Image
 import androidx.compose.material.icons.filled.Keyboard
 import androidx.compose.material.icons.filled.Mic
+import androidx.compose.material.icons.filled.Pause
+import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.Card
@@ -43,15 +59,21 @@ import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
@@ -59,8 +81,11 @@ import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.familybutler.app.net.ButlerApi
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
+import kotlinx.coroutines.launch
+import java.io.File
 import org.json.JSONObject
 import java.text.SimpleDateFormat
 import java.util.Date
@@ -69,8 +94,13 @@ import java.util.Locale
 data class OpenChatTarget(
     val key: String,
     val name: String,
-    val peerDeviceId: Long?
+    val peerDeviceId: Long?,
+    val peerReadUpTo: Long? = null
 )
+
+/** 界面统一错误文案：后端 code/传输异常都映射中文，不裸显英文 */
+private fun apiErrorText(json: JSONObject?, err: String?, fallback: String): String =
+    ButlerApi.errorMessage(json, err, fallback)
 
 @Composable
 private fun InfoCard(
@@ -92,18 +122,78 @@ private fun InfoCard(
     }
 }
 
+/**
+ * 微信式输入栏：文字 / 按住说话（真录音，16kHz WAV）/ 选图（聊天页）。
+ * onSendVoice 收到 WAV 字节与时长秒数，处理完回调 done(ok)。
+ * voiceMaxSeconds：管家语音识别上限 20 秒，聊天语音 60 秒，到时自动停并发送。
+ */
 @Composable
 fun WeChatInputBar(
     onSendText: (String, (Boolean) -> Unit) -> Unit,
-    onSendVoice: () -> Unit,
+    onSendVoice: (ByteArray, Int, (Boolean) -> Unit) -> Unit,
     placeholder: String = "发送消息",
-    modifier: Modifier = Modifier
+    modifier: Modifier = Modifier,
+    voiceMaxSeconds: Int = 60,
+    onVoiceNotice: (String) -> Unit = {},
+    onPickImage: (() -> Unit)? = null
 ) {
+    val context = LocalContext.current
+    val scope = rememberCoroutineScope()
     // 默认停在文字输入模式，方便老人/家人直接输入
     var voiceMode by remember { mutableStateOf(false) }
     var text by remember { mutableStateOf("") }
     var recording by remember { mutableStateOf(false) }
+    var recordSeconds by remember { mutableStateOf(0) }
     var sending by remember { mutableStateOf(false) }
+    val recorder = remember(voiceMaxSeconds) { WavRecorder(voiceMaxSeconds) }
+    var timerJob by remember { mutableStateOf<Job?>(null) }
+    // 本次按压是否已处理（自动停发送后，松手不要再发一次）
+    var pressHandled by remember { mutableStateOf(false) }
+
+    DisposableEffect(Unit) {
+        onDispose {
+            timerJob?.cancel()
+            recorder.cancel()
+        }
+    }
+
+    val micPermission = rememberLauncherForActivityResult(
+        ActivityResultContracts.RequestPermission()
+    ) { granted ->
+        if (!granted) {
+            onVoiceNotice("没有录音权限，发不了语音。请在手机系统设置里允许本应用使用麦克风，再按住说话")
+        } else {
+            onVoiceNotice("录音权限已允许，再按住说话")
+        }
+    }
+
+    fun finishRecording(send: Boolean) {
+        if (pressHandled) return
+        pressHandled = true
+        timerJob?.cancel()
+        timerJob = null
+        recording = false
+        if (!send) {
+            recorder.cancel()
+            return
+        }
+        // stop() 要等录音线程收尾，放后台线程避免卡界面
+        sending = true
+        Thread {
+            val result = recorder.stop()
+            Handler(Looper.getMainLooper()).post {
+                if (result == null) {
+                    sending = false
+                    onVoiceNotice("录音太短了，按住多说一会儿再松开")
+                } else {
+                    onSendVoice(result.wavBytes, result.durationSec) { ok ->
+                        sending = false
+                        if (!ok) { /* 失败提示由调用方 notice 给出 */ }
+                    }
+                }
+            }
+        }.start()
+    }
 
     Surface(modifier.fillMaxWidth(), tonalElevation = 2.dp) {
         Row(
@@ -126,20 +216,51 @@ fun WeChatInputBar(
                             if (recording) MaterialTheme.colorScheme.primaryContainer
                             else MaterialTheme.colorScheme.surfaceVariant
                         )
-                        .pointerInput(Unit) {
+                        .pointerInput(sending) {
+                            if (sending) return@pointerInput
                             detectTapGestures(
                                 onPress = {
+                                    if (context.checkSelfPermission(Manifest.permission.RECORD_AUDIO)
+                                        != PackageManager.PERMISSION_GRANTED
+                                    ) {
+                                        micPermission.launch(Manifest.permission.RECORD_AUDIO)
+                                        return@detectTapGestures
+                                    }
+                                    pressHandled = false
+                                    if (!recorder.start()) {
+                                        onVoiceNotice("录音启动失败，麦克风可能被其他应用占用")
+                                        return@detectTapGestures
+                                    }
                                     recording = true
-                                    tryAwaitRelease()
-                                    recording = false
-                                    onSendVoice()
+                                    recordSeconds = 0
+                                    timerJob = scope.launch {
+                                        val startedAt = System.currentTimeMillis()
+                                        while (true) {
+                                            delay(250)
+                                            val elapsed =
+                                                ((System.currentTimeMillis() - startedAt) / 1000).toInt()
+                                            recordSeconds = elapsed
+                                            if (elapsed >= voiceMaxSeconds) {
+                                                onVoiceNotice("已录满 $voiceMaxSeconds 秒，自动发送")
+                                                finishRecording(send = true)
+                                                break
+                                            }
+                                        }
+                                    }
+                                    val released = tryAwaitRelease()
+                                    // 正常松开才发送；手势被取消（滑走/来电）则丢弃
+                                    finishRecording(send = released)
                                 }
                             )
                         },
                     contentAlignment = Alignment.Center
                 ) {
                     Text(
-                        if (recording) "松开 发送" else "按住 说话",
+                        when {
+                            sending -> "发送中…"
+                            recording -> "松开 发送（已录 ${recordSeconds} 秒）"
+                            else -> "按住 说话"
+                        },
                         fontSize = 17.sp,
                         fontWeight = FontWeight.SemiBold
                     )
@@ -167,6 +288,11 @@ fun WeChatInputBar(
                     modifier = Modifier.padding(start = 8.dp)
                 ) { Text(if (sending) "发送中" else "发送") }
             }
+            if (onPickImage != null) {
+                IconButton(onClick = onPickImage, enabled = !sending) {
+                    Icon(Icons.Filled.Image, contentDescription = "发送图片")
+                }
+            }
         }
     }
 }
@@ -177,7 +303,10 @@ private data class ConversationRow(
     val name: String,
     val lastId: Long,
     val lastMessage: String,
-    val lastTime: String
+    val lastTime: String,
+    // 后端未读数（旧后端没有此字段时为 null，回退本地已读判断）
+    val unreadCount: Int? = null,
+    val peerReadUpTo: Long? = null
 )
 
 private fun chatTime(createdAt: String): String =
@@ -188,15 +317,24 @@ private data class ChatMsg(
     val deviceId: Long,
     val sender: String,
     val text: String,
-    val createdAt: String
+    val createdAt: String,
+    val kind: String = "text", // text / image / voice
+    val fileId: Long? = null,
+    val fileName: String = "",
+    val durationSec: Int = 0
 )
 
 private fun parseChatMsg(json: JSONObject): ChatMsg = ChatMsg(
     id = json.optLong("id"),
     deviceId = json.optLong("device_id"),
     sender = json.optString("sender"),
-    text = json.optString("text"),
-    createdAt = json.optString("created_at")
+    text = if (json.isNull("text")) "" else json.optString("text"),
+    createdAt = json.optString("created_at"),
+    kind = json.optString("kind", "text").ifBlank { "text" },
+    fileId = if (json.isNull("file_id")) null
+        else json.optLong("file_id").takeIf { it > 0L },
+    fileName = if (json.isNull("file_name")) "" else json.optString("file_name"),
+    durationSec = json.optInt("duration_sec", 0)
 )
 
 @Composable
@@ -262,13 +400,24 @@ fun ChatScreen(
                         err == null && json?.optBoolean("ok") == true && arr != null -> {
                             conversations = (0 until arr.length()).map { i ->
                                 val o = arr.getJSONObject(i)
+                                val lastMsg = if (o.isNull("last_message")) "" else o.optString("last_message")
                                 ConversationRow(
                                     key = o.optString("key"),
                                     peerDeviceId = if (o.isNull("peer_device_id")) null else o.optLong("peer_device_id"),
                                     name = o.optString("name"),
                                     lastId = o.optLong("last_id"),
-                                    lastMessage = if (o.isNull("last_message")) "" else o.optString("last_message"),
-                                    lastTime = if (o.isNull("last_time")) "" else o.optString("last_time")
+                                    lastMessage = lastMsg.ifBlank {
+                                        when (o.optString("last_kind")) {
+                                            "image" -> "[图片]"
+                                            "voice" -> "[语音]"
+                                            else -> lastMsg
+                                        }
+                                    },
+                                    lastTime = if (o.isNull("last_time")) "" else o.optString("last_time"),
+                                    unreadCount = if (o.has("unread_count") && !o.isNull("unread_count"))
+                                        o.optInt("unread_count") else null,
+                                    peerReadUpTo = if (o.has("peer_read_up_to") && !o.isNull("peer_read_up_to"))
+                                        o.optLong("peer_read_up_to") else null
                                 )
                             }
                             listNotice = null
@@ -328,12 +477,15 @@ fun ChatScreen(
         LazyColumn(Modifier.fillMaxSize()) {
             items(shown, key = { it.key }) { conv ->
                 val readId = prefs.getLong("read_${conv.key}", 0L)
-                val unread = api.isBound && conv.lastId > readId
+                val unread = api.isBound &&
+                    (conv.unreadCount?.let { it > 0 } ?: (conv.lastId > readId))
                 Row(
                     Modifier
                         .fillMaxWidth()
                         .clickable {
-                            openTarget = OpenChatTarget(conv.key, conv.name, conv.peerDeviceId)
+                            openTarget = OpenChatTarget(
+                                conv.key, conv.name, conv.peerDeviceId, conv.peerReadUpTo
+                            )
                         }
                         .padding(horizontal = 16.dp, vertical = 12.dp),
                     verticalAlignment = Alignment.CenterVertically
@@ -349,13 +501,32 @@ fun ChatScreen(
                             Text(conv.name.take(1), fontSize = 21.sp, fontWeight = FontWeight.Bold)
                         }
                         if (unread) {
-                            Box(
-                                Modifier
-                                    .size(12.dp)
-                                    .align(Alignment.TopEnd)
-                                    .clip(CircleShape)
-                                    .background(MaterialTheme.colorScheme.error)
-                            )
+                            val count = conv.unreadCount
+                            if (count != null && count > 0) {
+                                Box(
+                                    Modifier
+                                        .align(Alignment.TopEnd)
+                                        .clip(RoundedCornerShape(10.dp))
+                                        .background(MaterialTheme.colorScheme.error)
+                                        .padding(horizontal = 5.dp, vertical = 1.dp),
+                                    contentAlignment = Alignment.Center
+                                ) {
+                                    Text(
+                                        if (count > 99) "99+" else count.toString(),
+                                        fontSize = 11.sp,
+                                        color = Color.White,
+                                        fontWeight = FontWeight.Bold
+                                    )
+                                }
+                            } else {
+                                Box(
+                                    Modifier
+                                        .size(12.dp)
+                                        .align(Alignment.TopEnd)
+                                        .clip(CircleShape)
+                                        .background(MaterialTheme.colorScheme.error)
+                                )
+                            }
                         }
                     }
                     Column(
@@ -399,6 +570,115 @@ private fun ConversationHeader(name: String, onBack: () -> Unit) {
     HorizontalDivider()
 }
 
+/** 选图文件信息：显示名/大小/MIME（拿不到大小返回 -1，上传时流式再卡 10MB） */
+private fun queryUriInfo(context: Context, uri: Uri): Triple<String, Long, String> {
+    var name = ""
+    var size = -1L
+    try {
+        context.contentResolver.query(uri, null, null, null, null)?.use { cursor ->
+            if (cursor.moveToFirst()) {
+                val nameIdx = cursor.getColumnIndex(OpenableColumns.DISPLAY_NAME)
+                if (nameIdx >= 0) name = cursor.getString(nameIdx) ?: ""
+                val sizeIdx = cursor.getColumnIndex(OpenableColumns.SIZE)
+                if (sizeIdx >= 0 && !cursor.isNull(sizeIdx)) size = cursor.getLong(sizeIdx)
+            }
+        }
+    } catch (_: Exception) {
+        // 拿不到就用默认名，后端会清洗
+    }
+    val mime = try {
+        context.contentResolver.getType(uri) ?: "image/jpeg"
+    } catch (_: Exception) {
+        "image/jpeg"
+    }
+    if (name.isBlank()) {
+        val ext = when (mime) {
+            "image/png" -> "png"
+            "image/gif" -> "gif"
+            "image/webp" -> "webp"
+            else -> "jpg"
+        }
+        name = "photo-${System.currentTimeMillis()}.$ext"
+    }
+    return Triple(name, size, mime)
+}
+
+/** 大图采样解码：最长边压到约 1024px，防 OOM */
+private fun decodeSampledBitmap(bytes: ByteArray): Bitmap? {
+    return try {
+        val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+        BitmapFactory.decodeByteArray(bytes, 0, bytes.size, bounds)
+        var sample = 1
+        var w = bounds.outWidth
+        var h = bounds.outHeight
+        while (w / 2 >= 1024 || h / 2 >= 1024) {
+            w /= 2; h /= 2; sample *= 2
+        }
+        val opts = BitmapFactory.Options().apply { inSampleSize = sample }
+        BitmapFactory.decodeByteArray(bytes, 0, bytes.size, opts)
+    } catch (_: Exception) {
+        null
+    }
+}
+
+@Composable
+private fun ChatImageContent(
+    api: ButlerApi,
+    fileId: Long,
+    fileName: String,
+    imageCache: MutableMap<Long, Bitmap>,
+    onPreview: (Bitmap) -> Unit
+) {
+    val main = remember { Handler(Looper.getMainLooper()) }
+    var failed by remember(fileId) { mutableStateOf(false) }
+    val bitmap = imageCache[fileId]
+    LaunchedEffect(fileId) {
+        if (imageCache.containsKey(fileId)) return@LaunchedEffect
+        api.chatDownloadAttachment(fileId) { bytes, err ->
+            if (err != null || bytes == null) {
+                main.post { failed = true }
+            } else {
+                Thread {
+                    val decoded = decodeSampledBitmap(bytes)
+                    main.post {
+                        if (decoded != null) {
+                            if (imageCache.size > 40) imageCache.clear()
+                            imageCache[fileId] = decoded
+                        } else {
+                            failed = true
+                        }
+                    }
+                }.start()
+            }
+        }
+    }
+    when {
+        bitmap != null -> {
+            val aspect = bitmap.width.toFloat() / bitmap.height.coerceAtLeast(1)
+            val widthDp = minOf(220f, 300f * aspect).coerceAtLeast(80f)
+            Image(
+                bitmap = bitmap.asImageBitmap(),
+                contentDescription = fileName.ifBlank { "图片" },
+                contentScale = ContentScale.Fit,
+                modifier = Modifier
+                    .width(widthDp.dp)
+                    .clip(RoundedCornerShape(8.dp))
+                    .clickable { onPreview(bitmap) }
+            )
+        }
+        failed -> Text(
+            "[图片加载失败，点开会话重试]",
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+            modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp)
+        )
+        else -> Text(
+            "图片加载中…",
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+            modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp)
+        )
+    }
+}
+
 @Composable
 private fun LiveConversationScreen(
     target: OpenChatTarget,
@@ -417,8 +697,40 @@ private fun LiveConversationScreen(
     var loaded by remember(target.key) { mutableStateOf(false) }
     var lastId by remember(target.key) { mutableStateOf(0L) }
     var pendingDelete by remember(target.key) { mutableStateOf<ChatMsg?>(null) }
+    // 已读回执：device_id -> last_read_id；私聊先用会话列表带过来的 peer_read_up_to 垫底
+    var readReceipts by remember(target.key) {
+        mutableStateOf<Map<Long, Long>>(
+            if (target.peerDeviceId != null && target.peerReadUpTo != null)
+                mapOf(target.peerDeviceId to target.peerReadUpTo)
+            else emptyMap()
+        )
+    }
+    var lastMarkedRead by remember(target.key) { mutableStateOf(0L) }
+    var playingVoiceId by remember(target.key) { mutableStateOf<Long?>(null) }
+    var loadingVoiceId by remember(target.key) { mutableStateOf<Long?>(null) }
+    var previewBitmap by remember(target.key) { mutableStateOf<Bitmap?>(null) }
+    val imageCache = remember(target.key) { mutableStateMapOf<Long, Bitmap>() }
     val main = remember { Handler(Looper.getMainLooper()) }
     val listState = rememberLazyListState()
+    var mediaPlayer by remember(target.key) { mutableStateOf<MediaPlayer?>(null) }
+
+    DisposableEffect(target.key) {
+        onDispose {
+            try { mediaPlayer?.release() } catch (_: Exception) { }
+            mediaPlayer = null
+        }
+    }
+
+    fun markRead(upTo: Long) {
+        if (upTo <= lastMarkedRead) return
+        lastMarkedRead = upTo
+        api.markChatRead(target.peerDeviceId, upTo) { json, err ->
+            if (err != null || json?.optBoolean("ok") != true) {
+                // 失败就回退，下轮轮询再报一次
+                main.post { if (lastMarkedRead == upTo) lastMarkedRead = upTo - 1 }
+            }
+        }
+    }
 
     fun applyUpdate(incoming: List<ChatMsg>, deletedArr: org.json.JSONArray?) {
         if (deletedArr != null && deletedArr.length() > 0) {
@@ -437,6 +749,137 @@ private fun LiveConversationScreen(
                 val curRead = prefs.getLong("read_${target.key}", 0L)
                 if (maxId > curRead) {
                     prefs.edit().putLong("read_${target.key}", maxId).apply()
+                }
+                // 打开着会话看到新消息即标记已读（本地 + 后端）
+                markRead(maxId)
+            }
+        }
+    }
+
+    fun applyReceipts(json: JSONObject?) {
+        val arr = json?.optJSONArray("read_receipts") ?: return
+        val map = mutableMapOf<Long, Long>()
+        for (i in 0 until arr.length()) {
+            val o = arr.optJSONObject(i) ?: continue
+            val deviceId = o.optLong("device_id")
+            if (deviceId > 0L) map[deviceId] = o.optLong("last_read_id")
+        }
+        if (map.isNotEmpty()) readReceipts = map
+    }
+
+    fun stopVoice() {
+        try { mediaPlayer?.stop() } catch (_: Exception) { }
+        try { mediaPlayer?.reset() } catch (_: Exception) { }
+        playingVoiceId = null
+    }
+
+    fun playVoiceFile(msg: ChatMsg, file: File) {
+        val player = mediaPlayer ?: MediaPlayer().also { mediaPlayer = it }
+        try {
+            player.reset()
+            player.setDataSource(file.absolutePath)
+            player.setOnPreparedListener {
+                loadingVoiceId = null
+                playingVoiceId = msg.id
+                it.start()
+            }
+            player.setOnCompletionListener {
+                playingVoiceId = null
+            }
+            player.setOnErrorListener { _, _, _ ->
+                loadingVoiceId = null
+                playingVoiceId = null
+                notice = "这条语音播放失败"
+                true
+            }
+            player.prepareAsync()
+        } catch (_: Exception) {
+            loadingVoiceId = null
+            playingVoiceId = null
+            notice = "这条语音播放失败"
+        }
+    }
+
+    fun toggleVoice(msg: ChatMsg) {
+        val fileId = msg.fileId ?: run {
+            notice = "这条语音文件不存在了"
+            return
+        }
+        if (playingVoiceId == msg.id) {
+            stopVoice()
+            return
+        }
+        stopVoice()
+        val cacheFile = File(context.cacheDir, "chat-voice-$fileId.wav")
+        if (cacheFile.exists() && cacheFile.length() > 0L) {
+            loadingVoiceId = msg.id
+            playVoiceFile(msg, cacheFile)
+            return
+        }
+        loadingVoiceId = msg.id
+        api.chatDownloadAttachmentToFile(fileId, cacheFile) { ok, err ->
+            main.post {
+                if (ok) {
+                    playVoiceFile(msg, cacheFile)
+                } else {
+                    loadingVoiceId = null
+                    notice = "语音下载失败：${apiErrorText(null, err, "小主机连不上")}"
+                }
+            }
+        }
+    }
+
+    fun sendAttachmentMessage(
+        kind: String,
+        fileId: Long,
+        durationSec: Int?,
+        done: (Boolean) -> Unit
+    ) {
+        api.sendChatMessage(
+            text = null,
+            toDeviceId = target.peerDeviceId,
+            kind = kind,
+            fileId = fileId,
+            durationSec = durationSec
+        ) { json, err ->
+            main.post {
+                val msg = json?.optJSONObject("message")
+                when {
+                    err == null && json?.optBoolean("ok") == true && msg != null -> {
+                        applyUpdate(listOf(parseChatMsg(msg)), null)
+                        notice = null
+                        done(true)
+                    }
+                    else -> {
+                        notice = "发送失败：${apiErrorText(json, err, "小主机连不上")}"
+                        done(false)
+                    }
+                }
+            }
+        }
+    }
+
+    val imagePicker = rememberLauncherForActivityResult(
+        ActivityResultContracts.GetContent()
+    ) { uri ->
+        if (uri == null) return@rememberLauncherForActivityResult
+        val (name, size, mime) = queryUriInfo(context, uri)
+        if (!mime.startsWith("image/")) {
+            notice = "只能发送图片文件"
+            return@rememberLauncherForActivityResult
+        }
+        if (size > ButlerApi.CHAT_ATTACHMENT_MAX_BYTES) {
+            notice = "图片太大了（上限 10MB），换一张小一点的"
+            return@rememberLauncherForActivityResult
+        }
+        notice = "图片发送中…"
+        api.chatUploadAttachment(context, uri, name, mime) { json, err ->
+            main.post {
+                val fileId = json?.optJSONObject("file")?.optLong("id") ?: 0L
+                if (err == null && json?.optBoolean("ok") == true && fileId > 0L) {
+                    sendAttachmentMessage("image", fileId, null) { }
+                } else {
+                    notice = "图片发送失败：${apiErrorText(json, err, "小主机连不上")}"
                 }
             }
         }
@@ -460,10 +903,13 @@ private fun LiveConversationScreen(
                         val arr = json?.optJSONArray("messages")
                         if (err == null && arr != null && json.optBoolean("ok")) {
                             if (first) hasMore = json.optBoolean("has_more", false)
+                            applyReceipts(json)
                             applyUpdate(
                                 (0 until arr.length()).map { parseChatMsg(arr.getJSONObject(it)) },
                                 json.optJSONArray("deleted_ids")
                             )
+                            // 上次标记已读失败时这里补报
+                            if (lastId > lastMarkedRead) markRead(lastId)
                             loaded = true
                             if (notice == "小主机连不上，新消息暂时拉不到") notice = null
                         } else if (err == null && json?.optString("error") == "unauthorized") {
@@ -484,6 +930,23 @@ private fun LiveConversationScreen(
         if (messages.isNotEmpty() && !loadingOlder) {
             listState.animateScrollToItem(messages.size - 1)
         }
+    }
+
+    previewBitmap?.let { bitmap ->
+        AlertDialog(
+            onDismissRequest = { previewBitmap = null },
+            text = {
+                Image(
+                    bitmap = bitmap.asImageBitmap(),
+                    contentDescription = "图片预览",
+                    contentScale = ContentScale.Fit,
+                    modifier = Modifier.fillMaxWidth()
+                )
+            },
+            confirmButton = {
+                TextButton(onClick = { previewBitmap = null }) { Text("关闭") }
+            }
+        )
     }
 
     Column(modifier.fillMaxSize()) {
@@ -514,6 +977,7 @@ private fun LiveConversationScreen(
                                         val arr = json?.optJSONArray("messages")
                                         if (err == null && arr != null && json.optBoolean("ok")) {
                                             hasMore = json.optBoolean("has_more", false)
+                                            applyReceipts(json)
                                             applyUpdate(
                                                 (0 until arr.length()).map { parseChatMsg(arr.getJSONObject(it)) },
                                                 json.optJSONArray("deleted_ids")
@@ -541,6 +1005,17 @@ private fun LiveConversationScreen(
             items(messages, key = { it.id }) { msg ->
                 val mine = if (myDeviceId != 0L) msg.deviceId == myDeviceId
                 else myName.isNotBlank() && msg.sender == myName
+                val readLabel: String? = if (!mine) null else {
+                    val peer = target.peerDeviceId
+                    if (peer != null) {
+                        readReceipts[peer]?.let { if (it >= msg.id) "已读" else "未读" }
+                    } else if (readReceipts.isNotEmpty()) {
+                        val count = readReceipts.count { (deviceId, upTo) ->
+                            deviceId != myDeviceId && upTo >= msg.id
+                        }
+                        "${count}人已读"
+                    } else null
+                }
                 Column(
                     Modifier.fillMaxWidth(),
                     horizontalAlignment = if (mine) Alignment.End else Alignment.Start
@@ -556,13 +1031,74 @@ private fun LiveConversationScreen(
                         color = if (mine) MaterialTheme.colorScheme.primaryContainer
                         else MaterialTheme.colorScheme.surfaceVariant,
                         modifier = Modifier.pointerInput(msg.id) {
-                            detectTapGestures(onLongPress = { pendingDelete = msg })
+                            detectTapGestures(
+                                onTap = {
+                                    if (msg.kind == "voice") toggleVoice(msg)
+                                },
+                                onLongPress = { pendingDelete = msg }
+                            )
                         }
                     ) {
+                        Column {
+                            when {
+                                msg.kind == "image" && msg.fileId != null -> ChatImageContent(
+                                    api = api,
+                                    fileId = msg.fileId,
+                                    fileName = msg.fileName,
+                                    imageCache = imageCache,
+                                    onPreview = { previewBitmap = it }
+                                )
+                                msg.kind == "voice" -> Row(
+                                    Modifier
+                                        .widthIn(min = 110.dp, max = 240.dp)
+                                        .padding(horizontal = 12.dp, vertical = 10.dp),
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    Icon(
+                                        when {
+                                            loadingVoiceId == msg.id -> Icons.Filled.Mic
+                                            playingVoiceId == msg.id -> Icons.Filled.Pause
+                                            else -> Icons.Filled.PlayArrow
+                                        },
+                                        contentDescription = if (playingVoiceId == msg.id) "暂停语音" else "播放语音"
+                                    )
+                                    Spacer(Modifier.width(6.dp))
+                                    Text(
+                                        when {
+                                            loadingVoiceId == msg.id -> "加载中…"
+                                            playingVoiceId == msg.id -> "播放中 ${msg.durationSec}″"
+                                            else -> "语音 ${msg.durationSec}″"
+                                        },
+                                        fontSize = 16.sp
+                                    )
+                                }
+                                else -> Text(
+                                    msg.text.ifBlank {
+                                        when (msg.kind) {
+                                            "image" -> "[图片]"
+                                            "voice" -> "[语音]"
+                                            else -> ""
+                                        }
+                                    },
+                                    fontSize = 16.sp,
+                                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp)
+                                )
+                            }
+                            if (msg.kind != "text" && msg.text.isNotBlank()) {
+                                Text(
+                                    msg.text,
+                                    fontSize = 15.sp,
+                                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp)
+                                )
+                            }
+                        }
+                    }
+                    if (readLabel != null) {
                         Text(
-                            msg.text,
-                            fontSize = 16.sp,
-                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp)
+                            readLabel,
+                            fontSize = 11.sp,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            modifier = Modifier.padding(top = 2.dp)
                         )
                     }
                 }
@@ -636,7 +1172,24 @@ private fun LiveConversationScreen(
                     }
                 }
             },
-            onSendVoice = { notice = "离线语音待接通，请先用文字输入" }
+            onSendVoice = { wav, durationSec, done ->
+                notice = "语音发送中…"
+                val name = "voice-${System.currentTimeMillis()}.wav"
+                api.chatUploadAttachment(name, wav, "audio/wav") { json, err ->
+                    main.post {
+                        val fileId = json?.optJSONObject("file")?.optLong("id") ?: 0L
+                        if (err == null && json?.optBoolean("ok") == true && fileId > 0L) {
+                            sendAttachmentMessage("voice", fileId, durationSec, done)
+                        } else {
+                            notice = "语音发送失败：${apiErrorText(json, err, "小主机连不上")}"
+                            done(false)
+                        }
+                    }
+                }
+            },
+            voiceMaxSeconds = 60,
+            onVoiceNotice = { notice = it },
+            onPickImage = { imagePicker.launch("image/*") }
         )
     }
 }
@@ -675,7 +1228,11 @@ private fun DemoConversationScreen(
                 notice = "演示模式，消息没有真的发出去"
                 done(true)
             },
-            onSendVoice = { notice = "离线语音待接通，请先用文字输入" }
+            onSendVoice = { _, _, done ->
+                notice = "演示模式：绑定小主机后就能发语音了"
+                done(false)
+            },
+            onVoiceNotice = { notice = it }
         )
     }
 }
@@ -806,7 +1363,9 @@ private data class ReminderRow(
     val matter: String,
     val triggerAt: String,
     val repeat: String,
-    val status: String
+    val status: String,
+    val advanceMinutes: Int = 0,
+    val repeatUntil: String = ""
 )
 
 private fun parseReminderRow(r: JSONObject): ReminderRow {
@@ -822,8 +1381,41 @@ private fun parseReminderRow(r: JSONObject): ReminderRow {
         matter = r.optString("matter"),
         triggerAt = r.optString("trigger_at"),
         repeat = if (r.isNull("repeat")) "" else r.optString("repeat"),
-        status = r.optString("status", "confirmed")
+        status = r.optString("status", "confirmed"),
+        advanceMinutes = r.optInt("advance_minutes", 0),
+        repeatUntil = if (r.isNull("repeat_until")) "" else r.optString("repeat_until")
     )
+}
+
+/** 重复规则中文说明：daily/weekly/monthly:N/yearly:MM-DD/lunar:MM-DD */
+private fun repeatLabel(repeat: String): String = when {
+    repeat == "daily" -> "每天"
+    repeat == "weekly" -> "每周"
+    repeat == "monthly" -> "每月"
+    repeat.startsWith("monthly:") ->
+        "每月${repeat.removePrefix("monthly:").toIntOrNull() ?: ""}号"
+    repeat.startsWith("yearly:") -> {
+        val parts = repeat.removePrefix("yearly:").split("-")
+        val m = parts.getOrNull(0)?.toIntOrNull()
+        val d = parts.getOrNull(1)?.toIntOrNull()
+        if (m != null && d != null) "每年${m}月${d}日" else "每年"
+    }
+    repeat.startsWith("lunar:") -> {
+        val parts = repeat.removePrefix("lunar:").split("-")
+        val m = parts.getOrNull(0)?.toIntOrNull()
+        val d = parts.getOrNull(1)?.toIntOrNull()
+        if (m != null && d != null) "每年农历${m}月${d}日" else "每年农历"
+    }
+    repeat.isNotBlank() -> "重复"
+    else -> ""
+}
+
+/** 提前量中文说明：提前30分钟 / 提前1小时 / 提前1天 */
+private fun advanceLabel(minutes: Int): String = when {
+    minutes <= 0 -> ""
+    minutes % (24 * 60) == 0 -> "提前${minutes / (24 * 60)}天"
+    minutes % 60 == 0 -> "提前${minutes / 60}小时"
+    else -> "提前${minutes}分钟"
 }
 
 private fun defaultTriggerIso(): String {
@@ -963,10 +1555,17 @@ fun ButlerScreen(modifier: Modifier = Modifier, bindingVersion: Int = 0) {
                         label = { Text("时间（如 2027-01-02T09:00）") },
                         singleLine = true
                     )
+                    if (formRepeat.startsWith("yearly:") || formRepeat.startsWith("lunar:")) {
+                        Text(
+                            "当前重复：${repeatLabel(formRepeat)}（不点上面选项保存则保持不变）",
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
                     Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                         listOf("" to "单次", "daily" to "每天", "weekly" to "每周", "monthly" to "每月").forEach { (v, l) ->
                             FilterChip(
-                                selected = formRepeat == v,
+                                selected = formRepeat == v ||
+                                    (v == "monthly" && formRepeat.startsWith("monthly:")),
                                 onClick = { formRepeat = v },
                                 label = { Text(l) }
                             )
@@ -1021,6 +1620,33 @@ fun ButlerScreen(modifier: Modifier = Modifier, bindingVersion: Int = 0) {
         )
     }
 
+    // 文字/语音识别结果共用：解析一句话建提醒，成功后弹确认卡
+    fun createReminderFromText(text: String, done: (Boolean) -> Unit) {
+        if (!api.isBound) { pendingConfirm = text; done(true); return }
+        api.createReminderByText(text) { json, err ->
+            main.post {
+                when {
+                    err != null -> { notice = "发送失败，小主机连不上"; done(false) }
+                    json?.optString("error") == "unauthorized" -> { notice = "登录已失效，请重新绑定"; done(false) }
+                    json?.optString("error") == "target_not_found" -> { notice = "提醒对象还没绑定设备"; done(false) }
+                    json?.optString("error") == "ambiguous_target" -> { notice = "有同名家人，请先改成不同昵称"; done(false) }
+                    json?.optString("error") == "rate_limited" -> { notice = "操作太频繁，请稍后再试"; done(false) }
+                    json?.optString("need") == "ask_time" -> { notice = json.optString("question", "什么时候提醒？"); done(true) }
+                    json?.optString("need") == "postpone" -> { notice = "这是推迟指令，请点下方提醒的「推迟」按钮"; done(true) }
+                    json?.optString("need") == "cancel" -> { notice = "这是取消指令，请点下方提醒的「取消」按钮"; done(true) }
+                    json?.optBoolean("ok") == true -> {
+                        val r = json.optJSONObject("reminder")
+                        pendingId = r?.optLong("id")
+                        pendingConfirm = "提醒${r?.optString("target")}${r?.optString("matter")} · " +
+                            r?.optString("trigger_at")?.replace("T", " ")?.take(16)
+                        done(true)
+                    }
+                    else -> { notice = "没听懂这句，试试右上角「新建」"; done(true) }
+                }
+            }
+        }
+    }
+
     Column(modifier.fillMaxSize()) {
         Column(
             Modifier
@@ -1071,14 +1697,11 @@ fun ButlerScreen(modifier: Modifier = Modifier, bindingVersion: Int = 0) {
                 }
                 items(shown, key = { it.id }) { reminder ->
                     val tags = buildList {
-                        if (reminder.repeat.isNotBlank()) add(
-                            when {
-                                reminder.repeat == "daily" -> "每天"
-                                reminder.repeat == "weekly" -> "每周"
-                                reminder.repeat.startsWith("monthly") -> "每月"
-                                else -> "重复"
-                            }
-                        )
+                        if (reminder.repeat.isNotBlank()) add(repeatLabel(reminder.repeat))
+                        if (reminder.advanceMinutes > 0) add(advanceLabel(reminder.advanceMinutes))
+                        if (reminder.repeatUntil.isNotBlank()) {
+                            add("重复至${reminder.repeatUntil.take(10)}")
+                        }
                         if (reminder.status == "triggered") add("已到时")
                         if (reminder.status == "pending") add("待确认")
                         if (reminder.status == "done") add("已完成")
@@ -1150,7 +1773,7 @@ fun ButlerScreen(modifier: Modifier = Modifier, bindingVersion: Int = 0) {
                                         formTarget = reminder.target
                                         formMatter = reminder.matter
                                         formTime = reminder.triggerAt.take(16)
-                                        formRepeat = if (reminder.repeat.startsWith("monthly")) "monthly" else reminder.repeat
+                                        formRepeat = reminder.repeat
                                         showForm = true
                                     }) { Text("编辑") }
                                     TextButton(enabled = !busy, onClick = {
@@ -1220,33 +1843,58 @@ fun ButlerScreen(modifier: Modifier = Modifier, bindingVersion: Int = 0) {
         }
         WeChatInputBar(
             placeholder = "说一句话设提醒",
-            onSendText = { text, done ->
-                if (!api.isBound) { pendingConfirm = text; done(true); return@WeChatInputBar }
-                api.createReminderByText(text) { json, err ->
-                    main.post {
-                        when {
-                            err != null -> { notice = "发送失败，小主机连不上"; done(false) }
-                            json?.optString("error") == "unauthorized" -> { notice = "登录已失效，请重新绑定"; done(false) }
-                            json?.optString("error") == "target_not_found" -> { notice = "提醒对象还没绑定设备"; done(false) }
-                            json?.optString("error") == "ambiguous_target" -> { notice = "有同名家人，请先改成不同昵称"; done(false) }
-                            json?.optString("error") == "rate_limited" -> { notice = "操作太频繁，请稍后再试"; done(false) }
-                            json?.optString("need") == "ask_time" -> { notice = json.optString("question", "什么时候提醒？"); done(true) }
-                            json?.optString("need") == "postpone" -> { notice = "这是推迟指令，请点下方提醒的「推迟」按钮"; done(true) }
-                            json?.optString("need") == "cancel" -> { notice = "这是取消指令，请点下方提醒的「取消」按钮"; done(true) }
-                            json?.optBoolean("ok") == true -> {
-                                val r = json.optJSONObject("reminder")
-                                pendingId = r?.optLong("id")
-                                pendingConfirm = "提醒${r?.optString("target")}${r?.optString("matter")} · " +
-                                    r?.optString("trigger_at")?.replace("T", " ")?.take(16)
-                                notice = null
-                                done(true)
+            onSendText = { text, done -> createReminderFromText(text, done) },
+            onSendVoice = { wav, _, done ->
+                if (!api.isBound) {
+                    notice = "演示模式：绑定小主机后才能用语音设提醒"
+                    done(false)
+                } else {
+                    notice = "正在识别语音…"
+                    // 先问识别服务就绪没有，没就绪直接把后端原因告诉用户
+                    api.asrStatus { statusJson, statusErr ->
+                        main.post {
+                            val notReady = statusErr == null &&
+                                statusJson?.optBoolean("ok") == true &&
+                                statusJson.has("ready") && !statusJson.optBoolean("ready")
+                            if (notReady) {
+                                val reason = statusJson?.optString("reason")?.ifBlank { null }
+                                    ?: statusJson?.optString("message")?.ifBlank { null }
+                                notice = reason
+                                    ?: "语音识别还没准备好（小主机需先装好识别模型），先用文字输入"
+                                done(false)
+                            } else {
+                                val base64 = Base64.encodeToString(wav, Base64.NO_WRAP)
+                                api.asrTranscribe(base64) { json, err ->
+                                    main.post {
+                                        val heard = json?.optString("text")?.trim().orEmpty()
+                                        when {
+                                            err == null && json?.optBoolean("ok") == true &&
+                                                heard.isNotBlank() -> {
+                                                notice = "听到：「$heard」"
+                                                createReminderFromText(heard, done)
+                                            }
+                                            err == null && json?.optBoolean("ok") == true -> {
+                                                notice = "没听清，再按住说一次"
+                                                done(false)
+                                            }
+                                            else -> {
+                                                // 503 未就绪时后端 message 会被优先展示
+                                                notice = apiErrorText(
+                                                    json, err,
+                                                    "语音识别失败，先用文字输入"
+                                                )
+                                                done(false)
+                                            }
+                                        }
+                                    }
+                                }
                             }
-                            else -> { notice = "没听懂这句，试试右上角「新建」"; done(true) }
                         }
                     }
                 }
             },
-            onSendVoice = { notice = "离线语音待接通，先用文字输入" }
+            voiceMaxSeconds = 20,
+            onVoiceNotice = { notice = it }
         )
     }
 }
@@ -1277,12 +1925,16 @@ fun SettingsScreen(
     }
     var demoAdmin by remember { mutableStateOf(false) }
     var boundRole by remember { mutableStateOf(prefs.getString("role", "") ?: "") }
+    // 本次进入设置页是否已向后端核实角色：没核实前不按缓存角色显示管理员区，
+    // 避免已被降级/移除的设备还看到管理员配置
+    var roleVerified by remember { mutableStateOf(false) }
     var authNotice by remember { mutableStateOf<String?>(null) }
-    val isAdmin = if (bound) boundRole == "admin" else demoAdmin
+    val isAdmin = if (bound) roleVerified && boundRole == "admin" else demoAdmin
     var adminUnlocked by remember { mutableStateOf(false) }
     val main = remember { Handler(Looper.getMainLooper()) }
 
     LaunchedEffect(bound) {
+        roleVerified = false
         if (bound) ButlerApi(
             prefs.getString("base_url", "") ?: "",
             prefs.getString("token", "") ?: ""
@@ -1293,12 +1945,26 @@ fun SettingsScreen(
                 when {
                     err == null && json?.optBoolean("ok") == true &&
                         (role == "admin" || role == "member") -> {
-                        prefs.edit().putString("role", role).putString("user", me?.optString("user") ?: "").apply()
+                        val edit = prefs.edit()
+                            .putString("role", role)
+                            .putString("user", me?.optString("user") ?: "")
+                        val myId = me?.optLong("id") ?: 0L
+                        if (myId > 0L) edit.putLong("device_id", myId)
+                        edit.apply()
                         boundRole = role
+                        roleVerified = true
+                        if (role != "admin") adminUnlocked = false
                         authNotice = null
                     }
-                    err == null && json?.optString("error") == "unauthorized" ->
+                    err == null && json?.optString("error") == "unauthorized" -> {
+                        boundRole = ""
+                        roleVerified = true
+                        adminUnlocked = false
+                        prefs.edit().remove("role").apply()
                         authNotice = "本机绑定已失效（可能已被管理员移除），请先解除绑定再重新绑定"
+                    }
+                    else ->
+                        authNotice = "没能确认你的角色（小主机连不上），管理员区先隐藏；连上后重新进入设置页"
                 }
             }
         } else {
@@ -1434,7 +2100,7 @@ private fun PersonalSettingsCard(
                 }
             }
             Text(
-                "家庭 AI 管家 v0.4.0 · 数据保存在家里设备上。",
+                "家庭 AI 管家 v0.4.1 · 数据保存在家里设备上。",
                 fontSize = 12.sp,
                 color = MaterialTheme.colorScheme.onSurfaceVariant
             )
@@ -1550,6 +2216,8 @@ private fun BindingCard(onBindingChanged: (Boolean, String) -> Unit = { _, _ -> 
     var notice by remember { mutableStateOf<String?>(null) }
     var busy by remember { mutableStateOf(false) }
     var familyCode by remember { mutableStateOf<String?>(null) }
+    var confirmRotate by remember { mutableStateOf(false) }
+    var updateText by remember { mutableStateOf<String?>(null) }
     val isBound = boundBase.isNotBlank() && boundToken.isNotBlank()
 
     Card(Modifier.fillMaxWidth()) {
@@ -1575,6 +2243,76 @@ private fun BindingCard(onBindingChanged: (Boolean, String) -> Unit = { _, _ -> 
                         }
                     ) { Text("生成家人配对码") }
                     familyCode?.let { Text(it, fontSize = 32.sp, fontWeight = FontWeight.Bold) }
+                    OutlinedButton(
+                        enabled = !busy,
+                        modifier = Modifier.fillMaxWidth(),
+                        onClick = {
+                            busy = true
+                            updateText = "正在检查更新…"
+                            ButlerApi(boundBase, boundToken).updateCheck { json, err ->
+                                main.post {
+                                    busy = false
+                                    updateText = if (err == null && json?.optBoolean("ok") == true) {
+                                        val current = json.optString("current_version")
+                                        val latest = json.optString("latest_version")
+                                        val message = json.optString("message")
+                                        when {
+                                            message.isNotBlank() -> message
+                                            json.optBoolean("update_available") ->
+                                                "有新版本：当前 $current，最新 $latest，请更新小主机后端"
+                                            latest.isNotBlank() ->
+                                                "已是最新版本（当前 $current）"
+                                            else -> "已是最新版本"
+                                        }
+                                    } else {
+                                        "检查更新失败：${apiErrorText(json, err, "小主机连不上")}"
+                                    }
+                                }
+                            }
+                        }
+                    ) { Text("检查更新") }
+                    updateText?.let {
+                        Text(it, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                    }
+                }
+                if (confirmRotate) {
+                    Text(
+                        "刷新后旧令牌立即失效，本机自动换用新令牌。确定刷新？",
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Button(
+                            enabled = !busy,
+                            onClick = {
+                                busy = true
+                                ButlerApi(boundBase, boundToken).rotateToken { json, err ->
+                                    main.post {
+                                        busy = false
+                                        confirmRotate = false
+                                        val newToken = json?.optString("token").orEmpty()
+                                        if (err == null && json?.optBoolean("ok") == true &&
+                                            newToken.isNotBlank()
+                                        ) {
+                                            prefs.edit().putString("token", newToken).apply()
+                                            boundToken = newToken
+                                            notice = "令牌已刷新，旧令牌已失效"
+                                            onBindingChanged(true, boundRole)
+                                        } else {
+                                            notice = "刷新令牌失败，本机仍用旧令牌：" +
+                                                apiErrorText(json, err, "小主机连不上")
+                                        }
+                                    }
+                                }
+                            }
+                        ) { Text("确认刷新") }
+                        OutlinedButton(onClick = { confirmRotate = false }) { Text("取消") }
+                    }
+                } else {
+                    OutlinedButton(
+                        enabled = !busy,
+                        modifier = Modifier.fillMaxWidth(),
+                        onClick = { confirmRotate = true }
+                    ) { Text("刷新令牌") }
                 }
                 OutlinedButton(
                     modifier = Modifier.fillMaxWidth(),
@@ -1582,7 +2320,7 @@ private fun BindingCard(onBindingChanged: (Boolean, String) -> Unit = { _, _ -> 
                         val lt = prefs.getBoolean("large_text", false)
                         prefs.edit().clear().putBoolean("large_text", lt).apply()
                         boundBase = ""; boundToken = ""; boundUser = ""; boundRole = ""
-                        familyCode = null
+                        familyCode = null; confirmRotate = false; updateText = null
                         onBindingChanged(false, "")
                         notice = "已解除绑定"
                     }
@@ -1669,8 +2407,8 @@ private fun ServiceConfigCard() {
     val main = remember { Handler(Looper.getMainLooper()) }
     val defaultOptions = remember {
         listOf(
-            ServiceOption("ai_reminder", "家庭AI管家（提醒）", "规则引擎提醒（离线语音待接通）", 0.35, true, true),
-            ServiceOption("chat", "家庭聊天", "纯文本，记录不占手机空间", 0.30, true, true),
+            ServiceOption("ai_reminder", "家庭AI管家（提醒）", "规则引擎提醒（语音识别客户端已接通，需小主机装好识别模型）", 0.35, true, true),
+            ServiceOption("chat", "家庭聊天", "文字/图片/语音，记录保存在小主机", 0.30, true, true),
             ServiceOption("files", "文件共享", "说明书、通知、家庭资料", 0.15, true, true),
             ServiceOption("password", "密码保险箱", "家庭账号统一管理", 0.05, true, true),
             ServiceOption("album", "家庭相册", "手机照片备份", 0.20, true, true),
@@ -2006,7 +2744,10 @@ private fun NetworkInfoCard() {
         onAction = {
             api.health { json, err ->
                 main.post {
-                    healthText = if (err == null && json?.optBoolean("ok") == true) "正常在线" else "连不上后端"
+                    healthText = if (err == null && json?.optBoolean("ok") == true) {
+                        val version = json.optString("version")
+                        if (version.isNotBlank()) "正常在线（后端 v$version）" else "正常在线"
+                    } else "连不上后端"
                 }
             }
         }

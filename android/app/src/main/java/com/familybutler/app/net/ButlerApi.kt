@@ -25,10 +25,11 @@ class ButlerApi(
         method: String,
         path: String,
         body: JSONObject?,
-        onResult: (JSONObject?, String?) -> Unit
+        onResult: (JSONObject?, String?) -> Unit,
+        readTimeoutMs: Int = 8000
     ) {
         if (!isBound) { onResult(null, "not_bound"); return }
-        rawRequest(baseUrl, token, method, path, body, onResult)
+        rawRequest(baseUrl, token, method, path, body, onResult, readTimeoutMs = readTimeoutMs)
     }
 
     private fun requestH(
@@ -167,14 +168,184 @@ class ButlerApi(
     }
 
     fun sendChatMessage(
-        text: String,
+        text: String?,
         toDeviceId: Long? = null,
+        kind: String = "text",
+        fileId: Long? = null,
+        durationSec: Int? = null,
         onResult: (JSONObject?, String?) -> Unit
     ) {
-        val body = JSONObject().put("text", text)
+        val body = JSONObject().put("kind", kind)
+        if (!text.isNullOrBlank()) body.put("text", text)
+        if (fileId != null) body.put("file_id", fileId)
+        if (durationSec != null) body.put("duration_sec", durationSec)
         if (toDeviceId != null) body.put("to_device_id", toDeviceId)
         request("POST", "/api/chat/messages", body, onResult)
     }
+
+    /** 标记已读：peerId 为 null 表示家庭群 */
+    fun markChatRead(peerId: Long?, lastReadId: Long,
+                     onResult: (JSONObject?, String?) -> Unit) {
+        val body = JSONObject()
+            .put("peer_id", peerId ?: JSONObject.NULL)
+            .put("last_read_id", lastReadId)
+        request("POST", "/api/chat/read", body, onResult)
+    }
+
+    /** 聊天附件上限 10MB（与后端契约一致） */
+    private fun uploadAttachmentRaw(
+        name: String,
+        contentType: String,
+        contentLength: Long,
+        writeBody: (java.io.OutputStream) -> Unit,
+        onResult: (JSONObject?, String?) -> Unit
+    ) {
+        if (!isBound) { onResult(null, "not_bound"); return }
+        if (!isAllowedBaseUrl(baseUrl)) { onResult(null, "insecure_public_http"); return }
+        if (contentLength > CHAT_ATTACHMENT_MAX_BYTES) { onResult(null, "too_large"); return }
+        Thread {
+            var conn: HttpURLConnection? = null
+            try {
+                val encoded = URLEncoder.encode(name, "UTF-8")
+                conn = (URL("$baseUrl/api/chat/attachments?name=$encoded")
+                    .openConnection() as HttpURLConnection).apply {
+                    requestMethod = "POST"
+                    instanceFollowRedirects = false
+                    connectTimeout = 8000
+                    readTimeout = 60000
+                    doOutput = true
+                    if (contentLength >= 0) setFixedLengthStreamingMode(contentLength)
+                    else setChunkedStreamingMode(64 * 1024)
+                    setRequestProperty("Authorization", "Bearer $token")
+                    setRequestProperty("Content-Type", contentType)
+                }
+                conn.outputStream.use { out -> writeBody(out) }
+                val code = conn.responseCode
+                val stream = if (code in 200..299) conn.inputStream else conn.errorStream
+                val text = stream?.bufferedReader(Charsets.UTF_8)?.use { it.readText() } ?: ""
+                val json = if (text.isNotBlank()) {
+                    try { JSONObject(text) } catch (_: Exception) {
+                        onResult(null, "http_${code}_invalid_json"); return@Thread
+                    }
+                } else JSONObject()
+                onResult(json, null)
+            } catch (e: Exception) {
+                onResult(null, e.message ?: "network_error")
+            } finally {
+                conn?.disconnect()
+            }
+        }.start()
+    }
+
+    /** 上传聊天附件（内存字节，语音 WAV 用）；返回 {ok,file:{id,name,size,mime}} */
+    fun chatUploadAttachment(
+        name: String,
+        bytes: ByteArray,
+        contentType: String,
+        onResult: (JSONObject?, String?) -> Unit
+    ) = uploadAttachmentRaw(name, contentType, bytes.size.toLong(),
+        { out -> out.write(bytes) }, onResult)
+
+    /** 上传聊天附件（相册图片流式上传，不整图读进内存；超 10MB 中止） */
+    fun chatUploadAttachment(
+        context: Context,
+        uri: Uri,
+        name: String,
+        contentType: String,
+        onResult: (JSONObject?, String?) -> Unit
+    ) {
+        uploadAttachmentRaw(name, contentType, -1L, { out ->
+            val input = context.contentResolver.openInputStream(uri)
+                ?: throw IllegalStateException("无法打开所选图片")
+            input.use { ins ->
+                val buf = ByteArray(64 * 1024)
+                var total = 0L
+                while (true) {
+                    val n = ins.read(buf)
+                    if (n <= 0) break
+                    total += n
+                    if (total > CHAT_ATTACHMENT_MAX_BYTES) {
+                        throw IllegalStateException("too_large")
+                    }
+                    out.write(buf, 0, n)
+                }
+            }
+        }, onResult)
+    }
+
+    /** 下载聊天附件字节（图片气泡用，带 Authorization；超限中止防 OOM） */
+    fun chatDownloadAttachment(
+        fileId: Long,
+        onResult: (ByteArray?, String?) -> Unit
+    ) {
+        if (!isBound) { onResult(null, "not_bound"); return }
+        if (!isAllowedBaseUrl(baseUrl)) { onResult(null, "insecure_public_http"); return }
+        Thread {
+            var conn: HttpURLConnection? = null
+            try {
+                conn = (URL("$baseUrl/api/chat/attachments/$fileId/download")
+                    .openConnection() as HttpURLConnection).apply {
+                    requestMethod = "GET"
+                    instanceFollowRedirects = false
+                    connectTimeout = 8000
+                    readTimeout = 60000
+                    setRequestProperty("Authorization", "Bearer $token")
+                }
+                val code = conn.responseCode
+                if (code !in 200..299) {
+                    onResult(null, "http_$code")
+                    return@Thread
+                }
+                val out = java.io.ByteArrayOutputStream()
+                conn.inputStream.use { ins ->
+                    val buf = ByteArray(64 * 1024)
+                    while (true) {
+                        val n = ins.read(buf)
+                        if (n <= 0) break
+                        if (out.size() + n > CHAT_ATTACHMENT_MAX_BYTES) {
+                            onResult(null, "too_large")
+                            return@Thread
+                        }
+                        out.write(buf, 0, n)
+                    }
+                }
+                onResult(out.toByteArray(), null)
+            } catch (e: Exception) {
+                onResult(null, e.message ?: "network_error")
+            } finally {
+                conn?.disconnect()
+            }
+        }.start()
+    }
+
+    /** 下载聊天附件到缓存文件（语音播放用 MediaPlayer 读本地文件最稳妥） */
+    fun chatDownloadAttachmentToFile(
+        fileId: Long,
+        dest: File,
+        onResult: (Boolean, String?) -> Unit
+    ) = nasDownloadToFile("/api/chat/attachments/$fileId/download", dest, onResult)
+
+    // ---------- 语音识别（ASR） ----------
+
+    fun asrStatus(onResult: (JSONObject?, String?) -> Unit) =
+        request("GET", "/api/asr/status", null, onResult)
+
+    /** audio_base64 为 16kHz 单声道 PCM16 WAV；未就绪后端回 503 + message */
+    fun asrTranscribe(audioBase64: String, onResult: (JSONObject?, String?) -> Unit) =
+        request(
+            "POST", "/api/asr",
+            JSONObject().put("audio_base64", audioBase64),
+            onResult,
+            readTimeoutMs = 60000
+        )
+
+    /** 刷新本机令牌：返回 {ok,token}，旧令牌随即失效 */
+    fun rotateToken(onResult: (JSONObject?, String?) -> Unit) =
+        request("POST", "/api/token/rotate", JSONObject(), onResult)
+
+    /** 管理员检查更新：{current_version,latest_version,update_available,message} */
+    fun updateCheck(onResult: (JSONObject?, String?) -> Unit) =
+        request("GET", "/api/admin/update-check", null, onResult)
 
     fun deleteChatMessage(id: Long, onResult: (JSONObject?, String?) -> Unit) =
         request("DELETE", "/api/chat/messages/$id", null, onResult)
@@ -420,6 +591,51 @@ class ButlerApi(
         request("DELETE", "/api/downloads/$id", null, onResult)
 
     companion object {
+        const val CHAT_ATTACHMENT_MAX_BYTES = 10L * 1024 * 1024
+
+        /**
+         * 把后端 error code / 传输层 err 映射成中文提示，界面不要裸显英文 code。
+         * 后端 message 若已是中文说明则优先用它。
+         */
+        fun errorMessage(json: JSONObject?, err: String?, fallback: String = "操作失败"): String {
+            val message = json?.optString("message")?.trim().orEmpty()
+            if (message.isNotBlank() && message.any { it.code in 0x4E00..0x9FFF }) return message
+            return when (val code = json?.optString("error")?.ifBlank { null } ?: err) {
+                null, "" -> fallback
+                "unauthorized" -> "登录已失效，请去「设置」重新绑定小主机"
+                "forbidden" -> "没有权限做这个操作"
+                "admin_only" -> "只有管理员能做这个操作"
+                "not_found" -> "要找的内容不存在了"
+                "too_large" -> "文件太大了（上限 10MB）"
+                "rate_limited" -> "操作太频繁，请稍后再试"
+                "service_disabled" -> "这个服务未启用，请管理员在设置里勾选"
+                "service_not_implemented" -> "这个服务还在规划中，暂未实现"
+                "over_budget" -> "所选服务超出安全内存预算"
+                "target_not_found" -> "提醒对象还没绑定设备"
+                "ambiguous_target" -> "有同名家人，请先改成不同昵称"
+                "reminder_closed" -> "这条提醒已完成或已取消"
+                "nickname_taken" -> "昵称已被占用或为保留词，请换一个"
+                "pairing_locked" -> "输错太多次，5 分钟后再试"
+                "last_admin" -> "最后一个管理员不能降级"
+                "invalid_backup_format" -> "备份文件损坏或格式不合法"
+                "vault_locked" -> "保险箱已锁定，请重新解锁"
+                "too_many_downloads" -> "同时进行的下载已达上限，请等完成后再试"
+                "not_bound" -> "还没绑定小主机，去「设置」绑定"
+                "insecure_public_http" -> "公网地址必须用 https"
+                "empty_address" -> "请先填写小主机地址"
+                "network_error" -> "小主机连不上，请检查局域网或远程连接"
+                "asr_not_ready", "asr_unavailable", "asr_disabled" ->
+                    "语音识别还没准备好（小主机需先装好识别模型），先用文字输入"
+                "asr_failed" -> "语音识别失败，再按住说一次"
+                else -> when {
+                    code.startsWith("http_503") -> "小主机服务暂时不可用，请稍后再试"
+                    code.startsWith("http_") -> "小主机返回异常，请稍后再试"
+                    // 传输层异常 message 多为英文/地址串，不裸显给家人看
+                    else -> "小主机连不上，请检查局域网或远程连接"
+                }
+            }
+        }
+
         fun normalizeBaseUrl(raw: String): String {
             val trimmed = raw.trim().trimEnd('/')
             if (trimmed.isBlank()) return ""
@@ -483,7 +699,8 @@ class ButlerApi(
             path: String,
             body: JSONObject?,
             onResult: (JSONObject?, String?) -> Unit,
-            headers: Map<String, String> = emptyMap()
+            headers: Map<String, String> = emptyMap(),
+            readTimeoutMs: Int = 8000
         ) {
             if (!isAllowedBaseUrl(baseUrl)) {
                 onResult(null, "insecure_public_http"); return
@@ -495,7 +712,7 @@ class ButlerApi(
                         requestMethod = method
                         instanceFollowRedirects = false
                         connectTimeout = 4000
-                        readTimeout = 8000
+                        readTimeout = readTimeoutMs
                         if (token.isNotBlank()) {
                             setRequestProperty("Authorization", "Bearer $token")
                         }

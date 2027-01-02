@@ -5,6 +5,8 @@
 export interface ApiResult<T = Record<string, unknown>> {
   data: (T & { ok?: boolean; error?: string; message?: string; need?: string; question?: string }) | null;
   error: string | null;
+  /** HTTP 状态码（拿不到时缺失），如 ASR 未就绪的 503。 */
+  status?: number;
 }
 
 export interface BindingPrefs {
@@ -27,7 +29,12 @@ export interface ReminderItem {
   target_device_id?: number | null;
   matter: string;
   trigger_at: string;
+  /** daily / weekly / monthly:N / yearly:MM-DD / lunar:MM-DD */
   repeat?: string | null;
+  /** 提前提醒分钟数，0 或缺失 = 不提前。 */
+  advance_minutes?: number | null;
+  /** 重复截止日期（ISO），缺失 = 一直重复。 */
+  repeat_until?: string | null;
   status: string;
   created_at?: string;
 }
@@ -40,6 +47,22 @@ export interface ConversationRow {
   last_id: number;
   last_message: string;
   last_time: string;
+  /** 后端统计的未读数；旧后端缺失时前端回退本地已读游标判断。 */
+  unread_count?: number;
+  /** 私聊对方已读到的消息 ID。 */
+  peer_read_up_to?: number;
+}
+
+export interface ReadReceipt {
+  device_id: number;
+  last_read_id: number;
+}
+
+export interface ChatAttachmentFile {
+  id: number;
+  name: string;
+  size: number;
+  mime: string;
 }
 
 export interface ChatMessageRow {
@@ -48,6 +71,11 @@ export interface ChatMessageRow {
   to_device_id?: number | null;
   sender: string;
   text: string;
+  /** 缺失时按 text 处理（旧数据）。 */
+  kind?: "text" | "image" | "voice";
+  file_id?: number | null;
+  file_name?: string | null;
+  duration_sec?: number | null;
   created_at: string;
 }
 
@@ -286,12 +314,12 @@ async function rawRequest<T>(
       return { data: null, error: "redirect_blocked" };
     }
     const text = await resp.text();
-    if (!text) return { data: {} as ApiResult<T>["data"], error: null };
+    if (!text) return { data: {} as ApiResult<T>["data"], error: null, status: resp.status };
     try {
       const json = JSON.parse(text);
-      return { data: json, error: null };
+      return { data: json, error: null, status: resp.status };
     } catch {
-      return { data: null, error: `http_${resp.status}_invalid_json` };
+      return { data: null, error: `http_${resp.status}_invalid_json`, status: resp.status };
     }
   } catch (e) {
     return { data: null, error: e instanceof Error ? e.message : "network_error" };
@@ -322,7 +350,32 @@ export class ButlerApi {
   }
 
   health() {
-    return rawRequest<{ service?: string; port?: number }>(this.baseUrl, "", "GET", "/api/health");
+    return rawRequest<{ service?: string; port?: number; version?: string }>(
+      this.baseUrl, "", "GET", "/api/health",
+    );
+  }
+
+  /** 刷新本机令牌：返回新令牌，旧令牌立即失效。 */
+  rotateToken() {
+    return this.req<{ token?: string }>("POST", "/api/token/rotate", {});
+  }
+
+  /** 管理员检查后端更新。 */
+  updateCheck() {
+    return this.req<{
+      current_version?: string;
+      latest_version?: string;
+      update_available?: boolean;
+    }>("GET", "/api/admin/update-check");
+  }
+
+  asrStatus() {
+    return this.req<{ ready?: boolean; reason?: string }>("GET", "/api/asr/status");
+  }
+
+  /** 语音转文字：audio_base64 为 16kHz PCM16 WAV 的 base64；未就绪返回 503 + message。 */
+  asrTranscribe(audioBase64: string) {
+    return this.req<{ text?: string }>("POST", "/api/asr", { audio_base64: audioBase64 });
   }
 
   status() {
@@ -366,6 +419,8 @@ export class ButlerApi {
     matter: string;
     trigger_at: string;
     repeat?: string | null;
+    advance_minutes?: number | null;
+    repeat_until?: string | null;
     confirmed?: boolean;
   }) {
     return this.req<{ reminder?: ReminderItem }>("POST", "/api/reminders", {
@@ -383,6 +438,8 @@ export class ButlerApi {
       matter?: string;
       trigger_at?: string;
       repeat?: string | null;
+      advance_minutes?: number | null;
+      repeat_until?: string | null;
     },
   ) {
     return this.req<{ reminder?: ReminderItem }>("PATCH", `/api/reminders/${id}`, payload);
@@ -509,13 +566,92 @@ export class ButlerApi {
       messages?: ChatMessageRow[];
       has_more?: boolean;
       deleted_ids?: number[];
+      read_receipts?: ReadReceipt[];
     }>("GET", `/api/chat/messages?${params.toString()}`);
   }
 
   sendChatMessage(text: string, toDeviceId: number | null = null) {
-    const body: Record<string, unknown> = { text };
+    const body: Record<string, unknown> = { text, kind: "text" };
     if (toDeviceId !== null) body.to_device_id = toDeviceId;
     return this.req<{ message?: ChatMessageRow }>("POST", "/api/chat/messages", body);
+  }
+
+  /** 发图片/语音消息（附件先经 uploadChatAttachment 上传）。 */
+  sendChatAttachmentMessage(payload: {
+    kind: "image" | "voice";
+    fileId: number;
+    durationSec?: number | null;
+    toDeviceId?: number | null;
+    text?: string;
+  }) {
+    const body: Record<string, unknown> = { kind: payload.kind, file_id: payload.fileId };
+    if (payload.text) body.text = payload.text;
+    if (payload.durationSec != null) body.duration_sec = payload.durationSec;
+    if (payload.toDeviceId != null) body.to_device_id = payload.toDeviceId;
+    return this.req<{ message?: ChatMessageRow }>("POST", "/api/chat/messages", body);
+  }
+
+  /** 标记会话已读（peerId 为 null = 家庭群）。 */
+  markChatRead(peerId: number | null, lastReadId: number) {
+    return this.req("POST", "/api/chat/read", { peer_id: peerId, last_read_id: lastReadId });
+  }
+
+  /** 上传聊天附件（图片或音频，原始流，≤10MB）。 */
+  async uploadChatAttachment(
+    blob: Blob,
+    name: string,
+  ): Promise<ApiResult<{ file?: ChatAttachmentFile }>> {
+    if (!this.isBound || !isAllowedBaseUrl(this.baseUrl)) {
+      return { data: null, error: "not_bound" };
+    }
+    try {
+      const resp = await fetch(
+        `${this.baseUrl}/api/chat/attachments?name=${encodeURIComponent(name)}`,
+        {
+          method: "POST",
+          headers: {
+            Authorization: `Bearer ${this.token}`,
+            "Content-Type": blob.type || "application/octet-stream",
+          },
+          body: blob,
+          redirect: "manual",
+          signal: AbortSignal.timeout(60_000),
+        },
+      );
+      if (resp.type === "opaqueredirect" || resp.status === 0) {
+        return { data: null, error: "redirect_blocked", status: resp.status };
+      }
+      const text = await resp.text();
+      if (!text) return { data: {}, error: null, status: resp.status };
+      try {
+        return { data: JSON.parse(text), error: null, status: resp.status };
+      } catch {
+        return { data: null, error: `http_${resp.status}_invalid_json`, status: resp.status };
+      }
+    } catch (e) {
+      const timedOut = e instanceof Error && e.name === "TimeoutError";
+      return { data: null, error: timedOut ? "timeout" : "network_error" };
+    }
+  }
+
+  /** 带令牌下载聊天附件为 Blob（图片显示/语音播放用）。 */
+  async downloadChatAttachment(
+    fileId: number,
+  ): Promise<{ blob: Blob | null; error?: string }> {
+    if (!this.isBound || !isAllowedBaseUrl(this.baseUrl)) {
+      return { blob: null, error: "not_bound" };
+    }
+    try {
+      const resp = await fetch(`${this.baseUrl}/api/chat/attachments/${fileId}/download`, {
+        headers: { Authorization: `Bearer ${this.token}` },
+        signal: AbortSignal.timeout(30_000),
+        redirect: "manual",
+      });
+      if (!resp.ok) return { blob: null, error: `http_${resp.status}` };
+      return { blob: await resp.blob() };
+    } catch {
+      return { blob: null, error: "network_error" };
+    }
   }
 
   deleteChatMessage(id: number) {
@@ -793,4 +929,62 @@ export function fromPrefs(prefs: BindingPrefs = loadPrefs()): ButlerApi {
 
 export function chatTime(createdAt: string): string {
   return createdAt.length >= 16 ? createdAt.slice(11, 16) : "";
+}
+
+const ERROR_CODE_TEXT: Record<string, string> = {
+  unauthorized: "登录已失效，请去「设置」重新绑定小主机",
+  admin_only: "只有管理员能做这个操作",
+  forbidden: "没有权限做这个操作",
+  not_found: "要找的内容不存在，可能已被删除",
+  not_bound: "还没绑定小主机，去「设置」绑定",
+  insecure_public_http: "公网地址必须用 https；局域网/Tailscale 地址可用 http",
+  redirect_blocked: "小主机地址发生了跳转，已拦截，请核对绑定地址",
+  network_error: "小主机连不上，请检查局域网或远程连接",
+  timeout: "请求超时，请检查网络后重试",
+  rate_limited: "操作太频繁，请稍后再试",
+  too_large: "文件超过上限（最大 10MB）",
+  invalid_text: "消息内容为空或太长（最多 2000 字）",
+  invalid_file: "文件类型不支持，只支持图片和语音",
+  unsupported_type: "文件类型不支持，只支持图片和语音",
+  service_disabled: "这个服务未启用，请管理员在设置里勾选",
+  vault_locked: "保险箱已锁定，请重新输入主密码",
+  nickname_taken: "昵称已被占用或为保留词，请换一个",
+  target_not_found: "提醒对象还没绑定设备，请先让家人绑定后再选",
+  ambiguous_target: "有同名家人，分不清提醒谁，请先改成不同昵称",
+  reminder_closed: "这条提醒已完成或已取消",
+  last_admin: "这是最后一个管理员，不能这样操作",
+  pairing_locked: "配对码输错太多次，5 分钟后再试",
+  asr_not_ready: "语音识别还没准备好，请管理员在小主机上安装离线识别模型",
+  service_not_implemented: "所选服务包含规划中项目，暂未实现",
+  over_budget: "所选服务超出安全内存预算",
+  too_many_downloads: "同时进行的下载已达上限，请等完成后再试",
+  invalid_backup_format: "备份文件损坏或格式不合法，已拒绝恢复，现有数据未受影响",
+  empty_address: "请先填写小主机地址",
+  invalid_response: "小主机返回了无法识别的内容，请确认后端版本",
+};
+
+/** 把后端错误码/网络错误映射成中文；后端 message 本身是中文时优先展示它。 */
+export function chineseError(
+  data: { error?: string; message?: string } | null | undefined,
+  error: string | null | undefined,
+  fallback = "操作失败，请稍后重试",
+): string {
+  if (data?.message && /[\u4e00-\u9fff]/.test(data.message)) return data.message;
+  const code = data?.error || error || "";
+  if (ERROR_CODE_TEXT[code]) return ERROR_CODE_TEXT[code];
+  if (code.startsWith("http_413")) return ERROR_CODE_TEXT.too_large;
+  if (code.startsWith("http_401") || code.startsWith("http_403")) return ERROR_CODE_TEXT.unauthorized;
+  if (code.startsWith("http_404")) return ERROR_CODE_TEXT.not_found;
+  if (code.startsWith("http_503")) return "小主机上的服务还没准备好，请稍后重试";
+  if (code.startsWith("http_")) return "小主机返回异常，请稍后重试";
+  // fetch 的英文网络错误（Failed to fetch 等）统一按连不上处理，不裸展示
+  if (error) return ERROR_CODE_TEXT.network_error;
+  return fallback;
+}
+
+/** 设备/下载等后端自由文本：中文原样展示，英文裸错误换成中文说明。 */
+export function chineseBackendText(raw: string | null | undefined, fallback: string): string {
+  if (!raw) return fallback;
+  if (/[\u4e00-\u9fff]/.test(raw)) return raw;
+  return ERROR_CODE_TEXT[raw] ?? fallback;
 }

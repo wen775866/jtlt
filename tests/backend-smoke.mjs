@@ -10,6 +10,8 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import { AuthStore } from "../backend/auth.ts";
+import { lunarToSolar, solarToLunar } from "../backend/lunar.ts";
 
 function getFreePort() {
   return new Promise((resolve, reject) => {
@@ -89,6 +91,43 @@ let proc = start();
 try {
   await waitHealth();
   assert(true, "health endpoint up (production, no vite)");
+  const health = await (await fetch(`${base}/api/health`)).json();
+  assert(
+    health.ok && health.service === "family-butler" && health.version === "0.4.1" &&
+    typeof health.uptime_sec === "number" && health.port === PORT,
+    "health reports version/uptime/port",
+  );
+
+  // 农历算法已知日期校验（春节/中秋/闰月/小月缺三十取最后一天）
+  const fmtDate = (d) => `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`;
+  const fmtLocal = (d) => `${fmtDate(d)}T${String(d.getHours()).padStart(2, "0")}:${String(d.getMinutes()).padStart(2, "0")}:${String(d.getSeconds()).padStart(2, "0")}`;
+  assert(fmtDate(lunarToSolar(2024, 1, 1)) === "2024-02-10", "lunar 2024 new year converts");
+  assert(fmtDate(lunarToSolar(2025, 8, 15)) === "2025-10-06", "lunar mid-autumn converts");
+  assert(fmtDate(lunarToSolar(2025, 6, 1, true)) === "2025-07-25", "lunar leap month converts");
+  assert(fmtDate(lunarToSolar(2024, 12, 30)) === "2025-01-28", "lunar small month clamps day 30 to last day");
+  const lunarOf = solarToLunar(new Date(2025, 6, 25));
+  assert(lunarOf.year === 2025 && lunarOf.month === 6 && lunarOf.day === 1 && lunarOf.isLeap, "solar to lunar with leap flag");
+
+  // 配对失败锁定按来源 IP 计数：一个 IP 锁了不连累其他 IP（直接测 AuthStore）
+  {
+    const store = new AuthStore();
+    const init = store.ensureInitialCode();
+    const wrong = init.code === "000000" ? "111111" : "000000";
+    let lastErr = "";
+    for (let i = 0; i < 5; i++) {
+      [, lastErr] = store.pair(wrong, "攻击者手机", "攻击者", "1.1.1.1");
+    }
+    assert(lastErr === "pairing_locked", "5 wrong codes lock that source IP");
+    const [tokenOtherIp, devOtherIp] = store.pair(init.code, "爸爸手机", "爸爸", "2.2.2.2");
+    assert(tokenOtherIp && devOtherIp.role === "admin", "other IP unaffected by pairing lock");
+    const [, errLockedIp] = store.pair(wrong, "攻击者手机", "攻击者", "1.1.1.1");
+    assert(errLockedIp === "pairing_locked", "locked IP stays locked within window");
+    const adminCode = store.createAdminCode(devOtherIp.id);
+    const wrong2 = adminCode.code === "000000" ? "111111" : "000000";
+    for (let i = 0; i < 4; i++) store.pair(wrong2, "妈妈手机", "妈妈", "3.3.3.3");
+    const [tokenMom] = store.pair(adminCode.code, "妈妈手机", "妈妈", "3.3.3.3");
+    assert(Boolean(tokenMom), "4 wrong codes do not lock yet");
+  }
 
   const pair = await api("POST", "/api/pair", null, {
     code: "123456", device_name: "管理员手机", user: "爸爸",
@@ -597,6 +636,306 @@ try {
   const asrNoAuth = await api("GET", "/api/asr/status", null);
   assert(asrNoAuth.status === 401, "asr status requires auth");
 
+  // ---- v0.4.1：解析器新规则 / 提前提醒 / 截止 / 每年·农历 / 附件 / 已读 ----
+  async function parse(text) {
+    const r = await api("POST", "/api/parse", adminToken, { text });
+    return r.json.result;
+  }
+  {
+    const p1 = await parse("明天早上9点提醒我给妈妈打电话");
+    assert(p1.target === "我" && p1.matter === "给妈妈打电话", "parser target only name right after 提醒");
+    const p2 = await parse("提醒妈妈明天早上9点吃药");
+    assert(p2.target === "妈妈" && p2.matter === "吃药", "parser target 妈妈 when right after 提醒");
+    const p3 = await parse("明天早上9点提醒我吃药提前30分钟");
+    assert(p3.advance_minutes === 30 && p3.trigger_at.endsWith("T09:00:00"), "parser 提前30分钟 sets advance, trigger unchanged");
+    const p4 = await parse("每天晚上9点提醒我吃药提前1小时到2027年12月31日为止");
+    assert(p4.repeat === "daily" && p4.advance_minutes === 60 && p4.repeat_until === "2027-12-31T23:59:59", "parser advance hours + repeat_until");
+    const p5 = await parse("每天早上8点提醒我跑步截止到2027年6月30日");
+    assert(p5.repeat_until === "2027-06-30T23:59:59", "parser 截止到 sets repeat_until");
+    const p6 = await parse("每年3月5号提醒我交费");
+    assert(p6.repeat === "yearly:03-05" && new Date(p6.trigger_at).getMonth() === 2 && new Date(p6.trigger_at).getDate() === 5, "parser 每年M月D号 yearly");
+    const p7 = await parse("农历八月十五提醒我吃月饼");
+    const p7Lunar = solarToLunar(new Date(p7.trigger_at));
+    assert(p7.repeat === "lunar:08-15" && p7Lunar.month === 8 && p7Lunar.day === 15, "parser 农历八月十五 lunar trigger");
+    const p8 = await parse("正月初一提醒我拜年");
+    assert(p8.repeat === "lunar:01-01", "parser 正月初一 lunar");
+    const p9 = await parse("腊月二十三提醒我扫房");
+    assert(p9.repeat === "lunar:12-23", "parser 腊月二十三 lunar");
+    const p10 = await parse("12月25号提醒我买礼物");
+    assert(p10.action === "create" && new Date(p10.trigger_at).getMonth() === 11 && new Date(p10.trigger_at).getDate() === 25 && new Date(p10.trigger_at) > new Date(), "parser M月D号 next occurrence");
+    const p11 = await parse("2月30号提醒我");
+    assert(p11.action === "ask_time", "parser fake date 2月30号 asks");
+    for (const [label, text] of [["周三", "周三提醒我开会"], ["下周三", "下周三提醒我开会"], ["星期三", "星期三提醒我开会"]]) {
+      const pw = await parse(text);
+      assert(pw.action === "create" && new Date(pw.trigger_at).getDay() === 3 && new Date(pw.trigger_at) > new Date(), `parser ${label} weekday`);
+    }
+    const pConflictDay = await parse("明天后天早上9点提醒我吃药");
+    assert(pConflictDay.action === "ask_time", "parser conflicting days asks");
+    const pConflictClock = await parse("明天早上9点晚上8点提醒我吃药");
+    assert(pConflictClock.action === "ask_time", "parser conflicting clocks asks");
+    const pNight12 = await parse("晚上12点提醒我关灯");
+    assert(new Date(pNight12.trigger_at).getHours() === 0 && new Date(pNight12.trigger_at) > new Date(), "parser 晚上12点 is next midnight");
+    const pEarly12 = await parse("凌晨12点提醒我关灯");
+    assert(new Date(pEarly12.trigger_at).getHours() === 0, "parser 凌晨12点 is midnight");
+    const pNoon = await parse("中午12点提醒我吃饭");
+    assert(new Date(pNoon.trigger_at).getHours() === 12, "parser 中午12点 is noon");
+    const pAfternoon12 = await parse("下午12点提醒我吃饭");
+    assert(new Date(pAfternoon12.trigger_at).getHours() === 12, "parser 下午12点 is noon");
+  }
+
+  // 创建透传 advance/repeat_until（文本解析）+ 日期串规范化 + 非法字段 400
+  const textRem = await api("POST", "/api/reminders", adminToken, {
+    text: "每天晚上9点提醒我吃药提前30分钟到2028年1月31日为止", confirmed: true,
+  });
+  assert(
+    textRem.status === 201 && textRem.json.reminder.advance_minutes === 30 &&
+    textRem.json.reminder.repeat_until === "2028-01-31T23:59:59",
+    "create from text passes advance/repeat_until",
+  );
+  const dateOnlyRem = await api("POST", "/api/reminders", adminToken, {
+    target: "爸爸", matter: "日期串截止", trigger_at: trigger, repeat: "daily",
+    advance_minutes: 0, repeat_until: "2028-01-31", confirmed: true,
+  });
+  assert(
+    dateOnlyRem.status === 201 && dateOnlyRem.json.reminder.advance_minutes === 0 &&
+    dateOnlyRem.json.reminder.repeat_until === "2028-01-31T23:59:59",
+    "repeat_until YYYY-MM-DD normalized to end of day, advance 0 kept",
+  );
+  for (const [label, body] of [
+    ["advance too large", { advance_minutes: 10081 }],
+    ["advance negative", { advance_minutes: -1 }],
+    ["advance fractional", { advance_minutes: 1.5 }],
+    ["repeat_until fake date", { repeat_until: "2027-02-30" }],
+    ["repeat_until garbage", { repeat_until: "garbage" }],
+    ["yearly fake date", { repeat: "yearly:02-30" }],
+    ["lunar day 31", { repeat: "lunar:08-31" }],
+    ["lunar month 13", { repeat: "lunar:13-01" }],
+  ]) {
+    const bad = await api("POST", "/api/reminders", adminToken, {
+      target: "爸爸", matter: "非法字段", trigger_at: trigger, confirmed: true, ...body,
+    });
+    assert(bad.status === 400, `create rejects ${label} with 400`);
+  }
+  const editBadAdvance = await api("PATCH", `/api/reminders/${dateOnlyRem.json.reminder.id}`, adminToken, { advance_minutes: 99999 });
+  assert(editBadAdvance.status === 400, "edit rejects invalid advance_minutes 400");
+  const editAdvance = await api("PATCH", `/api/reminders/${dateOnlyRem.json.reminder.id}`, adminToken, {
+    advance_minutes: 45, repeat_until: "2028-02-29",
+  });
+  assert(
+    editAdvance.json.ok && editAdvance.json.reminder.advance_minutes === 45 &&
+    editAdvance.json.reminder.repeat_until === "2028-02-29T23:59:59",
+    "edit advance/repeat_until normalized",
+  );
+
+  // 提前窗口：trigger-advance 到达即可投递与 ack，更早拒绝
+  const in30 = fmtLocal(new Date(Date.now() + 30 * 60_000));
+  const advRem = await api("POST", "/api/reminders", adminToken, {
+    target: "爸爸", matter: "提前提醒", trigger_at: in30, advance_minutes: 60, confirmed: true,
+  });
+  const dueAdv = await api("GET", "/api/reminders/due", adminToken);
+  assert(dueAdv.json.due.some((r) => r.id === advRem.json.reminder.id), "advance window reminder due early");
+  const ackAdv = await api("POST", `/api/reminders/${advRem.json.reminder.id}/ack`, adminToken, {});
+  assert(ackAdv.json.ok === true, "ack inside advance window accepted");
+  const in2h = fmtLocal(new Date(Date.now() + 2 * 3600_000));
+  const earlyRem = await api("POST", "/api/reminders", adminToken, {
+    target: "爸爸", matter: "还没到提前窗口", trigger_at: in2h, advance_minutes: 30, confirmed: true,
+  });
+  const dueEarly = await api("GET", "/api/reminders/due", adminToken);
+  assert(!dueEarly.json.due.some((r) => r.id === earlyRem.json.reminder.id), "before advance window not due");
+  const ackEarly = await api("POST", `/api/reminders/${earlyRem.json.reminder.id}/ack`, adminToken, {});
+  assert(ackEarly.status === 409, "ack before advance window rejected 409");
+
+  // repeat_until：推进后下一次超过截止则 done
+  const yesterday = new Date(Date.now() - 86400_000);
+  const untilRem = await api("POST", "/api/reminders", adminToken, {
+    target: "爸爸", matter: "截止测试", trigger_at: yesterday.toISOString().slice(0, 19),
+    repeat: "daily", repeat_until: yesterday.toISOString().slice(0, 10), confirmed: true,
+  });
+  const untilDone = await api("POST", `/api/reminders/${untilRem.json.reminder.id}/complete`, adminToken, {});
+  assert(untilDone.json.ok && untilDone.json.reminder.status === "done", "complete past repeat_until finishes reminder");
+
+  // yearly / lunar 逾期完成推进到未来同月日
+  const yearlyRem = await api("POST", "/api/reminders", adminToken, {
+    target: "爸爸", matter: "每年交费", trigger_at: "2020-06-15T09:00:00",
+    repeat: "yearly:06-15", confirmed: true,
+  });
+  const yearlyDone = await api("POST", `/api/reminders/${yearlyRem.json.reminder.id}/complete`, adminToken, {});
+  const yearlyNext = new Date(yearlyDone.json.reminder.trigger_at);
+  assert(
+    yearlyDone.json.reminder.status === "confirmed" && yearlyNext > new Date() &&
+    yearlyNext.getMonth() === 5 && yearlyNext.getDate() === 15,
+    "yearly complete advances to future same month-day",
+  );
+  const lunarRem = await api("POST", "/api/reminders", adminToken, {
+    target: "爸爸", matter: "中秋吃月饼", trigger_at: "2024-09-17T09:00:00",
+    repeat: "lunar:08-15", confirmed: true,
+  });
+  const lunarDone = await api("POST", `/api/reminders/${lunarRem.json.reminder.id}/complete`, adminToken, {});
+  const lunarNext = new Date(lunarDone.json.reminder.trigger_at);
+  const lunarNextLunar = solarToLunar(lunarNext);
+  assert(
+    lunarDone.json.reminder.status === "confirmed" && lunarNext > new Date() &&
+    lunarNextLunar.month === 8 && lunarNextLunar.day === 15,
+    "lunar complete advances to future lunar same month-day",
+  );
+
+  // 检查更新：非管理员 403（不实际联网）
+  const updateCheckMember = await api("GET", "/api/admin/update-check", memberToken);
+  assert(updateCheckMember.status === 403, "update-check member rejected 403");
+  const updateCheckNoAuth = await api("GET", "/api/admin/update-check", null);
+  assert(updateCheckNoAuth.status === 401, "update-check requires auth");
+
+  // 已读：未读数、标记只前进、对方已读位置、回执
+  const readDm = await api("POST", "/api/chat/messages", adminToken, {
+    text: "已读测试消息", to_device_id: memberId,
+  });
+  const convBefore = await api("GET", "/api/chat/conversations", memberToken);
+  const dmConvBefore = convBefore.json.conversations.find((c) => c.peer_device_id === adminId);
+  assert(dmConvBefore.unread_count >= 1, "DM unread_count before read");
+  const markRead = await api("POST", "/api/chat/read", memberToken, {
+    peer_id: adminId, last_read_id: readDm.json.message.id,
+  });
+  assert(markRead.json.ok && markRead.json.unread_count === 0, "mark DM read clears unread");
+  const markBack = await api("POST", "/api/chat/read", memberToken, {
+    peer_id: adminId, last_read_id: readDm.json.message.id - 1,
+  });
+  assert(markBack.json.last_read_id >= readDm.json.message.id, "mark read never moves backward");
+  const convAdmin = await api("GET", "/api/chat/conversations", adminToken);
+  const dmConvAdmin = convAdmin.json.conversations.find((c) => c.peer_device_id === memberId);
+  assert(dmConvAdmin.peer_read_up_to >= readDm.json.message.id, "peer_read_up_to visible to sender");
+  assert(convAdmin.json.conversations[0].peer_read_up_to === null, "group peer_read_up_to is null");
+  const dmMsgs = await api("GET", `/api/chat/messages?peer_id=${memberId}`, adminToken);
+  assert(
+    Array.isArray(dmMsgs.json.read_receipts) &&
+    dmMsgs.json.read_receipts.some((r) => r.device_id === memberId && r.last_read_id >= readDm.json.message.id),
+    "messages response carries read_receipts",
+  );
+  const groupConv = (await api("GET", "/api/chat/conversations", memberToken)).json.conversations[0];
+  const markGroup = await api("POST", "/api/chat/read", memberToken, {
+    peer_id: null, last_read_id: groupConv.last_id,
+  });
+  assert(markGroup.json.ok && markGroup.json.unread_count === 0, "mark group read clears unread");
+
+  // 聊天附件：上传/发送/权限（files 服务关掉时附件仍走 chat gating）
+  async function uploadAttachment(name, bytes, token) {
+    const r = await fetch(`${base}/api/chat/attachments?name=${encodeURIComponent(name)}`, {
+      method: "POST",
+      headers: { authorization: `Bearer ${token}`, "content-type": "application/octet-stream" },
+      body: bytes,
+    });
+    const text = await r.text();
+    return { status: r.status, json: text ? JSON.parse(text) : {} };
+  }
+  const saveNoFiles = await api("POST", "/api/admin/action", adminToken, {
+    action: "install_service", confirmed: true,
+    selected: ALL_SERVICES.filter((k) => k !== "files"),
+  });
+  assert(saveNoFiles.json.ok === true, "admin disables files service for attachment gating test");
+  const imgUp = await uploadAttachment("家庭照片.png", pngBytes, memberToken);
+  assert(
+    imgUp.status === 201 && imgUp.json.file.id && imgUp.json.file.name === "家庭照片.png" &&
+    imgUp.json.file.size === pngBytes.length && imgUp.json.file.mime === "image/png",
+    "chat attachment upload works without files service",
+  );
+  const filesGated = await api("GET", "/api/files", adminToken);
+  assert(filesGated.status === 403, "files API still gated while attachments work");
+  const imgMsg = await api("POST", "/api/chat/messages", memberToken, {
+    kind: "image", file_id: imgUp.json.file.id, text: "",
+  });
+  assert(
+    imgMsg.status === 201 && imgMsg.json.message.kind === "image" &&
+    imgMsg.json.message.file_id === imgUp.json.file.id &&
+    imgMsg.json.message.file_name === "家庭照片.png" &&
+    imgMsg.json.message.duration_sec === null && imgMsg.json.message.text === "",
+    "image message carries kind/file fields, empty text ok",
+  );
+  const convImg = await api("GET", "/api/chat/conversations", adminToken);
+  assert(convImg.json.conversations[0].last_message.includes("[图片]"), "conversation preview shows [图片]");
+  const saveAllForAttach = await api("POST", "/api/admin/action", adminToken, {
+    action: "install_service", confirmed: true, selected: ALL_SERVICES,
+  });
+  assert(saveAllForAttach.json.ok === true, "admin re-enables all services after attachment test");
+
+  const badAttach = await uploadAttachment("说明.txt", Buffer.from("x"), memberToken);
+  assert(badAttach.status === 400, "attachment rejects unsupported type 400");
+  const bigAttach = await uploadAttachment("大图.png", Buffer.alloc(10 * 1024 * 1024 + 1, 1), memberToken);
+  assert(bigAttach.status === 413, "attachment over 10MB rejected 413");
+
+  const wavBytes = Buffer.from("RIFF....WAVEfmt fake-voice-bytes");
+  const voiceUp = await uploadAttachment("语音.wav", wavBytes, adminToken);
+  assert(voiceUp.status === 201 && voiceUp.json.file.mime === "audio/wav", "voice attachment upload");
+  const voiceMsg = await api("POST", "/api/chat/messages", adminToken, {
+    kind: "voice", file_id: voiceUp.json.file.id, duration_sec: 3,
+    text: "语音说明", to_device_id: memberId,
+  });
+  assert(
+    voiceMsg.status === 201 && voiceMsg.json.message.kind === "voice" &&
+    voiceMsg.json.message.duration_sec === 3,
+    "voice DM carries duration_sec",
+  );
+  const convVoice = await api("GET", "/api/chat/conversations", memberToken);
+  const voiceConv = convVoice.json.conversations.find((c) => c.peer_device_id === adminId);
+  assert(voiceConv.last_message.includes("[语音]"), "conversation preview shows [语音]");
+  const voiceDl = await fetch(`${base}/api/chat/attachments/${voiceUp.json.file.id}/download`, {
+    headers: { authorization: `Bearer ${memberToken}`, range: "bytes=0-3" },
+  });
+  assert(voiceDl.status === 206 && (await voiceDl.arrayBuffer()).byteLength === 4, "DM participant downloads attachment with Range");
+  const voiceDlThird = await fetch(`${base}/api/chat/attachments/${voiceUp.json.file.id}/download`, {
+    headers: { authorization: `Bearer ${thirdToken}` },
+  });
+  assert(voiceDlThird.status === 403, "non-participant cannot download DM attachment");
+
+  // 私聊附件对非参与者管理员也不可见
+  const dmImgUp = await uploadAttachment("私聊图.png", pngBytes, memberToken);
+  const dmImgMsg = await api("POST", "/api/chat/messages", memberToken, {
+    kind: "image", file_id: dmImgUp.json.file.id, to_device_id: thirdId,
+  });
+  assert(dmImgMsg.status === 201, "member sends DM image to third");
+  const dmImgDlAdmin = await fetch(`${base}/api/chat/attachments/${dmImgUp.json.file.id}/download`, {
+    headers: { authorization: `Bearer ${adminToken}` },
+  });
+  assert(dmImgDlAdmin.status === 403, "admin non-participant cannot download DM attachment");
+  const dmImgDlThird = await fetch(`${base}/api/chat/attachments/${dmImgUp.json.file.id}/download`, {
+    headers: { authorization: `Bearer ${thirdToken}` },
+  });
+  assert(dmImgDlThird.status === 200, "DM participant downloads image attachment");
+  const groupImgDlThird = await fetch(`${base}/api/chat/attachments/${imgUp.json.file.id}/download`, {
+    headers: { authorization: `Bearer ${thirdToken}` },
+  });
+  assert(groupImgDlThird.status === 200, "group attachment downloadable by any member");
+
+  // 归属校验：不能发别人上传的附件，管理员除外
+  const stealSend = await api("POST", "/api/chat/messages", thirdToken, {
+    kind: "image", file_id: imgUp.json.file.id,
+  });
+  assert(stealSend.status === 403, "cannot send other's attachment");
+  const adminSendOther = await api("POST", "/api/chat/messages", adminToken, {
+    kind: "image", file_id: dmImgUp.json.file.id, text: "管理员转发",
+  });
+  assert(adminSendOther.status === 201, "admin may send other's attachment");
+  const noFileId = await api("POST", "/api/chat/messages", memberToken, { kind: "image" });
+  assert(noFileId.status === 400, "image message without file_id rejected 400");
+  const voiceWithImage = await api("POST", "/api/chat/messages", memberToken, {
+    kind: "voice", file_id: imgUp.json.file.id,
+  });
+  assert(voiceWithImage.status === 400, "voice message with image file rejected 400");
+
+  // 删消息不删附件实体：上传者仍可下载，他人因引用消失不可下载
+  const delImgUp = await uploadAttachment("待删图.png", pngBytes, memberToken);
+  const delImgMsg = await api("POST", "/api/chat/messages", memberToken, {
+    kind: "image", file_id: delImgUp.json.file.id,
+  });
+  const delImg = await api("DELETE", `/api/chat/messages/${delImgMsg.json.message.id}`, memberToken);
+  assert(delImg.json.ok === true, "member deletes own image message");
+  const delImgDlOwner = await fetch(`${base}/api/chat/attachments/${delImgUp.json.file.id}/download`, {
+    headers: { authorization: `Bearer ${memberToken}` },
+  });
+  assert(delImgDlOwner.status === 200, "attachment entity survives message deletion for uploader");
+  const delImgDlThird = await fetch(`${base}/api/chat/attachments/${delImgUp.json.file.id}/download`, {
+    headers: { authorization: `Bearer ${thirdToken}` },
+  });
+  assert(delImgDlThird.status === 403, "deleted message attachment no longer visible to others");
+
   // 重复提醒逾期完成：推进到未来下一次（daily / monthly）
   const tenDaysAgo = new Date(Date.now() - 10 * 86400_000).toISOString().slice(0, 19);
   const repeatRem = await api("POST", "/api/reminders", adminToken, {
@@ -720,6 +1059,93 @@ try {
 
   const audit = await api("GET", "/api/admin/audit", adminToken);
   assert(audit.json.ok && audit.json.entries.some((e) => e.action === "restore_backup"), "audit log records actions");
+
+  // 旧备份兼容：剥掉 v0.4.1 新字段的备份能恢复，字段补默认值
+  {
+    const stateNow = JSON.parse(fs.readFileSync(path.join(dataDir, "state.json"), "utf8"));
+    for (const r of stateNow.reminders.items) {
+      delete r.advance_minutes;
+      delete r.repeat_until;
+    }
+    for (const m of stateNow.chat.messages) {
+      delete m.kind;
+      delete m.file_id;
+      delete m.file_name;
+      delete m.duration_sec;
+    }
+    delete stateNow.chat.reads;
+    delete stateNow.auth.pairLocks;
+    const oldBakName = "backup-20990102-000000-old.json";
+    fs.writeFileSync(path.join(backupsDir, oldBakName), JSON.stringify(stateNow));
+    const oldRestore = await api("POST", `/api/admin/backups/${oldBakName}/restore`, adminToken, {});
+    assert(oldRestore.json.ok === true, "old-format backup restores");
+    const msgsOld = await api("GET", "/api/chat/messages?since_id=0&limit=200", adminToken);
+    assert(
+      msgsOld.json.messages.every((m) => m.kind === "text" && m.file_id === null && m.duration_sec === null),
+      "old chat messages normalized with attachment defaults",
+    );
+    const remsOld = await api("GET", "/api/reminders", adminToken);
+    assert(
+      remsOld.json.reminders.every((r) => r.advance_minutes === 0 && r.repeat_until === null),
+      "old reminders normalized with advance/repeat_until defaults",
+    );
+  }
+
+  // 令牌轮换：旧令牌立即失效、新令牌可用、审计不记令牌
+  {
+    const codeD = await api("POST", "/api/pairing-code", adminToken, {});
+    const pair4 = await api("POST", "/api/pair", null, {
+      code: codeD.json.code, device_name: "奶奶手机", user: "奶奶",
+    });
+    assert(pair4.json.ok === true, "fourth device pairs for token rotate test");
+    const oldToken = pair4.json.token;
+    const rotated = await api("POST", "/api/token/rotate", oldToken, {});
+    assert(rotated.json.ok && rotated.json.token && rotated.json.token !== oldToken, "token rotate returns new token");
+    const meOld = await api("GET", "/api/me", oldToken);
+    assert(meOld.status === 401, "old token invalid immediately after rotate");
+    const meNew = await api("GET", "/api/me", rotated.json.token);
+    assert(meNew.json.ok && meNew.json.me.user === "奶奶", "new token works after rotate");
+    const auditRotate = await api("GET", "/api/admin/audit", adminToken);
+    assert(
+      auditRotate.json.entries.some((e) => e.action === "rotate_token") &&
+      !JSON.stringify(auditRotate.json.entries).includes(rotated.json.token),
+      "audit records rotate without token value",
+    );
+  }
+
+  // 落盘失败回滚：state.json 变成目录让保存失败，接口 500 且内存变更回滚
+  {
+    const statePath = path.join(dataDir, "state.json");
+    fs.renameSync(statePath, `${statePath}.bak`);
+    fs.mkdirSync(statePath);
+    try {
+      const failCreate = await api("POST", "/api/reminders", adminToken, {
+        target: "爸爸", matter: "落盘失败测试", trigger_at: trigger, confirmed: true,
+      });
+      assert(
+        failCreate.status === 500 && failCreate.json.error === "persist_failed",
+        "persist failure returns 500 persist_failed",
+      );
+      const listAfterFail = await api("GET", "/api/reminders", adminToken);
+      assert(
+        !listAfterFail.json.reminders.some((r) => r.matter === "落盘失败测试"),
+        "persist failure rolls back in-memory change",
+      );
+    } finally {
+      fs.rmdirSync(statePath);
+    }
+    const recoverCreate = await api("POST", "/api/reminders", adminToken, {
+      target: "爸爸", matter: "落盘恢复测试", trigger_at: trigger, confirmed: true,
+    });
+    assert(recoverCreate.status === 201, "writes recover after persist failure fixed");
+    const listRecover = await api("GET", "/api/reminders", adminToken);
+    assert(
+      listRecover.json.reminders.some((r) => r.matter === "落盘恢复测试") &&
+      !listRecover.json.reminders.some((r) => r.matter === "落盘失败测试"),
+      "rolled-back change does not resurrect on next save",
+    );
+    fs.rmSync(`${statePath}.bak`, { force: true });
+  }
 
   // 端口冲突必须非零退出（Express 5 app.listen 错误回调校验）
   const clashProc = spawn(process.execPath, ["server.ts"], {

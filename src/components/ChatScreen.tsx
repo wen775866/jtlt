@@ -1,13 +1,16 @@
 import { useEffect, useRef, useState } from "react";
-import { ArrowLeft } from "lucide-react";
+import { ArrowLeft, Pause, Play } from "lucide-react";
 import {
   chatTime,
+  chineseError,
   fromPrefs,
   loadPrefs,
   setReadCursor,
   type ChatMessageRow,
   type ConversationRow,
+  type ReadReceipt,
 } from "../api/butlerApi";
+import type { VoiceRecording } from "../api/wavRecorder";
 import { InfoCard } from "./InfoCard";
 import { WeChatInputBar } from "./WeChatInputBar";
 
@@ -16,6 +19,8 @@ export interface OpenChatTarget {
   name: string;
   peerDeviceId: number | null;
 }
+
+const MAX_ATTACHMENT_BYTES = 10 * 1024 * 1024;
 
 export function ChatScreen({
   bindingVersion = 0,
@@ -31,6 +36,7 @@ export function ChatScreen({
   const [query, setQuery] = useState("");
   const [openChat, setOpenChat] = useState<OpenChatTarget | null>(initialTarget);
   const [conversations, setConversations] = useState<ConversationRow[]>([]);
+  const [listLoaded, setListLoaded] = useState(false);
   const [listNotice, setListNotice] = useState<string | null>(null);
 
   useEffect(() => {
@@ -48,11 +54,14 @@ export function ChatScreen({
       if (!active) return;
       if (!error && data?.ok && data.conversations) {
         setConversations(data.conversations);
+        setListLoaded(true);
         setListNotice(null);
       } else if (!error && data?.error === "unauthorized") {
+        setListLoaded(true);
         setListNotice("登录已失效，请去「设置」重新绑定小主机");
       } else {
-        setListNotice("小主机连不上，点开重试");
+        setListLoaded(true);
+        setListNotice("小主机连不上，会话列表拉不到，检查连接后重试");
       }
     };
     void loadList();
@@ -121,14 +130,22 @@ export function ChatScreen({
 
       {shown.length === 0 && (
         <p className="p-4 text-[14px] text-m3-on-surface-variant">
-          {api.isBound && conversations.length === 0 ? "正在拉取会话…" : "没有找到会话"}
+          {api.isBound && !listLoaded
+            ? "正在拉取会话…"
+            : query.trim()
+              ? "没有找到会话，换个关键词试试"
+              : "暂无会话，去「家人」页点家人就能开始私聊"}
         </p>
       )}
 
       <div className="flex-1 overflow-y-auto">
         {shown.map((conv) => {
+          // 后端给了 unread_count 就以它为准；旧后端缺失时回退本地已读游标
+          const backendUnread =
+            typeof conv.unread_count === "number" ? conv.unread_count : null;
           const readId = prefs.read_cursors[conv.key] ?? 0;
-          const unread = api.isBound && conv.last_id > readId;
+          const unreadCount =
+            backendUnread ?? (api.isBound && conv.last_id > readId ? -1 : 0);
           return (
             <div key={conv.key}>
               <button
@@ -146,12 +163,19 @@ export function ChatScreen({
                   <div className="flex h-[50px] w-[50px] items-center justify-center rounded-lg bg-m3-primary-container text-[21px] font-bold text-m3-on-primary-container">
                     {conv.name.slice(0, 1)}
                   </div>
-                  {unread && (
+                  {unreadCount > 0 ? (
+                    <span
+                      aria-label={`${unreadCount} 条未读消息`}
+                      className="absolute -right-1.5 -top-1.5 flex h-5 min-w-5 items-center justify-center rounded-full border-2 border-m3-surface bg-m3-error px-1 text-[11px] font-semibold text-m3-on-primary"
+                    >
+                      {unreadCount > 99 ? "99+" : unreadCount}
+                    </span>
+                  ) : unreadCount === -1 ? (
                     <span
                       aria-label="有新消息"
                       className="absolute -right-1 -top-1 h-3.5 w-3.5 rounded-full border-2 border-m3-surface bg-m3-error"
                     />
-                  )}
+                  ) : null}
                 </div>
                 <div className="ml-3 min-w-0 flex-1">
                   <div className="flex items-center gap-1.5">
@@ -163,7 +187,7 @@ export function ChatScreen({
                     )}
                   </div>
                   <div className="mt-0.5 truncate text-[14px] text-m3-on-surface-variant">
-                    {conv.last_message}
+                    {conv.last_message || "暂无消息"}
                   </div>
                 </div>
                 <div className="ml-2 shrink-0 text-[12px] text-m3-on-surface-variant">
@@ -216,10 +240,34 @@ function LiveConversationScreen({
   const [notice, setNotice] = useState<string | null>(null);
   const [loaded, setLoaded] = useState(false);
   const [pendingDelete, setPendingDelete] = useState<ChatMessageRow | null>(null);
+  const [readReceipts, setReadReceipts] = useState<ReadReceipt[] | null>(null);
+  const [previewImage, setPreviewImage] = useState<{ url: string; name: string } | null>(null);
+  const [playingId, setPlayingId] = useState<number | null>(null);
+  const [loadingVoiceId, setLoadingVoiceId] = useState<number | null>(null);
+  const [sendingMedia, setSendingMedia] = useState(false);
   const lastIdRef = useRef(0);
   const loadedRef = useRef(false);
+  const markedReadRef = useRef(0);
   const bottomRef = useRef<HTMLDivElement>(null);
   const skipAutoScrollRef = useRef(false);
+  const imageInputRef = useRef<HTMLInputElement>(null);
+  const audioRef = useRef<HTMLAudioElement | null>(null);
+  const voiceUrlCacheRef = useRef(new Map<number, string>());
+
+  useEffect(
+    () => () => {
+      audioRef.current?.pause();
+      for (const url of voiceUrlCacheRef.current.values()) URL.revokeObjectURL(url);
+      voiceUrlCacheRef.current.clear();
+    },
+    [],
+  );
+
+  const markReadUpTo = (lastReadId: number) => {
+    if (lastReadId <= 0 || lastReadId <= markedReadRef.current) return;
+    markedReadRef.current = lastReadId;
+    void api.markChatRead(target.peerDeviceId, lastReadId);
+  };
 
   const applyUpdate = (incoming: ChatMessageRow[], deletedIds?: number[], prepend = false) => {
     const delSet = deletedIds && deletedIds.length > 0 ? new Set(deletedIds) : null;
@@ -240,6 +288,8 @@ function LiveConversationScreen({
       lastIdRef.current = maxId;
       setReadCursor(target.key, maxId);
     }
+    // 打开会话看到的最新消息即视为已读，同步给后端（对方才能看到"已读"）
+    if (!prepend) markReadUpTo(lastIdRef.current);
   };
 
   useEffect(() => {
@@ -247,6 +297,7 @@ function LiveConversationScreen({
     let inFlight = false;
     lastIdRef.current = 0;
     loadedRef.current = false;
+    markedReadRef.current = 0;
 
     const poll = async () => {
       if (inFlight || !active) return;
@@ -262,6 +313,7 @@ function LiveConversationScreen({
       const arr = data?.messages;
       if (!error && arr && data?.ok) {
         if (first) setHasMore(Boolean(data.has_more));
+        if (Array.isArray(data.read_receipts)) setReadReceipts(data.read_receipts);
         applyUpdate(arr, data.deleted_ids, false);
         loadedRef.current = true;
         setLoaded(true);
@@ -295,19 +347,15 @@ function LiveConversationScreen({
     if (loadingOlder || messages.length === 0) return;
     setLoadingOlder(true);
     const oldestId = messages[0].id;
-    const { data, error } = await api.chatMessages(
-      null,
-      50,
-      target.peerDeviceId,
-      oldestId,
-    );
+    const { data, error } = await api.chatMessages(null, 50, target.peerDeviceId, oldestId);
     setLoadingOlder(false);
     if (!error && data?.ok && data.messages) {
       skipAutoScrollRef.current = true;
       setHasMore(Boolean(data.has_more));
+      if (Array.isArray(data.read_receipts)) setReadReceipts(data.read_receipts);
       applyUpdate(data.messages, data.deleted_ids, true);
     } else {
-      setNotice("加载历史消息失败");
+      setNotice(chineseError(data, error, "加载历史消息失败"));
     }
   };
 
@@ -323,16 +371,107 @@ function LiveConversationScreen({
       setNotice(null);
       return true;
     }
-    if (!error && data?.error === "unauthorized") {
-      setNotice("登录已失效，请去「设置」重新绑定小主机");
-    } else if (!error && data?.error === "invalid_text") {
-      setNotice("消息内容为空或太长（最多 2000 字），没发出去");
-    } else if (error) {
-      setNotice("发送失败，小主机连不上，消息已保留在输入框");
-    } else {
-      setNotice("发送失败，请稍后重试，消息已保留在输入框");
-    }
+    setNotice(
+      `${chineseError(data, error, "发送失败，请稍后重试")}，消息已保留在输入框`,
+    );
     return false;
+  };
+
+  const sendAttachment = async (
+    blob: Blob,
+    name: string,
+    kind: "image" | "voice",
+    durationSec?: number,
+  ) => {
+    if (blob.size > MAX_ATTACHMENT_BYTES) {
+      setNotice("文件太大了（最大 10MB），没发出去");
+      return;
+    }
+    setSendingMedia(true);
+    setNotice(kind === "image" ? "图片发送中…" : "语音发送中…");
+    try {
+      const up = await api.uploadChatAttachment(blob, name);
+      const fileId = up.data?.file?.id;
+      if (up.error || !up.data?.ok || !fileId) {
+        setNotice(
+          `${kind === "image" ? "图片" : "语音"}发送失败：${chineseError(up.data, up.error, "上传失败，请重试")}`,
+        );
+        return;
+      }
+      const sent = await api.sendChatAttachmentMessage({
+        kind,
+        fileId,
+        durationSec: durationSec ?? null,
+        toDeviceId: target.peerDeviceId,
+      });
+      if (!sent.error && sent.data?.ok && sent.data.message) {
+        applyUpdate([sent.data.message]);
+        setNotice(null);
+      } else {
+        setNotice(
+          `${kind === "image" ? "图片" : "语音"}发送失败：${chineseError(sent.data, sent.error, "请稍后重试")}`,
+        );
+      }
+    } finally {
+      setSendingMedia(false);
+    }
+  };
+
+  const sendVoice = async (recording: VoiceRecording) => {
+    await sendAttachment(
+      recording.blob,
+      `voice-${Date.now()}.wav`,
+      "voice",
+      Math.max(1, Math.round(recording.durationSec)),
+    );
+  };
+
+  const pickImage = (file: File | undefined) => {
+    if (!file) return;
+    if (!file.type.startsWith("image/")) {
+      setNotice("只能发送图片文件");
+      return;
+    }
+    void sendAttachment(file, file.name || `image-${Date.now()}`, "image");
+  };
+
+  const toggleVoice = async (msg: ChatMessageRow) => {
+    if (playingId === msg.id) {
+      audioRef.current?.pause();
+      setPlayingId(null);
+      return;
+    }
+    if (!msg.file_id) {
+      setNotice("这条语音没有附件，可能已被删除");
+      return;
+    }
+    audioRef.current?.pause();
+    setPlayingId(null);
+    let url = voiceUrlCacheRef.current.get(msg.id);
+    if (!url) {
+      setLoadingVoiceId(msg.id);
+      const { blob, error } = await api.downloadChatAttachment(msg.file_id);
+      setLoadingVoiceId(null);
+      if (!blob) {
+        setNotice(`语音加载失败：${chineseError(null, error, "请检查小主机连接")}`);
+        return;
+      }
+      url = URL.createObjectURL(blob);
+      voiceUrlCacheRef.current.set(msg.id, url);
+    }
+    const audio = new Audio(url);
+    audioRef.current = audio;
+    audio.onended = () => setPlayingId((cur) => (cur === msg.id ? null : cur));
+    audio.onerror = () => {
+      setPlayingId((cur) => (cur === msg.id ? null : cur));
+      setNotice("语音播放失败，这条语音可能已损坏");
+    };
+    try {
+      await audio.play();
+      setPlayingId(msg.id);
+    } catch {
+      setNotice("语音播放失败，请再点一次");
+    }
   };
 
   const deleteMessage = async (msg: ChatMessageRow) => {
@@ -341,21 +480,42 @@ function LiveConversationScreen({
     if (!error && data?.ok) {
       setMessages((prev) => prev.filter((m) => m.id !== msg.id));
       setNotice("已删除");
-    } else if (!error && data?.error === "unauthorized") {
-      setNotice("登录已失效，请去「设置」重新绑定小主机");
-    } else if (!error && data?.error === "forbidden") {
-      setNotice("删不了别人的消息（管理员可以删任何人的）");
     } else if (!error && data?.error === "not_found") {
       setMessages((prev) => prev.filter((m) => m.id !== msg.id));
       setNotice("这条消息已经不存在了");
+    } else if (!error && data?.error === "forbidden") {
+      setNotice("删不了别人的消息（管理员可以删任何人的）");
     } else {
-      setNotice("删除失败，小主机连不上");
+      setNotice(chineseError(data, error, "删除失败，小主机连不上"));
     }
+  };
+
+  const readStatusText = (msg: ChatMessageRow): string | null => {
+    if (!readReceipts) return null; // 旧后端没回执时不瞎标未读
+    if (target.peerDeviceId !== null) {
+      const peer = readReceipts.find((r) => r.device_id === target.peerDeviceId);
+      return peer && peer.last_read_id >= msg.id ? "已读" : "未读";
+    }
+    const count = readReceipts.filter(
+      (r) => r.device_id !== myDeviceId && r.last_read_id >= msg.id,
+    ).length;
+    return count > 0 ? `${count}人已读` : "未读";
   };
 
   return (
     <div className="flex h-full flex-col">
       <ConversationHeader name={target.name} onBack={onBack} />
+      <input
+        ref={imageInputRef}
+        type="file"
+        accept="image/*"
+        className="hidden"
+        onChange={(e) => {
+          const picked = e.target.files?.[0];
+          e.target.value = "";
+          pickImage(picked);
+        }}
+      />
       <div className="flex-1 space-y-3 overflow-y-auto p-4">
         {hasMore && (
           <div className="flex justify-center">
@@ -374,12 +534,14 @@ function LiveConversationScreen({
         )}
         {loaded && messages.length === 0 && (
           <p className="text-[14px] text-m3-on-surface-variant">
-            还没有消息，发第一条吧。点击气泡可以删除。
+            还没有消息，发第一条吧。可以发文字、图片（点输入框旁的图片按钮）和语音（切到语音按住说话）。
           </p>
         )}
         {messages.map((msg) => {
           const mine =
             myDeviceId !== 0 ? msg.device_id === myDeviceId : myName !== "" && msg.sender === myName;
+          const kind = msg.kind ?? "text";
+          const readText = mine ? readStatusText(msg) : null;
           return (
             <div
               key={msg.id}
@@ -388,22 +550,82 @@ function LiveConversationScreen({
               <span className="text-[12px] text-m3-on-surface-variant">
                 {`${msg.sender} ${chatTime(msg.created_at)}`.trim()}
               </span>
-              <button
-                type="button"
-                onClick={() => setPendingDelete(msg)}
-                className={`mt-0.5 max-w-[82%] break-words rounded-[10px] px-3 py-2 text-left text-[16px] ${
-                  mine
-                    ? "bg-m3-primary-container text-m3-on-primary-container"
-                    : "bg-m3-surface-variant text-m3-on-surface"
-                }`}
-              >
-                {msg.text}
-              </button>
+              {kind === "image" && msg.file_id ? (
+                <ChatImageBubble
+                  fileId={msg.file_id}
+                  fileName={msg.file_name ?? "图片"}
+                  onPreview={(url) =>
+                    setPreviewImage({ url, name: msg.file_name ?? "图片" })
+                  }
+                />
+              ) : kind === "voice" ? (
+                <button
+                  type="button"
+                  onClick={() => void toggleVoice(msg)}
+                  aria-label={playingId === msg.id ? "暂停语音" : "播放语音"}
+                  className={`mt-0.5 flex min-w-28 items-center gap-2 rounded-[10px] px-3 py-2 text-left text-[15px] ${
+                    mine
+                      ? "bg-m3-primary-container text-m3-on-primary-container"
+                      : "bg-m3-surface-variant text-m3-on-surface"
+                  }`}
+                >
+                  {playingId === msg.id ? (
+                    <Pause className="h-4 w-4 shrink-0" />
+                  ) : (
+                    <Play className="h-4 w-4 shrink-0" />
+                  )}
+                  <span>
+                    {loadingVoiceId === msg.id
+                      ? "语音加载中…"
+                      : playingId === msg.id
+                        ? "正在播放…"
+                        : `语音 ${msg.duration_sec ?? ""}${msg.duration_sec ? "″" : ""}`}
+                  </span>
+                </button>
+              ) : (
+                <button
+                  type="button"
+                  onClick={() => setPendingDelete(msg)}
+                  className={`mt-0.5 max-w-[82%] break-words rounded-[10px] px-3 py-2 text-left text-[16px] ${
+                    mine
+                      ? "bg-m3-primary-container text-m3-on-primary-container"
+                      : "bg-m3-surface-variant text-m3-on-surface"
+                  }`}
+                >
+                  {msg.text || "[消息]"}
+                </button>
+              )}
+              <span className="mt-0.5 flex items-center gap-2 text-[11px] text-m3-on-surface-variant">
+                {readText && <span>{readText}</span>}
+                {kind !== "text" && (
+                  <button
+                    type="button"
+                    onClick={() => setPendingDelete(msg)}
+                    className="text-m3-on-surface-variant underline-offset-2 hover:underline"
+                  >
+                    删除
+                  </button>
+                )}
+              </span>
             </div>
           );
         })}
         <div ref={bottomRef} />
       </div>
+
+      {previewImage && (
+        <div
+          className="fixed inset-0 z-50 flex flex-col items-center justify-center bg-m3-on-surface/80 p-4"
+          onClick={() => setPreviewImage(null)}
+        >
+          <img
+            src={previewImage.url}
+            alt={previewImage.name}
+            className="max-h-[85%] max-w-full rounded-xl object-contain"
+          />
+          <p className="mt-3 text-[13px] text-m3-surface">点任意处关闭</p>
+        </div>
+      )}
 
       {pendingDelete && (
         <div className="flex items-center gap-2 border-t border-m3-outline-variant/40 bg-m3-surface-container-low px-4 py-2">
@@ -431,9 +653,81 @@ function LiveConversationScreen({
 
       <WeChatInputBar
         onSendText={sendText}
-        onSendVoice={(msg) => setNotice(msg ?? "语音功能待接通，先用文字")}
+        onSendVoice={sendVoice}
+        onVoiceError={(msg) => setNotice(msg)}
+        onPickImage={() => {
+          if (sendingMedia) {
+            setNotice("上一条还在发送中，请稍等");
+            return;
+          }
+          imageInputRef.current?.click();
+        }}
       />
     </div>
+  );
+}
+
+function ChatImageBubble({
+  fileId,
+  fileName,
+  onPreview,
+}: {
+  fileId: number;
+  fileName: string;
+  onPreview: (url: string) => void;
+}) {
+  const [url, setUrl] = useState<string | null>(null);
+  const [failed, setFailed] = useState(false);
+  const [retryNonce, setRetryNonce] = useState(0);
+
+  useEffect(() => {
+    let active = true;
+    let objectUrl: string | null = null;
+    setFailed(false);
+    fromPrefs()
+      .downloadChatAttachment(fileId)
+      .then(({ blob }) => {
+        if (!active) return;
+        if (!blob) {
+          setFailed(true);
+          return;
+        }
+        objectUrl = URL.createObjectURL(blob);
+        setUrl(objectUrl);
+      });
+    return () => {
+      active = false;
+      if (objectUrl) URL.revokeObjectURL(objectUrl);
+    };
+  }, [fileId, retryNonce]);
+
+  if (failed) {
+    return (
+      <button
+        type="button"
+        onClick={() => setRetryNonce((n) => n + 1)}
+        className="mt-0.5 rounded-[10px] bg-m3-surface-variant px-3 py-2 text-[14px] text-m3-on-surface-variant"
+      >
+        图片加载失败，点这里重试
+      </button>
+    );
+  }
+  if (!url) {
+    return (
+      <div className="mt-0.5 rounded-[10px] bg-m3-surface-variant px-3 py-6 text-[14px] text-m3-on-surface-variant">
+        图片加载中…
+      </div>
+    );
+  }
+  return (
+    <button
+      type="button"
+      onClick={() => onPreview(url)}
+      aria-label="放大查看图片"
+      className="mt-0.5 block max-w-[70%] overflow-hidden rounded-[10px]"
+    >
+      <img src={url} alt={fileName} className="max-h-64 w-full object-cover" />
+    </button>
   );
 }
 
@@ -474,7 +768,10 @@ function DemoConversationScreen({
           setNotice("演示模式，消息没有真的发出去");
           return true;
         }}
-        onSendVoice={(msg) => setNotice(msg ?? "语音功能待接通，先用文字")}
+        voiceEnabled={false}
+        voiceDisabledHint="演示模式不能发语音，绑定小主机后就能按住说话发语音"
+        onVoiceError={(msg) => setNotice(msg)}
+        onPickImage={() => setNotice("演示模式不能发图片，绑定小主机后就能发送")}
       />
     </div>
   );

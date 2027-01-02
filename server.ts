@@ -46,6 +46,18 @@ import type { FileCategory, NasSnapshot } from "./backend/nas.ts";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const PORT = Number.parseInt(process.env.PORT || "3000", 10) || 3000;
+const STARTED_AT_MS = Date.now();
+/** 当前版本读 package.json（health / 检查更新用），读不到时兜底 0.0.0。 */
+const APP_VERSION = ((): string => {
+  try {
+    const pkg = JSON.parse(
+      fs.readFileSync(path.join(__dirname, "package.json"), "utf8"),
+    ) as { version?: unknown };
+    return typeof pkg.version === "string" && pkg.version ? pkg.version : "0.0.0";
+  } catch {
+    return "0.0.0";
+  }
+})();
 const MAX_BODY_BYTES = 1024 * 1024;
 // 可选离线语音：装 sherpa-onnx-node 并把 ASR_MODEL_DIR 指向模型目录才启用，
 // 未启用时 /api/asr 明确返回 503，不假装识别（见 backend/asr.ts）。
@@ -229,13 +241,61 @@ function validateTriggerAt(value: unknown): string {
 
 function validateRepeat(value: unknown): string | null {
   if (value === undefined || value === null || value === "") return null;
-  if (
-    typeof value !== "string" ||
-    !/^(daily|weekly|monthly(:([1-9]|[12]\d|3[01]))?)$/.test(value)
-  ) {
+  if (typeof value !== "string") throw new BadRequest("invalid_repeat");
+  if (/^(daily|weekly|monthly(:([1-9]|[12]\d|3[01]))?)$/.test(value)) return value;
+  const yearly = /^yearly:(\d{2})-(\d{2})$/.exec(value);
+  if (yearly) {
+    const month = Number.parseInt(yearly[1], 10);
+    const day = Number.parseInt(yearly[2], 10);
+    const maxDay = [31, 29, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31][month - 1];
+    if (month >= 1 && month <= 12 && day >= 1 && day <= maxDay) return value;
     throw new BadRequest("invalid_repeat");
   }
+  const lunar = /^lunar:(\d{2})-(\d{2})$/.exec(value);
+  if (lunar) {
+    const month = Number.parseInt(lunar[1], 10);
+    const day = Number.parseInt(lunar[2], 10);
+    if (month >= 1 && month <= 12 && day >= 1 && day <= 30) return value;
+    throw new BadRequest("invalid_repeat");
+  }
+  throw new BadRequest("invalid_repeat");
+}
+
+/** 提前提醒分钟数：整数 0–10080（0 = 不提前），缺省 0。 */
+function validateAdvanceMinutes(value: unknown): number {
+  if (value === undefined || value === null) return 0;
+  if (
+    typeof value !== "number" || !Number.isInteger(value) ||
+    value < 0 || value > 10080
+  ) {
+    throw new BadRequest("invalid_advance_minutes");
+  }
   return value;
+}
+
+/**
+ * 重复截止：接受 YYYY-MM-DD 日期串（按当天 23:59:59 处理，网页表单传法）
+ * 与完整本地 ISO，统一规范化为本地 ISO 存储；null/空 = 不截止。
+ */
+function validateRepeatUntil(value: unknown): string | null {
+  if (value === undefined || value === null || value === "") return null;
+  if (typeof value !== "string") throw new BadRequest("invalid_repeat_until");
+  const dateOnly = /^(\d{4})-(\d{2})-(\d{2})$/.exec(value.trim());
+  if (dateOnly) {
+    const y = Number.parseInt(dateOnly[1], 10);
+    const mo = Number.parseInt(dateOnly[2], 10);
+    const da = Number.parseInt(dateOnly[3], 10);
+    const d = new Date(y, mo - 1, da);
+    if (d.getFullYear() !== y || d.getMonth() + 1 !== mo || d.getDate() !== da) {
+      throw new BadRequest("invalid_repeat_until");
+    }
+    return `${dateOnly[1]}-${dateOnly[2]}-${dateOnly[3]}T23:59:59`;
+  }
+  try {
+    return validateTriggerAt(value);
+  } catch {
+    throw new BadRequest("invalid_repeat_until");
+  }
 }
 
 function validateMemGb(value: unknown): number {
@@ -382,8 +442,45 @@ function asBodyObj(req: Request): Record<string, unknown> {
   return {};
 }
 
+/**
+ * 落盘失败回滚：写请求执行前抓一份全量快照（深拷贝），persist_failed 时
+ * 把各 store 与 savedConfig 回滚到请求前再返回 500，避免内存与磁盘不一致
+ * （接口报失败、内存却已改，下一次保存还会把失败的变更写进磁盘）。
+ * 流式上传/下载与 ASR 不走回滚：上传实体文件已写盘、ASR 不改状态。
+ */
+function isRollbackExempt(req: Request): boolean {
+  if (req.method === "GET" || req.method === "HEAD" || req.method === "OPTIONS") {
+    return true;
+  }
+  if (req.path === "/api/asr") return true;
+  if (/^\/api\/(files|album|media)\/upload$/.test(req.path)) return true;
+  if (req.path === "/api/chat/attachments") return true;
+  if (/\/download$/.test(req.path) || /^\/api\/downloads\/\d+\/file$/.test(req.path)) {
+    return true;
+  }
+  return false;
+}
+
+function rollbackToSnapshot(snapshot: PersistedState): void {
+  batchSaving = true;
+  try {
+    authStore.replaceFromSnapshot(snapshot.auth as AuthSnapshot | undefined);
+    reminderStore.replaceFromSnapshot(snapshot.reminders as ReminderSnapshot | undefined);
+    chatStore.replaceFromSnapshot(snapshot.chat as ChatSnapshot | undefined);
+    auditStore.replaceFromSnapshot(snapshot.audit as AuditSnapshot | undefined);
+    nasStore.rollbackToSnapshot(snapshot.nas as NasSnapshot | undefined);
+    savedConfig = snapshot.config;
+  } finally {
+    batchSaving = false;
+  }
+  lastSaveError = null;
+}
+
 function wrap(fn: (req: Request, res: Response) => void | Promise<void>) {
   return (req: Request, res: Response) => {
+    const snapshot = isRollbackExempt(req)
+      ? null
+      : structuredClone(currentStateSnapshot());
     const onError = (err: unknown) => {
       if (res.headersSent) {
         console.error(`[error] ${req.method} ${req.path}（响应已发送）:`, err);
@@ -398,6 +495,13 @@ function wrap(fn: (req: Request, res: Response) => void | Promise<void>) {
         return;
       }
       if (lastSaveError !== null && err === lastSaveError) {
+        if (snapshot) {
+          try {
+            rollbackToSnapshot(snapshot);
+          } catch (rollbackErr) {
+            console.error("[persist] 落盘失败后回滚也失败:", rollbackErr);
+          }
+        }
         res.status(500).json({
           ok: false,
           error: "persist_failed",
@@ -567,8 +671,80 @@ app.use((req, res, next) => {
 
 // 健康检查（免令牌，不含任何家庭数据）：部署脚本/家人排查连通性用
 app.get("/api/health", (_req, res) => {
-  res.json({ ok: true, service: "family-butler", port: PORT });
+  res.json({
+    ok: true,
+    service: "family-butler",
+    version: APP_VERSION,
+    uptime_sec: Math.floor((Date.now() - STARTED_AT_MS) / 1000),
+    port: PORT,
+  });
 });
+
+/** 版本号比较：按数字段逐段比（忽略 v 前缀与预发布后缀）。 */
+function compareVersions(a: string, b: string): number {
+  const parts = (v: string) =>
+    v.replace(/^v/i, "").split("-")[0].split(".")
+      .map((x) => Number.parseInt(x, 10) || 0);
+  const pa = parts(a);
+  const pb = parts(b);
+  for (let i = 0; i < Math.max(pa.length, pb.length); i++) {
+    const diff = (pa[i] || 0) - (pb[i] || 0);
+    if (diff !== 0) return diff;
+  }
+  return 0;
+}
+
+// 检查更新（仅管理员）：只有管理员点「检查更新」时才联网查 GitHub 最新 Release，
+// 平时后端不主动外连；5 秒超时，失败不报错（返回 update_available=false + 说明）。
+app.get(
+  "/api/admin/update-check",
+  wrap(async (req, res) => {
+    const device = requireAuth(req, res);
+    if (!device || !requireAdmin(device, res)) return;
+    const checkedAt = new Date().toISOString();
+    let latestVersion: string | null = null;
+    let message = "";
+    try {
+      const resp = await fetch(
+        "https://api.github.com/repos/wen775866/jtlt/releases/latest",
+        {
+          headers: {
+            accept: "application/vnd.github+json",
+            "user-agent": `family-butler/${APP_VERSION}`,
+          },
+          signal: AbortSignal.timeout(5000),
+        },
+      );
+      if (!resp.ok) {
+        message = `检查更新失败：GitHub 返回 HTTP ${resp.status}，请稍后再试`;
+      } else {
+        const data = (await resp.json()) as { tag_name?: unknown };
+        if (typeof data.tag_name === "string" && data.tag_name.trim()) {
+          latestVersion = data.tag_name.trim().replace(/^v/i, "");
+        } else {
+          message = "检查更新失败：没有读到最新版本号";
+        }
+      }
+    } catch {
+      message = "检查更新失败：连不上 GitHub（网络问题），请稍后再试";
+    }
+    const updateAvailable =
+      latestVersion !== null && compareVersions(latestVersion, APP_VERSION) > 0;
+    if (!message) {
+      message = updateAvailable
+        ? `有新版本 v${latestVersion}，可在小主机/闲置手机上运行更新脚本升级`
+        : "已是最新版本";
+    }
+    res.json({
+      ok: true,
+      current_version: APP_VERSION,
+      latest_version: latestVersion,
+      update_available: updateAvailable,
+      checked_at: checkedAt,
+      message,
+    });
+  }),
+);
 
 /** 昵称唯一且不能占用保留词，防止冒充家人或让提醒目标解析失效。 */
 function nicknameProblem(user: string, exceptId?: number): string | null {
@@ -590,7 +766,10 @@ app.post(
       res.status(409).json({ ok: false, error: "nickname_taken", message: nickProblem });
       return;
     }
-    const [token, result] = authStore.pair(code, deviceName, user);
+    // 配对失败锁定按来源 IP 计数，一个 IP 输错多次不连累其他家人
+    const sourceIp = (req.ip || req.socket.remoteAddress || "")
+      .replace(/^::ffff:/, "");
+    const [token, result] = authStore.pair(code, deviceName, user, sourceIp);
     if (token === null || typeof result === "string") {
       if (result === "pairing_locked") {
         res.status(429).json({
@@ -646,6 +825,27 @@ app.get(
     const device = requireAuth(req, res);
     if (!device) return;
     res.json({ ok: true, me: { id: device.id, user: device.user, role: device.role } });
+  }),
+);
+
+// 轮换本设备令牌：旧令牌立即失效。令牌不设强制过期，怀疑泄露时主动轮换。
+app.post(
+  "/api/token/rotate",
+  wrap((req, res) => {
+    const device = requireAuth(req, res);
+    if (!device) return;
+    if (!allowRate("token_rotate", device.id, 10, 3600_000)) {
+      rateLimited(res);
+      return;
+    }
+    const token = authStore.rotateToken(device.id);
+    if (!token) {
+      res.status(404).json({ ok: false, error: "device_not_found" });
+      return;
+    }
+    // 审计只记动作，绝不记录令牌本身
+    auditStore.log("rotate_token", device.id, device.user, "轮换本设备令牌（旧令牌已失效）");
+    res.json({ ok: true, token });
   }),
 );
 
@@ -782,7 +982,15 @@ app.get(
   }),
 );
 
-// 会话列表：家庭群 + 已绑定家人的私聊摘要
+/** 会话列表摘要文案：图片/语音用占位符，正文不进摘要。 */
+function chatPreview(m: { sender: string; text: string; kind: string } | null): string | null {
+  if (!m) return null;
+  if (m.kind === "image") return `${m.sender}：[图片]`;
+  if (m.kind === "voice") return `${m.sender}：[语音]`;
+  return `${m.sender}：${m.text}`;
+}
+
+// 会话列表：家庭群 + 已绑定家人的私聊摘要（含未读数与对方已读位置）
 app.get(
   "/api/chat/conversations",
   wrap((req, res) => {
@@ -797,14 +1005,18 @@ app.get(
       last_id: number;
       last_message: string;
       last_time: string;
+      unread_count: number;
+      peer_read_up_to: number | null;
     }> = [
       {
         key: "group",
         peer_device_id: null,
         name: "家庭群",
         last_id: groupLast?.id ?? 0,
-        last_message: groupLast ? `${groupLast.sender}：${groupLast.text}` : "暂无消息，点开聊聊",
+        last_message: chatPreview(groupLast) ?? "暂无消息，点开聊聊",
         last_time: groupLast?.created_at ?? "",
+        unread_count: chatStore.unreadCount(device.id, "group"),
+        peer_read_up_to: null,
       },
     ];
     for (const m of authStore.listFamily()) {
@@ -817,8 +1029,10 @@ app.get(
         name: m.user,
         role: m.role,
         last_id: last?.id ?? 0,
-        last_message: last ? `${last.sender}：${last.text}` : "发条私聊消息",
+        last_message: chatPreview(last) ?? "发条私聊消息",
         last_time: last?.created_at ?? "",
+        unread_count: chatStore.unreadCount(device.id, ch),
+        peer_read_up_to: chatStore.lastReadId(m.id, ch),
       });
     }
     res.json({ ok: true, conversations: list });
@@ -867,9 +1081,18 @@ app.get(
       limit = parsed;
     }
     const { messages, hasMore, deletedIds } = chatStore.list(sinceId, limit, channel, beforeId);
-    res.json({ ok: true, messages, has_more: hasMore, deleted_ids: deletedIds });
+    res.json({
+      ok: true,
+      messages,
+      has_more: hasMore,
+      deleted_ids: deletedIds,
+      read_receipts: chatStore.readReceipts(channel),
+    });
   }),
 );
+
+const CHAT_IMAGE_EXTS = new Set([".jpg", ".jpeg", ".png", ".gif", ".webp"]);
+const CHAT_AUDIO_EXTS = new Set([".wav", ".mp3", ".m4a", ".ogg"]);
 
 app.post(
   "/api/chat/messages",
@@ -877,7 +1100,55 @@ app.post(
     const device = requireAuth(req, res);
     if (!device) return;
     const data = asBodyObj(req);
-    const text = requireStr(data, "text", 2000, true)!;
+    const kind = data.kind === undefined || data.kind === null ? "text" : data.kind;
+    if (kind !== "text" && kind !== "image" && kind !== "voice") {
+      throw new BadRequest("invalid_kind");
+    }
+    // 纯文本 text 必填；图片/语音 text 是说明/标签，可空
+    const text = kind === "text"
+      ? requireStr(data, "text", 2000, true)!.trim()
+      : (requireStr(data, "text", 2000) || "").trim();
+    if (kind === "text" && !text) throw new BadRequest("text_required");
+    let fileId: number | null = null;
+    let fileName: string | null = null;
+    let durationSec: number | null = null;
+    if (kind === "image" || kind === "voice") {
+      if (
+        typeof data.file_id !== "number" || !Number.isInteger(data.file_id) ||
+        data.file_id <= 0
+      ) {
+        throw new BadRequest("file_id_required");
+      }
+      const rec = nasStore.getFile(data.file_id);
+      if (!rec || rec.category !== "files") {
+        res.status(404).json({ ok: false, error: "file_not_found" });
+        return;
+      }
+      // 归属校验：只能发自己上传的附件，管理员除外
+      if (device.role !== "admin" && rec.owner_device_id !== device.id) {
+        res.status(403).json({
+          ok: false, error: "forbidden", message: "只能发送自己上传的附件",
+        });
+        return;
+      }
+      const ext = path.extname(rec.name).toLowerCase();
+      const extOk = kind === "image" ? CHAT_IMAGE_EXTS.has(ext) : CHAT_AUDIO_EXTS.has(ext);
+      if (!extOk) {
+        throw new BadRequest(kind === "image" ? "not_an_image" : "not_an_audio");
+      }
+      fileId = rec.id;
+      fileName = rec.name;
+      if (kind === "voice" && data.duration_sec !== undefined && data.duration_sec !== null) {
+        if (
+          typeof data.duration_sec !== "number" ||
+          !Number.isFinite(data.duration_sec) ||
+          data.duration_sec < 0 || data.duration_sec > 3600
+        ) {
+          throw new BadRequest("invalid_duration_sec");
+        }
+        durationSec = data.duration_sec;
+      }
+    }
     let toDeviceId: number | null = null;
     if (data.to_device_id !== undefined && data.to_device_id !== null) {
       if (typeof data.to_device_id !== "number" || !Number.isInteger(data.to_device_id) || data.to_device_id <= 0) {
@@ -895,8 +1166,53 @@ app.post(
       rateLimited(res);
       return;
     }
-    const msg = chatStore.send(device.id, device.user, text.trim(), toDeviceId);
+    const msg = chatStore.send(device.id, device.user, text, toDeviceId, {
+      kind,
+      file_id: fileId,
+      file_name: fileName,
+      duration_sec: durationSec,
+    });
     res.status(201).json({ ok: true, message: msg });
+  }),
+);
+
+// 标记已读：peer_id 为 null 是家庭群，数字是私聊对方；只前进不后退、落盘
+app.post(
+  "/api/chat/read",
+  wrap((req, res) => {
+    const device = requireAuth(req, res);
+    if (!device) return;
+    const data = asBodyObj(req);
+    if (
+      typeof data.last_read_id !== "number" ||
+      !Number.isInteger(data.last_read_id) || data.last_read_id < 0
+    ) {
+      throw new BadRequest("invalid_last_read_id");
+    }
+    let peerId: number | null = null;
+    let channel = "group";
+    if (data.peer_id !== undefined && data.peer_id !== null) {
+      if (
+        typeof data.peer_id !== "number" || !Number.isInteger(data.peer_id) ||
+        data.peer_id <= 0 || data.peer_id === device.id
+      ) {
+        throw new BadRequest("invalid_peer_id");
+      }
+      const peer = authStore.getDevice(data.peer_id);
+      if (!peer || peer.revoked_at !== null) {
+        res.status(404).json({ ok: false, error: "peer_not_found" });
+        return;
+      }
+      peerId = peer.id;
+      channel = dmChannel(device.id, peer.id);
+    }
+    const lastReadId = chatStore.markRead(device.id, channel, data.last_read_id);
+    res.json({
+      ok: true,
+      peer_id: peerId,
+      last_read_id: lastReadId,
+      unread_count: chatStore.unreadCount(device.id, channel),
+    });
   }),
 );
 
@@ -988,6 +1304,13 @@ app.post(
     if (!triggerRaw) throw new BadRequest("trigger_at_required");
     const trigger = validateTriggerAt(triggerRaw);
     const repeat = validateRepeat(data.repeat || parsed?.repeat);
+    // advance_minutes / repeat_until：请求显式传了以请求为准，否则透传解析结果
+    const advanceMinutes = validateAdvanceMinutes(
+      data.advance_minutes !== undefined ? data.advance_minutes : parsed?.advance_minutes,
+    );
+    const repeatUntil = validateRepeatUntil(
+      data.repeat_until !== undefined ? data.repeat_until : parsed?.repeat_until,
+    );
     const confirmed = data.confirmed === true;
     if (!allowRate("reminder_create", device.id, 30, 60_000)) {
       rateLimited(res);
@@ -1002,6 +1325,8 @@ app.post(
       confirmed,
       device.id,
       targetDeviceId,
+      advanceMinutes,
+      repeatUntil,
     );
     res.status(201).json({ ok: true, reminder: rem, need_confirm: !confirmed });
   }),
@@ -1041,6 +1366,8 @@ const handleUpdateReminder = wrap((req, res) => {
     matter?: string;
     trigger_at?: string;
     repeat?: string | null;
+    advance_minutes?: number;
+    repeat_until?: string | null;
   } = {};
   if (data.target !== undefined || data.target_device_id !== undefined) {
     if (data.target !== undefined && data.target_device_id === undefined) {
@@ -1058,6 +1385,12 @@ const handleUpdateReminder = wrap((req, res) => {
   }
   if (data.repeat !== undefined) {
     patch.repeat = validateRepeat(data.repeat);
+  }
+  if (data.advance_minutes !== undefined) {
+    patch.advance_minutes = validateAdvanceMinutes(data.advance_minutes);
+  }
+  if (data.repeat_until !== undefined) {
+    patch.repeat_until = validateRepeatUntil(data.repeat_until);
   }
   const updated = reminderStore.update(rid, patch);
   res.json({ ok: true, reminder: updated });
@@ -1471,7 +1804,41 @@ function publicFile(f: ReturnType<NasStore["listFiles"]>[number]) {
   };
 }
 
-/** 流式上传：原始请求体直写临时文件，超限立即中断并删临时文件。 */
+/**
+ * 流式上传：原始请求体直写临时文件（调用方已校验类型/声明大小），
+ * 超限立即中断。返回已收字节数与是否超限；中断/出错抛错，临时文件由调用方删。
+ * 落盘文件名服务端随机生成（NasStore.registerUploadedFile），防路径穿越。
+ */
+async function streamUploadToTmp(
+  req: Request,
+  tmpPath: string,
+  limit: number,
+): Promise<{ received: number; tooLarge: boolean }> {
+  let received = 0;
+  let tooLarge = false;
+  await new Promise<void>((resolve, reject) => {
+    const out = fs.createWriteStream(tmpPath, { flags: "wx", mode: 0o600 });
+    req.on("data", (chunk: Buffer) => {
+      received += chunk.length;
+      if (received > limit) {
+        tooLarge = true;
+        req.destroy();
+        out.destroy();
+        resolve();
+      }
+    });
+    req.pipe(out);
+    out.on("finish", resolve);
+    out.on("error", reject);
+    req.on("error", (e) => {
+      if (tooLarge) resolve();
+      else reject(e);
+    });
+    req.on("aborted", () => reject(new Error("upload_aborted")));
+  });
+  return { received, tooLarge };
+}
+
 function handleUpload(category: FileCategory) {
   return wrap(async (req, res) => {
     const device = requireAuth(req, res);
@@ -1505,29 +1872,10 @@ function handleUpload(category: FileCategory) {
       return;
     }
     const tmpPath = nasStore.newTmpPath(category);
-    let received = 0;
-    let tooLarge = false;
+    let received: number;
+    let tooLarge: boolean;
     try {
-      await new Promise<void>((resolve, reject) => {
-        const out = fs.createWriteStream(tmpPath, { flags: "wx", mode: 0o600 });
-        req.on("data", (chunk: Buffer) => {
-          received += chunk.length;
-          if (received > limit) {
-            tooLarge = true;
-            req.destroy();
-            out.destroy();
-            resolve();
-          }
-        });
-        req.pipe(out);
-        out.on("finish", resolve);
-        out.on("error", reject);
-        req.on("error", (e) => {
-          if (tooLarge) resolve();
-          else reject(e);
-        });
-        req.on("aborted", () => reject(new Error("upload_aborted")));
-      });
+      ({ received, tooLarge } = await streamUploadToTmp(req, tmpPath, limit));
     } catch {
       try { fs.rmSync(tmpPath, { force: true }); } catch { /* ignore */ }
       if (!res.headersSent) {
@@ -1561,7 +1909,139 @@ function handleUpload(category: FileCategory) {
   });
 }
 
-/** 下载/在线播放：支持 Range（视频拖动进度、断点续传），支持短时单文件票据。 */
+const CHAT_ATTACHMENT_LIMIT = 10 * 1024 * 1024;
+
+// 聊天附件上传：原始流，图片（jpg/png/gif/webp）或音频（wav/mp3/m4a/ogg），≤10MB。
+// 存 NasStore files 类别，但 gating 走 chat 服务（不要求 files 服务启用），
+// 下载走 /api/chat/attachments/:id/download 的消息可见性校验，不走文件共享列表权限。
+app.post(
+  "/api/chat/attachments",
+  wrap(async (req, res) => {
+    const device = requireAuth(req, res);
+    if (!device) return;
+    const rawName = typeof req.query.name === "string" ? req.query.name : "";
+    const displayName = sanitizeDisplayName(rawName);
+    const ext = path.extname(displayName).toLowerCase();
+    if (!CHAT_IMAGE_EXTS.has(ext) && !CHAT_AUDIO_EXTS.has(ext)) {
+      res.status(400).json({
+        ok: false,
+        error: "unsupported_attachment_type",
+        message: "聊天附件只接受图片（jpg/png/gif/webp）或语音（wav/mp3/m4a/ogg）",
+      });
+      req.resume();
+      return;
+    }
+    if (!allowRate("upload_chat_attachment", device.id, 60, 3600_000)) {
+      rateLimited(res);
+      req.resume();
+      return;
+    }
+    const declared = Number(req.headers["content-length"]);
+    if (Number.isFinite(declared) && declared > CHAT_ATTACHMENT_LIMIT) {
+      res.status(413).json({
+        ok: false, error: "file_too_large", message: "附件超过上限 10MB",
+      });
+      req.resume();
+      return;
+    }
+    const tmpPath = nasStore.newTmpPath("files");
+    let received: number;
+    let tooLarge: boolean;
+    try {
+      ({ received, tooLarge } = await streamUploadToTmp(req, tmpPath, CHAT_ATTACHMENT_LIMIT));
+    } catch {
+      try { fs.rmSync(tmpPath, { force: true }); } catch { /* ignore */ }
+      if (!res.headersSent) {
+        res.status(400).json({ ok: false, error: "upload_failed", message: "上传中断，请重试" });
+      }
+      return;
+    }
+    if (tooLarge) {
+      try { fs.rmSync(tmpPath, { force: true }); } catch { /* ignore */ }
+      if (!res.headersSent) {
+        res.status(413).json({
+          ok: false, error: "file_too_large", message: "附件超过上限 10MB",
+        });
+      }
+      return;
+    }
+    if (received === 0) {
+      try { fs.rmSync(tmpPath, { force: true }); } catch { /* ignore */ }
+      res.status(400).json({ ok: false, error: "empty_file", message: "文件是空的" });
+      return;
+    }
+    const rec = nasStore.registerUploadedFile(
+      "files", displayName, tmpPath, received, device.id, device.user,
+    );
+    auditStore.log(
+      "upload_chat_attachment", device.id, device.user, `上传聊天附件：${displayName}`,
+    );
+    res.status(201).json({
+      ok: true,
+      file: { id: rec.id, name: rec.name, size: rec.size, mime: rec.mime },
+    });
+  }),
+);
+
+/**
+ * 文件流式输出：支持 Range（视频拖动进度、断点续传/语音拖动）。
+ * 主动网页文件（html/svg/js 等）强制 attachment + octet-stream，防同源脚本执行。
+ */
+function serveFile(
+  req: Request,
+  res: Response,
+  rec: ReturnType<NasStore["getFile"]> & object,
+  wantInlineRequested: boolean,
+): void {
+  const full = nasStore.resolveFilePath(rec);
+  if (!full) {
+    res.status(404).json({ ok: false, error: "file_not_found", message: "文件不在小主机上了" });
+    return;
+  }
+  const stat = fs.statSync(full);
+  const ext = path.extname(rec.name).toLowerCase();
+  const isActiveWeb = ACTIVE_WEB_EXTS.has(ext);
+  const wantInline = !isActiveWeb && wantInlineRequested;
+  res.setHeader("Content-Type", isActiveWeb ? "application/octet-stream" : rec.mime);
+  res.setHeader(
+    "Content-Disposition",
+    `${wantInline ? "inline" : "attachment"}; filename*=UTF-8''${encodeURIComponent(rec.name)}`,
+  );
+  res.setHeader("Accept-Ranges", "bytes");
+  res.setHeader("X-Content-Type-Options", "nosniff");
+  if (wantInline) {
+    res.setHeader("Content-Security-Policy", "sandbox; default-src 'none'; img-src 'self'; media-src 'self'");
+  }
+  res.setHeader("Referrer-Policy", "no-referrer");
+  const range = req.headers.range;
+  const m = range ? /^bytes=(\d*)-(\d*)$/.exec(range.trim()) : null;
+  if (m && (m[1] !== "" || m[2] !== "")) {
+    let start: number;
+    let end: number;
+    if (m[1] === "") {
+      const suffix = Number.parseInt(m[2], 10);
+      start = Math.max(0, stat.size - suffix);
+      end = stat.size - 1;
+    } else {
+      start = Number.parseInt(m[1], 10);
+      end = m[2] === "" ? stat.size - 1 : Math.min(Number.parseInt(m[2], 10), stat.size - 1);
+    }
+    if (start > end || start >= stat.size) {
+      res.setHeader("Content-Range", `bytes */${stat.size}`);
+      res.status(416).json({ ok: false, error: "range_not_satisfiable" });
+      return;
+    }
+    res.status(206);
+    res.setHeader("Content-Range", `bytes ${start}-${end}/${stat.size}`);
+    res.setHeader("Content-Length", end - start + 1);
+    fs.createReadStream(full, { start, end }).pipe(res);
+    return;
+  }
+  res.setHeader("Content-Length", stat.size);
+  fs.createReadStream(full).pipe(res);
+}
+
+/** 下载/在线播放：支持 Range，支持短时单文件票据。 */
 function handleFileDownload(category: FileCategory) {
   return wrap((req, res) => {
     const id = Number.parseInt(String(req.params.id), 10);
@@ -1576,60 +2056,38 @@ function handleFileDownload(category: FileCategory) {
       res.status(404).json({ ok: false, error: "file_not_found" });
       return;
     }
-    const full = nasStore.resolveFilePath(rec);
-    if (!full) {
-      res.status(404).json({ ok: false, error: "file_not_found", message: "文件不在小主机上了" });
-      return;
-    }
-    const stat = fs.statSync(full);
-    const ext = path.extname(rec.name).toLowerCase();
-    const isActiveWeb = ACTIVE_WEB_EXTS.has(ext);
     const inline =
-      !isActiveWeb &&
       category !== "files" &&
       category !== "downloads";
-    const wantInline =
-      !isActiveWeb &&
-      (inline || (category === "files" && req.query.inline === "1"));
-    res.setHeader("Content-Type", isActiveWeb ? "application/octet-stream" : rec.mime);
-    res.setHeader(
-      "Content-Disposition",
-      `${wantInline ? "inline" : "attachment"}; filename*=UTF-8''${encodeURIComponent(rec.name)}`,
-    );
-    res.setHeader("Accept-Ranges", "bytes");
-    res.setHeader("X-Content-Type-Options", "nosniff");
-    if (wantInline) {
-      res.setHeader("Content-Security-Policy", "sandbox; default-src 'none'; img-src 'self'; media-src 'self'");
-    }
-    res.setHeader("Referrer-Policy", "no-referrer");
-    const range = req.headers.range;
-    const m = range ? /^bytes=(\d*)-(\d*)$/.exec(range.trim()) : null;
-    if (m && (m[1] !== "" || m[2] !== "")) {
-      let start: number;
-      let end: number;
-      if (m[1] === "") {
-        const suffix = Number.parseInt(m[2], 10);
-        start = Math.max(0, stat.size - suffix);
-        end = stat.size - 1;
-      } else {
-        start = Number.parseInt(m[1], 10);
-        end = m[2] === "" ? stat.size - 1 : Math.min(Number.parseInt(m[2], 10), stat.size - 1);
-      }
-      if (start > end || start >= stat.size) {
-        res.setHeader("Content-Range", `bytes */${stat.size}`);
-        res.status(416).json({ ok: false, error: "range_not_satisfiable" });
-        return;
-      }
-      res.status(206);
-      res.setHeader("Content-Range", `bytes ${start}-${end}/${stat.size}`);
-      res.setHeader("Content-Length", end - start + 1);
-      fs.createReadStream(full, { start, end }).pipe(res);
-      return;
-    }
-    res.setHeader("Content-Length", stat.size);
-    fs.createReadStream(full).pipe(res);
+    const wantInline = inline || (category === "files" && req.query.inline === "1");
+    serveFile(req, res, rec, wantInline);
   });
 }
+
+// 聊天附件下载：仅上传者本人，或附件被当前设备可见消息引用时可下载
+// （群聊全员、私聊仅双方，管理员对私聊附件也不可见除非是参与者）。
+// 删消息不删附件实体：消息删了引用消失，他人随即不可下载，上传者本人仍可。
+app.get(
+  "/api/chat/attachments/:id/download",
+  wrap((req, res) => {
+    const device = requireAuth(req, res);
+    if (!device) return;
+    const id = Number.parseInt(String(req.params.id), 10);
+    const rec = Number.isInteger(id) ? nasStore.getFile(id) : null;
+    if (!rec || rec.category !== "files") {
+      res.status(404).json({ ok: false, error: "file_not_found" });
+      return;
+    }
+    const isUploader = rec.owner_device_id === device.id;
+    if (!isUploader && !chatStore.attachmentVisibleTo(rec.id, device.id)) {
+      res.status(403).json({
+        ok: false, error: "forbidden", message: "这个附件不是发给你的",
+      });
+      return;
+    }
+    serveFile(req, res, rec, true);
+  }),
+);
 
 function handleFileDelete(category: FileCategory) {
   return wrap((req, res) => {

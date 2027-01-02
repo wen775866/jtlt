@@ -1,4 +1,5 @@
 /** 提醒、按设备投递队列、家庭群聊/私聊与审计日志存储；状态可快照落盘（见 persist.ts）。 */
+import { lunarTriggerAfterYear, solarToLunar } from "./lunar.ts";
 
 export interface ReminderRecord {
   id: number;
@@ -11,17 +12,36 @@ export interface ReminderRecord {
   matter: string;
   trigger_at: string;
   repeat: string | null;
+  /** 提前提醒分钟数（0–10080，默认 0）：trigger-advance 到达即可投递/ack。 */
+  advance_minutes: number;
+  /** 重复截止时间（本地 ISO）；推进后的下一次晚于它则提醒结束（done）。 */
+  repeat_until: string | null;
   status: string;
   created_at: string;
 }
+
+export type ChatMessageKind = "text" | "image" | "voice";
 
 export interface ChatMessageRecord {
   id: number;
   device_id: number;
   to_device_id?: number | null; // null/undefined = 家庭群；number = 私聊对方设备 ID
   sender: string;
+  /** 说明/标签：纯文本消息是正文，图片/语音可为空。 */
   text: string;
+  kind: ChatMessageKind;
+  /** 附件文件 ID（NasStore files 类别）；纯文本为 null。 */
+  file_id: number | null;
+  file_name: string | null;
+  /** 语音时长（秒）；非语音为 null。 */
+  duration_sec: number | null;
   created_at: string;
+}
+
+export interface ChatReadEntry {
+  device_id: number;
+  channel: string; // "group" 或 "dm:<a>:<b>"
+  last_read_id: number;
 }
 
 export interface DeletedChatEntry {
@@ -123,7 +143,14 @@ export class ReminderStore {
     this.deliveries.clear();
     if (snapshot) {
       this.nextId = snapshot.nextId || 1;
-      for (const r of snapshot.items || []) this.items.set(r.id, r);
+      for (const r of snapshot.items || []) {
+        // 旧数据补新字段默认值，保证接口响应字段齐全
+        this.items.set(r.id, {
+          ...r,
+          advance_minutes: typeof r.advance_minutes === "number" ? r.advance_minutes : 0,
+          repeat_until: r.repeat_until ?? null,
+        });
+      }
       this.deliveries = new Map(snapshot.deliveries || []);
       this.pruneDeliveries();
     }
@@ -189,6 +216,8 @@ export class ReminderStore {
     confirmed = false,
     creatorDeviceId?: number,
     targetDeviceId?: number | null,
+    advanceMinutes = 0,
+    repeatUntil: string | null = null,
   ): ReminderRecord {
     const id = this.nextId++;
     const rec: ReminderRecord = {
@@ -200,6 +229,8 @@ export class ReminderStore {
       matter,
       trigger_at: triggerAt,
       repeat,
+      advance_minutes: advanceMinutes,
+      repeat_until: repeatUntil,
       status: confirmed ? "confirmed" : "pending",
       created_at: nowLocalIso(),
     };
@@ -216,6 +247,8 @@ export class ReminderStore {
       matter?: string;
       trigger_at?: string;
       repeat?: string | null;
+      advance_minutes?: number;
+      repeat_until?: string | null;
     },
   ): ReminderRecord | null {
     const r = this.items.get(rid);
@@ -229,6 +262,8 @@ export class ReminderStore {
       if (r.status === "triggered") r.status = "confirmed";
     }
     if (patch.repeat !== undefined) r.repeat = patch.repeat;
+    if (patch.advance_minutes !== undefined) r.advance_minutes = patch.advance_minutes;
+    if (patch.repeat_until !== undefined) r.repeat_until = patch.repeat_until;
     this.changed();
     return { ...r };
   }
@@ -315,26 +350,68 @@ export class ReminderStore {
         ? Number.parseInt(r.repeat.split(":")[1], 10)
         : t.getDate()
       : null;
+    const yearly = /^yearly:(\d{2})-(\d{2})$/.exec(r.repeat);
+    const lunar = /^lunar:(\d{2})-(\d{2})$/.exec(r.repeat);
+    let next: Date | null = null;
     let guard = 0;
-    do {
-      if (r.repeat === "daily") {
-        t.setDate(t.getDate() + 1);
-      } else if (r.repeat === "weekly") {
-        t.setDate(t.getDate() + 7);
-      } else if (monthlyDay !== null) {
-        let y = t.getFullYear();
-        let m0 = t.getMonth() + 1;
-        if (m0 > 11) {
-          m0 = 0;
-          y += 1;
+    if (yearly) {
+      const month = Number.parseInt(yearly[1], 10);
+      const day = Number.parseInt(yearly[2], 10);
+      let y = t.getFullYear();
+      do {
+        y += 1;
+        // 2 月 29 日在平年取 2 月 28 日（与农历小月缺日取最后一天同理）
+        next = new Date(y, month - 1, Math.min(day, daysInMonth(y, month - 1)),
+          t.getHours(), t.getMinutes(), t.getSeconds());
+        guard++;
+      } while (next <= now && guard < 500);
+    } else if (lunar) {
+      const month = Number.parseInt(lunar[1], 10);
+      const day = Number.parseInt(lunar[2], 10);
+      // 以当前触发日所在的农历年为基准逐年推进（闰月不区分、小月缺日取最后一天）
+      let lunarYear = solarToLunar(t)?.year ?? t.getFullYear();
+      do {
+        next = lunarTriggerAfterYear(lunarYear, month, day, t);
+        if (!next) break;
+        lunarYear = solarToLunar(next)?.year ?? lunarYear + 1;
+        guard++;
+      } while (next <= now && guard < 500);
+    } else {
+      const cur = new Date(t.getTime());
+      do {
+        if (r.repeat === "daily") {
+          cur.setDate(cur.getDate() + 1);
+        } else if (r.repeat === "weekly") {
+          cur.setDate(cur.getDate() + 7);
+        } else if (monthlyDay !== null) {
+          let y = cur.getFullYear();
+          let m0 = cur.getMonth() + 1;
+          if (m0 > 11) {
+            m0 = 0;
+            y += 1;
+          }
+          cur.setFullYear(y, m0, Math.min(monthlyDay, daysInMonth(y, m0)));
+        } else {
+          break;
         }
-        t.setFullYear(y, m0, Math.min(monthlyDay, daysInMonth(y, m0)));
-      } else {
-        break;
-      }
-      guard++;
-    } while (t <= now && guard < 20000);
-    r.trigger_at = nowLocalIso(t);
+        guard++;
+      } while (cur <= now && guard < 20000);
+      next = cur;
+    }
+    if (!next || next.getTime() === t.getTime()) {
+      // 未知 repeat 形式或农历超出支持年份：按一次性完成处理，不再无限排期
+      r.status = "done";
+      this.changed();
+      return { ...r };
+    }
+    const nextIso = nowLocalIso(next);
+    if (r.repeat_until && nextIso > r.repeat_until) {
+      // 下一次已超过截止时间：本期完成即结束，trigger_at 保留本期时间进历史
+      r.status = "done";
+      this.changed();
+      return { ...r };
+    }
+    r.trigger_at = nextIso;
     r.status = "confirmed";
     this.changed();
     return { ...r };
@@ -346,7 +423,12 @@ export class ReminderStore {
     let dirty = false;
     for (const r of this.items.values()) {
       if (r.status !== "confirmed" && r.status !== "triggered") continue;
-      if (r.trigger_at > nowIso) continue;
+      // 提前提醒：trigger-advance 到达即可投递（advance 为 0 时即 trigger 本身）
+      const advanceMs = (r.advance_minutes || 0) * 60_000;
+      const effectiveDue = advanceMs > 0
+        ? nowLocalIso(new Date(new Date(r.trigger_at).getTime() - advanceMs))
+        : r.trigger_at;
+      if (effectiveDue > nowIso) continue;
       // 按目标设备投递（避免给爸爸的提醒弹到妈妈手机）：有 target_device_id
       // 只认 ID；旧数据无 ID 时回退昵称匹配（需传入 user 才能判断）。
       if (r.target_device_id !== undefined || user !== undefined) {
@@ -375,7 +457,12 @@ export class ReminderStore {
     // 只能确认「已到期且正是这一期」的投递：提前 ack 会永久抑制提醒，
     // 乱填 trigger_at 还能刷投递记录，一律拒绝。
     if (r.status !== "confirmed" && r.status !== "triggered") return "not_due";
-    if (r.trigger_at > nowLocalIso()) return "not_due";
+    // 提前窗口内（trigger-advance 已到达）可 ack，更早拒绝，避免永久抑制投递
+    const advanceMs = (r.advance_minutes || 0) * 60_000;
+    const effectiveDue = advanceMs > 0
+      ? nowLocalIso(new Date(new Date(r.trigger_at).getTime() - advanceMs))
+      : r.trigger_at;
+    if (effectiveDue > nowLocalIso()) return "not_due";
     if (triggerAt && triggerAt !== r.trigger_at) return "not_due";
     const key = `${rid}:${deviceId}:${r.trigger_at}`;
     if (!this.deliveries.has(key)) {
@@ -391,6 +478,7 @@ export interface ChatSnapshot {
   nextId: number;
   messages: ChatMessageRecord[];
   deleted?: DeletedChatEntry[];
+  reads?: ChatReadEntry[];
 }
 
 export class ChatStore {
@@ -398,6 +486,7 @@ export class ChatStore {
   private nextId = 1;
   private messages: ChatMessageRecord[] = [];
   private deleted: DeletedChatEntry[] = [];
+  private reads: ChatReadEntry[] = [];
 
   constructor(
     snapshot?: ChatSnapshot | null,
@@ -411,10 +500,19 @@ export class ChatStore {
     this.nextId = 1;
     this.messages = [];
     this.deleted = [];
+    this.reads = [];
     if (snapshot) {
       this.nextId = snapshot.nextId || 1;
-      this.messages = snapshot.messages || [];
+      // 旧数据补附件字段默认值，保证接口响应字段齐全
+      this.messages = (snapshot.messages || []).map((m) => ({
+        ...m,
+        kind: m.kind === "image" || m.kind === "voice" ? m.kind : "text",
+        file_id: typeof m.file_id === "number" ? m.file_id : null,
+        file_name: typeof m.file_name === "string" ? m.file_name : null,
+        duration_sec: typeof m.duration_sec === "number" ? m.duration_sec : null,
+      }));
       this.deleted = (snapshot.deleted || []).slice(-MAX_DELETED_IDS);
+      this.reads = (snapshot.reads || []).map((r) => ({ ...r }));
       // 旧数据可能超过保留上限，加载时按会话裁剪到最近若干条
       const channels = new Set(this.messages.map((m) => messageChannel(m)));
       for (const ch of channels) this.trimChannel(ch);
@@ -444,7 +542,12 @@ export class ChatStore {
   }
 
   snapshot(): ChatSnapshot {
-    return { nextId: this.nextId, messages: this.messages, deleted: this.deleted };
+    return {
+      nextId: this.nextId,
+      messages: this.messages,
+      deleted: this.deleted,
+      reads: this.reads,
+    };
   }
 
   private changed(): void { this.onChange?.(); }
@@ -454,6 +557,12 @@ export class ChatStore {
     sender: string,
     text: string,
     toDeviceId: number | null = null,
+    attachment?: {
+      kind: ChatMessageKind;
+      file_id: number | null;
+      file_name: string | null;
+      duration_sec: number | null;
+    },
   ): ChatMessageRecord {
     const msg: ChatMessageRecord = {
       id: this.nextId++,
@@ -461,6 +570,10 @@ export class ChatStore {
       to_device_id: toDeviceId,
       sender,
       text,
+      kind: attachment?.kind ?? "text",
+      file_id: attachment?.file_id ?? null,
+      file_name: attachment?.file_name ?? null,
+      duration_sec: attachment?.duration_sec ?? null,
       created_at: nowLocalIso(),
     };
     this.messages.push(msg);
@@ -518,6 +631,74 @@ export class ChatStore {
       if (messageChannel(m) === channel) return { ...m };
     }
     return null;
+  }
+
+  /** 某设备在某会话的已读位置（无记录为 0）。 */
+  lastReadId(deviceId: number, channel: string): number {
+    const entry = this.reads.find(
+      (r) => r.device_id === deviceId && r.channel === channel,
+    );
+    return entry ? entry.last_read_id : 0;
+  }
+
+  /**
+   * 标记已读：只前进不后退，并封顶到该会话现有最大消息 ID
+   * （客户端乱填大数不会把未来消息也标成已读）。返回落盘后的已读位置。
+   */
+  markRead(deviceId: number, channel: string, lastReadId: number): number {
+    let maxId = 0;
+    for (const m of this.messages) {
+      if (messageChannel(m) === channel && m.id > maxId) maxId = m.id;
+    }
+    const target = Math.min(lastReadId, maxId);
+    const entry = this.reads.find(
+      (r) => r.device_id === deviceId && r.channel === channel,
+    );
+    if (entry) {
+      if (target <= entry.last_read_id) return entry.last_read_id;
+      entry.last_read_id = target;
+    } else {
+      if (target <= 0) return 0;
+      this.reads.push({ device_id: deviceId, channel, last_read_id: target });
+    }
+    this.changed();
+    return target;
+  }
+
+  /** 未读数：会话里别人发的、ID 大于自己已读位置的消息条数。 */
+  unreadCount(deviceId: number, channel: string): number {
+    const readUpTo = this.lastReadId(deviceId, channel);
+    let n = 0;
+    for (const m of this.messages) {
+      if (
+        messageChannel(m) === channel &&
+        m.id > readUpTo &&
+        m.device_id !== deviceId
+      ) n++;
+    }
+    return n;
+  }
+
+  /** 会话的全部已读回执（群聊含所有标过已读的家人，私聊含双方）。 */
+  readReceipts(channel: string): Array<{ device_id: number; last_read_id: number }> {
+    return this.reads
+      .filter((r) => r.channel === channel)
+      .map((r) => ({ device_id: r.device_id, last_read_id: r.last_read_id }))
+      .sort((a, b) => a.device_id - b.device_id);
+  }
+
+  /**
+   * 附件可见性：附件被当前设备可见的消息引用才可下载——群聊消息全员可见，
+   * 私聊消息仅双方可见（管理员不是参与者也不可见）。删消息后引用消失，
+   * 附件实体仍在（上传者本人仍可下载，见接口层）。
+   */
+  attachmentVisibleTo(fileId: number, deviceId: number): boolean {
+    for (const m of this.messages) {
+      if (m.file_id !== fileId) continue;
+      if (m.to_device_id === undefined || m.to_device_id === null) return true;
+      if (m.device_id === deviceId || m.to_device_id === deviceId) return true;
+    }
+    return false;
   }
 
   delete(

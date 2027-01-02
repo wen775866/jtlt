@@ -143,10 +143,22 @@ sudo bash linux/install.sh
 ```bash
 systemctl status jtlt        # 看状态
 journalctl -u jtlt -f        # 看日志
-sudo bash /opt/jtlt/linux/install.sh   # 更新到最新代码并重启
+sudo bash /opt/jtlt/linux/update.sh    # 更新：拉代码、装依赖、重启、健康检查
 ```
 
-备份就是备份 `/var/lib/jtlt` 目录。不要把 3000 端口映射到公网。
+更新脚本会先记下当前版本，拉代码（`git pull --ff-only`）、重装生产依赖
+（`npm ci --omit=dev`）、重启服务并做健康检查；失败时会打印最近日志
+（`journalctl -u jtlt`）和回滚到更新前版本的命令，照着执行即可。
+数据目录 `/var/lib/jtlt` 不动，更新不丢数据、家人 APK 不用重新绑定。
+国内网络慢可加镜像：`JTLT_NPM_REGISTRY=https://registry.npmmirror.com sudo -E bash /opt/jtlt/linux/update.sh`。
+注意：`npm ci` 会清掉手动装的可选包（如语音识别的 sherpa-onnx-node），
+更新后需按下面 ASR 一节重装一次。
+若 `/opt/jtlt` 不是 git 仓库（install.sh 复制代码装的），更新脚本会提示
+改用新版代码重跑 `sudo bash linux/install.sh`。
+
+开机自启：install.sh 已注册 systemd 服务并 `systemctl enable jtlt`，
+小主机重启后后端自动启动。可核实：`systemctl is-enabled jtlt` 应输出
+`enabled`。备份就是备份 `/var/lib/jtlt` 目录。不要把 3000 端口映射到公网。
 
 ## 全流程安全审计清单（防无法进入系统）
 
@@ -202,7 +214,7 @@ sudo systemctl restart jtlt
 ```
 
 内存账：2 线程识别峰值约 173MB，2GB 机器可用，识别串行排队。
-注意：重跑 `linux/install.sh` 更新代码会用 `npm ci` 重装依赖，
+注意：重跑 `linux/install.sh` 或 `linux/update.sh` 更新代码会用 `npm ci` 重装依赖，
 `sherpa-onnx-node` 会被清掉，更新后需重装一次。
 目前后端接口 `/api/asr`（16kHz PCM16 WAV，base64，最长 20 秒）已接通；
 APK/网页的录音按钮还没接，界面仍提示先用文字输入，不会假装识别。

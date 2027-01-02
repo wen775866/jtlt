@@ -1,9 +1,10 @@
 #!/data/data/com.termux/files/usr/bin/bash
-# 更新代码并重装依赖（数据在 ~/jtlt-data，不受影响）
+# 更新代码、重装依赖并自动重启后端做健康检查（数据在 ~/jtlt-data，不受影响）
 # 先拉新代码成功再停旧后端：拉取失败时旧后端继续跑，不会更新到一半停机。
 set -e
 cd "$(dirname "$0")/.."
 export DATA_DIR="${DATA_DIR:-$HOME/jtlt-data}"
+export PORT="${PORT:-3000}"
 PID_FILE="$DATA_DIR/jtlt.pid"
 CHILD_PID_FILE="$DATA_DIR/jtlt-child.pid"
 
@@ -68,4 +69,29 @@ else
 fi
 stop_old_backend
 npm ci --omit=dev
-echo "更新完成，重新运行 bash termux/start.sh 启动"
+
+echo "自动重启后端（后台运行，日志在 $DATA_DIR/server.log）…"
+mkdir -p "$DATA_DIR"
+nohup bash termux/start.sh >> "$DATA_DIR/server.log" 2>&1 &
+
+# 健康检查：后端真起来了才报完成（curl 是 install.sh 装的，没有就用 node 兜底）
+health_ok() {
+  if command -v curl >/dev/null 2>&1; then
+    curl -fsS "http://127.0.0.1:$PORT/api/health" >/dev/null 2>&1
+  else
+    node -e 'fetch(`http://127.0.0.1:${process.env.PORT}/api/health`).then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))' 2>/dev/null
+  fi
+}
+HEALTHY=0
+for _ in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15; do
+  if health_ok; then HEALTHY=1; break; fi
+  sleep 1
+done
+if [ "$HEALTHY" -ne 1 ]; then
+  echo "更新后后端没起来，最近日志：" >&2
+  tail -n 30 "$DATA_DIR/server.log" >&2 2>/dev/null || true
+  echo "常见原因：端口 $PORT 被占用、数据目录权限。修好后手动启动：bash termux/start.sh" >&2
+  echo "回滚到更新前代码：git log --oneline -5 看旧提交，git reset --hard <旧提交> 后重跑本脚本。" >&2
+  exit 1
+fi
+echo "更新完成，后端已自动重启并通过健康检查（端口 $PORT）。家人 APK 不用重新绑定。"
