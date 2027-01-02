@@ -343,6 +343,8 @@ fun CallWebViewScreen(
             bridge.disposed = true
             webViewState.value?.apply {
                 stopLoading()
+                loadUrl("about:blank")
+                onPause()
                 removeJavascriptInterface("JtltNative")
                 destroy()
             }

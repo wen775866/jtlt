@@ -290,33 +290,93 @@ export const CALL_PAGE_HTML = `<!DOCTYPE html>
 
   function mediaErrorText(err) {
     var name = err && err.name ? err.name : "";
-    if (name === "NotAllowedError" || name === "SecurityError") {
-      return media === "video"
-        ? "没有麦克风/摄像头权限，请在系统或浏览器设置里允许后重试"
-        : "没有麦克风权限，请在系统或浏览器设置里允许后重试";
+    var dev = (err && err.mediaDevice) || (media === "video" ? "both" : "mic");
+    var isBusy = name === "NotReadableError" || name === "AbortError";
+    var isDenied = name === "NotAllowedError" || name === "SecurityError";
+    var isMissing = name === "NotFoundError" || name === "OverconstrainedError";
+    if (dev === "cam") {
+      if (isDenied) return "麦克风正常，但没有摄像头权限，请在系统或浏览器设置里允许后重试，或改打语音通话";
+      if (isMissing) return "麦克风正常，但没找到可用的摄像头设备，或改打语音通话";
+      if (isBusy) return "麦克风正常，但摄像头打不开（可能正被其他应用占用，或摄像头开关被关闭），请关掉占用它的应用后重试，或改打语音通话";
+      return "麦克风正常，但打开摄像头失败，请检查设备后重试，或改打语音通话";
     }
-    if (name === "NotFoundError" || name === "OverconstrainedError") {
-      return media === "video" ? "没找到可用的麦克风或摄像头设备" : "没找到可用的麦克风设备";
+    if (dev === "mic") {
+      if (isDenied) return "没有麦克风权限，请在系统或浏览器设置里允许后重试";
+      if (isMissing) return "没找到可用的麦克风设备";
+      if (isBusy) return "麦克风正被其他应用占用，请关掉占用它的应用后重试";
+      return "打开麦克风失败，请检查设备后重试";
     }
-    if (name === "NotReadableError") return "麦克风/摄像头正被其他应用占用，请关掉占用它的应用后重试";
+    if (isDenied) return "没有麦克风/摄像头权限，请在系统或浏览器设置里允许后重试";
+    if (isMissing) return "没找到可用的麦克风或摄像头设备";
+    if (isBusy) return "麦克风/摄像头打不开，可能正被其他应用占用或被系统禁用，请关掉占用它的应用后重试";
     return "打开麦克风/摄像头失败，请检查设备后重试";
   }
 
+  function stopTracks(stream) {
+    if (!stream) return;
+    stream.getTracks().forEach(function (t) { try { t.stop(); } catch (e) { /* ignore */ } });
+  }
+
+  function markMediaErr(err, device) {
+    if (err && typeof err === "object") {
+      err.isMediaError = true;
+      if (device) err.mediaDevice = device;
+    }
+    return err;
+  }
+
+  function delayMs(ms) {
+    return new Promise(function (resolve) { setTimeout(resolve, ms); });
+  }
+
+  function finishLocalStream(stream) {
+    localStream = stream;
+    if (media === "video") {
+      el.localVideo.srcObject = stream;
+      el.localVideo.style.display = "block";
+      el.localVideo.classList.add("mirror");
+    }
+    return stream;
+  }
+
   function getLocalMedia() {
+    if (media !== "video") {
+      return navigator.mediaDevices.getUserMedia({ audio: true, video: false })
+        .then(finishLocalStream)
+        .catch(function (err) { throw markMediaErr(err, "mic"); });
+    }
+    // 1) 首选前置摄像头 + 麦克风
     return navigator.mediaDevices.getUserMedia({
       audio: true,
-      video: media === "video" ? { facingMode: "user" } : false
-    }).then(function (stream) {
-      localStream = stream;
-      if (media === "video") {
-        el.localVideo.srcObject = stream;
-        el.localVideo.style.display = "block";
-        el.localVideo.classList.add("mirror");
+      video: { facingMode: "user" }
+    }).then(finishLocalStream).catch(function (err) {
+      var name = err && err.name ? err.name : "";
+      if (name === "NotAllowedError" || name === "SecurityError") {
+        throw markMediaErr(err, "both");
       }
-      return stream;
-    }).catch(function (err) {
-      if (err && typeof err === "object") err.isMediaError = true;
-      throw err;
+      // 2) 短延迟后放宽视频约束重试（避免上一通刚关、驱动尚未释放）
+      return delayMs(250).then(function () {
+        return navigator.mediaDevices.getUserMedia({ audio: true, video: true });
+      }).then(finishLocalStream).catch(function (err2) {
+        var name2 = err2 && err2.name ? err2.name : "";
+        if (name2 === "NotAllowedError" || name2 === "SecurityError") {
+          throw markMediaErr(err2, "both");
+        }
+        // 3) 分步打开麦克风和摄像头，兼容不能同时打开的机型并精准区分故障设备
+        return navigator.mediaDevices.getUserMedia({ audio: true, video: false })
+          .catch(function (micErr) { throw markMediaErr(micErr, "mic"); })
+          .then(function (audioStream) {
+            return navigator.mediaDevices.getUserMedia({ audio: false, video: true })
+              .then(function (videoStream) {
+                var tracks = audioStream.getTracks().concat(videoStream.getTracks());
+                return finishLocalStream(new MediaStream(tracks));
+              })
+              .catch(function (camErr) {
+                stopTracks(audioStream);
+                throw markMediaErr(camErr, "cam");
+              });
+          });
+      });
     });
   }
 

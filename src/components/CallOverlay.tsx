@@ -354,39 +354,137 @@ export function CallOverlay({ bindingVersion = 0 }: { bindingVersion?: number })
 
   // ---------- 媒体与 PeerConnection ----------
 
+  const mediaErrorText = (
+    device: "mic" | "cam" | "both",
+    err: unknown,
+  ): string => {
+    const name = err instanceof DOMException ? err.name : "";
+    const isBusy = name === "NotReadableError" || name === "AbortError";
+    const isDenied = name === "NotAllowedError" || name === "SecurityError";
+    const isMissing = name === "NotFoundError" || name === "OverconstrainedError";
+
+    if (device === "cam") {
+      if (isDenied) {
+        return "麦克风正常，但摄像头权限被拒绝，请在浏览器地址栏允许摄像头后重试，或改打语音通话";
+      }
+      if (isMissing) {
+        return "麦克风正常，但没找到可用的摄像头，请检查设备或改打语音通话";
+      }
+      if (isBusy) {
+        return "麦克风正常，但摄像头打不开（可能正被其他应用/网页占用，或摄像头开关被关闭），请关掉占用它的应用后重试，或改打语音通话";
+      }
+      return "麦克风正常，但打不开摄像头，请检查设备后重试，或改打语音通话";
+    }
+    if (device === "mic") {
+      if (isDenied) return "麦克风权限被拒绝，请在浏览器地址栏允许权限后重试";
+      if (isMissing) return "没找到可用的麦克风";
+      if (isBusy) return "麦克风被其他应用占用，关掉占用它的应用后重试";
+      return "打不开麦克风，请检查浏览器权限后重试";
+    }
+    if (isDenied) return "摄像头/麦克风权限被拒绝，请在浏览器地址栏允许权限后重试";
+    if (isMissing) return "没找到可用的摄像头或麦克风";
+    if (isBusy) return "摄像头/麦克风打不开，可能正被其他应用占用或被系统禁用，关掉占用它的应用后重试";
+    return "打不开摄像头/麦克风，请检查浏览器权限后重试";
+  };
+
+  const stopStream = (stream: MediaStream | null) => {
+    stream?.getTracks().forEach((t) => {
+      try {
+        t.stop();
+      } catch {
+        // ignore
+      }
+    });
+  };
+
   const acquireMedia = async (media: CallMedia): Promise<MediaStream> => {
     if (!mediaDevicesAvailable()) throw new Error(SECURE_CONTEXT_MSG);
-    try {
-      const stream = await navigator.mediaDevices.getUserMedia({
-        audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true },
-        video:
-          media === "video"
-            ? { facingMode: "user", width: { ideal: 1280 }, height: { ideal: 720 } }
-            : false,
-      });
+    const audioPref: MediaTrackConstraints = {
+      echoCancellation: true,
+      noiseSuppression: true,
+      autoGainControl: true,
+    };
+    const isRetryable = (e: unknown) => {
+      const name = e instanceof DOMException ? e.name : "";
+      return (
+        name === "NotReadableError" ||
+        name === "AbortError" ||
+        name === "OverconstrainedError"
+      );
+    };
+    const finishStream = (stream: MediaStream): MediaStream => {
       localStreamRef.current = stream;
       facingRef.current = "user";
       patchUi({ muted: false, cameraOff: false, facing: "user" });
       setLocalVersion((v) => v + 1);
       return stream;
+    };
+
+    if (media === "audio") {
+      try {
+        return finishStream(await navigator.mediaDevices.getUserMedia({ audio: audioPref, video: false }));
+      } catch (e) {
+        if (!isRetryable(e)) throw new Error(mediaErrorText("mic", e));
+        await sleep(200);
+        try {
+          return finishStream(await navigator.mediaDevices.getUserMedia({ audio: true, video: false }));
+        } catch (e2) {
+          throw new Error(mediaErrorText("mic", e2));
+        }
+      }
+    }
+
+    // 1) 首选带清晰度与前置约束的音视频同时采集
+    try {
+      return finishStream(
+        await navigator.mediaDevices.getUserMedia({
+          audio: audioPref,
+          video: { facingMode: "user", width: { ideal: 1280 }, height: { ideal: 720 } },
+        }),
+      );
     } catch (e) {
       const name = e instanceof DOMException ? e.name : "";
       if (name === "NotAllowedError" || name === "SecurityError") {
-        throw new Error(
-          media === "video"
-            ? "摄像头/麦克风权限被拒绝，请在浏览器地址栏允许权限后重试"
-            : "麦克风权限被拒绝，请在浏览器地址栏允许权限后重试",
-        );
+        throw new Error(mediaErrorText("both", e));
       }
-      if (name === "NotFoundError" || name === "OverconstrainedError") {
-        throw new Error(
-          media === "video" ? "没找到可用的摄像头或麦克风" : "没找到可用的麦克风",
-        );
+    }
+
+    // 2) 放宽视频约束后短延迟重试（兼容刚释放硬件或不支持 720p/facingMode 的驱动）
+    await sleep(250);
+    try {
+      return finishStream(
+        await navigator.mediaDevices.getUserMedia({ audio: audioPref, video: true }),
+      );
+    } catch (e) {
+      const name = e instanceof DOMException ? e.name : "";
+      if (name === "NotAllowedError" || name === "SecurityError") {
+        throw new Error(mediaErrorText("both", e));
       }
-      if (name === "NotReadableError" || name === "AbortError") {
-        throw new Error("摄像头/麦克风被其他应用占用，关掉占用它的应用后重试");
+    }
+
+    // 3) 分步采集：先开麦克风再开摄像头，兼容不能同时打开的驱动，也能精准定位哪个设备失败
+    let audioStream: MediaStream;
+    try {
+      audioStream = await navigator.mediaDevices.getUserMedia({ audio: audioPref, video: false });
+    } catch (micErr) {
+      if (!isRetryable(micErr)) throw new Error(mediaErrorText("mic", micErr));
+      try {
+        audioStream = await navigator.mediaDevices.getUserMedia({ audio: true, video: false });
+      } catch (micErr2) {
+        throw new Error(mediaErrorText("mic", micErr2));
       }
-      throw new Error("打不开摄像头/麦克风，请检查浏览器权限后重试");
+    }
+
+    try {
+      const videoStream = await navigator.mediaDevices.getUserMedia({ audio: false, video: true });
+      const combined = new MediaStream([
+        ...audioStream.getTracks(),
+        ...videoStream.getTracks(),
+      ]);
+      return finishStream(combined);
+    } catch (camErr) {
+      stopStream(audioStream);
+      throw new Error(mediaErrorText("cam", camErr));
     }
   };
 
