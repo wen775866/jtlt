@@ -117,6 +117,11 @@ function sleep(ms: number): Promise<void> {
 export function CallOverlay({ bindingVersion = 0 }: { bindingVersion?: number }) {
   const [ui, setUiState] = useState<CallUi>(INITIAL_UI);
   const [toast, setToast] = useState<string | null>(null);
+  const [audioFallback, setAudioFallback] = useState<{
+    peerDeviceId: number;
+    peerName: string;
+    message: string;
+  } | null>(null);
   const [localVersion, setLocalVersion] = useState(0);
   const [remoteVersion, setRemoteVersion] = useState(0);
 
@@ -306,7 +311,17 @@ export function CallOverlay({ bindingVersion = 0 }: { bindingVersion?: number })
       pcRef.current = null;
     }
     for (const stream of [localStreamRef.current, remoteStreamRef.current]) {
-      stream?.getTracks().forEach((t) => t.stop());
+      stopStream(stream);
+    }
+    for (const el of [localVideoRef.current, remoteVideoRef.current, remoteAudioRef.current]) {
+      if (el) {
+        try {
+          el.pause();
+        } catch {
+          // ignore
+        }
+        el.srcObject = null;
+      }
     }
     localStreamRef.current = null;
     remoteStreamRef.current = null;
@@ -484,7 +499,9 @@ export function CallOverlay({ bindingVersion = 0 }: { bindingVersion?: number })
       return finishStream(combined);
     } catch (camErr) {
       stopStream(audioStream);
-      throw new Error(mediaErrorText("cam", camErr));
+      const err = new Error(mediaErrorText("cam", camErr)) as Error & { cameraOnly?: boolean };
+      err.cameraOnly = true;
+      throw err;
     }
   };
 
@@ -719,6 +736,7 @@ export function CallOverlay({ bindingVersion = 0 }: { bindingVersion?: number })
       return;
     }
     if (uiRef.current.phase === "ended") resetIdle();
+    setAudioFallback(null);
     startingRef.current = true;
     let createdCallId: string | null = null;
     try {
@@ -767,7 +785,21 @@ export function CallOverlay({ bindingVersion = 0 }: { bindingVersion?: number })
         void fromPrefs().callAction(createdCallId, "cancel");
         finishCall("呼叫失败");
       }
-      showToast(e instanceof Error ? e.message : "发起通话失败，请稍后重试", 6000);
+      const msg = e instanceof Error ? e.message : "发起通话失败，请稍后重试";
+      if (
+        media === "video" &&
+        createdCallId === null &&
+        e instanceof Error &&
+        (e as Error & { cameraOnly?: boolean }).cameraOnly
+      ) {
+        setAudioFallback({
+          peerDeviceId: detail.peerDeviceId,
+          peerName: detail.peerName,
+          message: msg,
+        });
+      } else {
+        showToast(msg, 7500);
+      }
     } finally {
       startingRef.current = false;
     }
@@ -1068,25 +1100,73 @@ export function CallOverlay({ bindingVersion = 0 }: { bindingVersion?: number })
       return;
     }
     switchingCameraRef.current = true;
-    const nextFacing = facingRef.current === "user" ? "environment" : "user";
-    try {
-      const next = await navigator.mediaDevices.getUserMedia({
-        audio: false,
-        video: { facingMode: { exact: nextFacing } },
-      });
-      const newTrack = next.getVideoTracks()[0];
-      if (!newTrack) throw new Error("no_track");
+    const prevFacing = facingRef.current;
+    const nextFacing = prevFacing === "user" ? "environment" : "user";
+    const openFacing = async (facing: "user" | "environment"): Promise<MediaStream> => {
+      try {
+        return await navigator.mediaDevices.getUserMedia({
+          audio: false,
+          video: { facingMode: { exact: facing } },
+        });
+      } catch (err) {
+        const name = err instanceof DOMException ? err.name : "";
+        if (name === "OverconstrainedError") {
+          return navigator.mediaDevices.getUserMedia({
+            audio: false,
+            video: { facingMode: facing },
+          });
+        }
+        throw err;
+      }
+    };
+    const applyTrack = async (newTrack: MediaStreamTrack, nextF: "user" | "environment") => {
       newTrack.enabled = !uiRef.current.cameraOff;
       const sender = pcRef.current
         ?.getSenders()
         .find((s) => s.track?.kind === "video");
       if (sender) await sender.replaceTrack(newTrack);
-      stream.removeTrack(oldTrack);
-      oldTrack.stop();
+      for (const t of stream.getVideoTracks()) {
+        if (t !== newTrack) {
+          stream.removeTrack(t);
+          t.stop();
+        }
+      }
       stream.addTrack(newTrack);
-      facingRef.current = nextFacing;
-      patchUi({ facing: nextFacing });
+      facingRef.current = nextF;
+      patchUi({ facing: nextF });
       setLocalVersion((v) => v + 1);
+    };
+    try {
+      let next: MediaStream;
+      try {
+        next = await openFacing(nextFacing);
+      } catch (err) {
+        const name = err instanceof DOMException ? err.name : "";
+        if (name !== "NotReadableError" && name !== "AbortError") throw err;
+        // 部分手机前后摄不能同时开启：先释放旧摄像头再短延迟重开
+        oldTrack.stop();
+        stream.removeTrack(oldTrack);
+        await sleep(200);
+        try {
+          next = await openFacing(nextFacing);
+        } catch (err2) {
+          // 切换失败尝试恢复原摄像头，尽量不中断视频
+          try {
+            const restored = await openFacing(prevFacing);
+            const rt = restored.getVideoTracks()[0];
+            if (rt) await applyTrack(rt, prevFacing);
+          } catch {
+            // ignore restore failure
+          }
+          throw err2;
+        }
+      }
+      const newTrack = next.getVideoTracks()[0];
+      if (!newTrack) {
+        stopStream(next);
+        throw new Error("no_track");
+      }
+      await applyTrack(newTrack, nextFacing);
     } catch {
       showToast(
         nextFacing === "environment"
@@ -1109,7 +1189,7 @@ export function CallOverlay({ bindingVersion = 0 }: { bindingVersion?: number })
 
   // ---------- 渲染 ----------
 
-  if (ui.phase === "idle" && !toast) return null;
+  if (ui.phase === "idle" && !toast && !audioFallback) return null;
 
   const inCall = ui.phase === "outgoing" || ui.phase === "connecting" || ui.phase === "active";
   const showElapsed =
@@ -1117,6 +1197,38 @@ export function CallOverlay({ bindingVersion = 0 }: { bindingVersion?: number })
 
   return (
     <>
+      {audioFallback && (
+        <div className="fixed inset-x-0 top-4 z-[75] flex justify-center px-4">
+          <div className="flex w-full max-w-md flex-col gap-3 rounded-2xl bg-m3-on-surface p-4 text-m3-surface shadow-2xl">
+            <p className="text-[14px] leading-relaxed">{audioFallback.message}</p>
+            <div className="flex justify-end gap-2">
+              <button
+                type="button"
+                onClick={() => setAudioFallback(null)}
+                className="rounded-full bg-white/15 px-4 py-1.5 text-[13px] font-medium text-white"
+              >
+                关闭
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  const target = audioFallback;
+                  setAudioFallback(null);
+                  void startCall({
+                    peerDeviceId: target.peerDeviceId,
+                    peerName: target.peerName,
+                    media: "audio",
+                  });
+                }}
+                className="rounded-full bg-green-600 px-4 py-1.5 text-[13px] font-medium text-white"
+              >
+                改打语音通话
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
       {toast && (
         <div className="pointer-events-none fixed inset-x-0 top-4 z-[70] flex justify-center px-4">
           <p className="max-w-md rounded-2xl bg-m3-on-surface px-4 py-2.5 text-center text-[14px] leading-snug text-m3-surface shadow-xl">

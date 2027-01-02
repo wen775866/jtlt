@@ -342,6 +342,7 @@ fun CallWebViewScreen(
             window?.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
             bridge.disposed = true
             webViewState.value?.apply {
+                evaluateJavascript("window.__jtltCleanupMedia && window.__jtltCleanupMedia();", null)
                 stopLoading()
                 loadUrl("about:blank")
                 onPause()

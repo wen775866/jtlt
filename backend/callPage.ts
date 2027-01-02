@@ -101,7 +101,10 @@ export const CALL_PAGE_HTML = `<!DOCTYPE html>
   </div>
   <div id="errorPanel">
     <div id="errorText"></div>
-    <button id="closeBtn" class="btn" type="button">关闭</button>
+    <div style="display:flex;gap:12px;justify-content:center;flex-wrap:wrap;">
+      <button id="fallbackAudioBtn" class="btn accept hidden" type="button">改打语音通话</button>
+      <button id="closeBtn" class="btn" type="button">关闭</button>
+    </div>
   </div>
 </div>
 <script>
@@ -123,7 +126,7 @@ export const CALL_PAGE_HTML = `<!DOCTYPE html>
   var el = {};
   ["remoteVideo", "localVideo", "avatarWrap", "avatar", "mediaLabel", "peerName",
    "status", "timer", "muteBtn", "cameraBtn", "switchBtn", "acceptBtn",
-   "hangupBtn", "errorPanel", "errorText", "closeBtn"].forEach(function (id) {
+   "hangupBtn", "errorPanel", "errorText", "fallbackAudioBtn", "closeBtn"].forEach(function (id) {
     el[id] = document.getElementById(id);
   });
   el.peerName.textContent = peerName;
@@ -159,8 +162,13 @@ export const CALL_PAGE_HTML = `<!DOCTYPE html>
 
   function setStatus(text) { el.status.textContent = text; }
 
-  function showError(text) {
+  function showError(text, allowAudioFallback) {
     el.errorText.textContent = text;
+    if (allowAudioFallback && mode === "outgoing" && media === "video" && peerId > 0) {
+      el.fallbackAudioBtn.classList.remove("hidden");
+    } else {
+      el.fallbackAudioBtn.classList.add("hidden");
+    }
     el.errorPanel.style.display = "flex";
   }
 
@@ -191,8 +199,11 @@ export const CALL_PAGE_HTML = `<!DOCTYPE html>
       localStream.getTracks().forEach(function (t) { try { t.stop(); } catch (e) { /* ignore */ } });
       localStream = null;
     }
+    try { el.localVideo.pause(); el.localVideo.srcObject = null; } catch (e) { /* ignore */ }
+    try { el.remoteVideo.pause(); el.remoteVideo.srcObject = null; } catch (e) { /* ignore */ }
     if (pc) { try { pc.close(); } catch (e) { /* ignore */ } pc = null; }
   }
+  window.__jtltCleanupMedia = cleanup;
 
   function finish(message) {
     if (finished) return;
@@ -558,8 +569,10 @@ export const CALL_PAGE_HTML = `<!DOCTYPE html>
   el.hangupBtn.addEventListener("click", hangupOrReject);
   window.__jtltHangup = hangupOrReject;
 
-  window.addEventListener("pagehide", function () {
+  function onPageLeave() {
+    cleanup();
     if (!callId || finished) return;
+    finished = true;
     var action = mode === "incoming" && !accepted ? "reject"
       : mode === "outgoing" && !accepted ? "cancel" : "hangup";
     var headers = { "content-type": "application/json" };
@@ -569,7 +582,9 @@ export const CALL_PAGE_HTML = `<!DOCTYPE html>
         method: "POST", headers: headers, body: "{}", keepalive: true
       });
     } catch (e) { /* ignore */ }
-  });
+  }
+  window.addEventListener("pagehide", onPageLeave);
+  window.addEventListener("beforeunload", onPageLeave);
 
   el.muteBtn.addEventListener("click", function () {
     if (!localStream) return;
@@ -589,12 +604,11 @@ export const CALL_PAGE_HTML = `<!DOCTYPE html>
 
   el.switchBtn.addEventListener("click", function () {
     if (!localStream || media !== "video") return;
-    var nextFacing = facing === "user" ? "environment" : "user";
-    navigator.mediaDevices.getUserMedia({
-      audio: false, video: { facingMode: nextFacing }
-    }).then(function (stream) {
+    var prevFacing = facing;
+    var nextFacing = prevFacing === "user" ? "environment" : "user";
+    function applySwitched(stream, targetFacing) {
       var newTrack = stream.getVideoTracks()[0];
-      if (!newTrack) throw new Error("no track");
+      if (!newTrack) { stopTracks(stream); throw new Error("no track"); }
       newTrack.enabled = !camOff;
       var sender = pc ? pc.getSenders().filter(function (s) {
         return s.track && s.track.kind === "video";
@@ -602,17 +616,59 @@ export const CALL_PAGE_HTML = `<!DOCTYPE html>
       var replace = sender ? sender.replaceTrack(newTrack) : Promise.resolve();
       return replace.then(function () {
         localStream.getVideoTracks().forEach(function (t) {
-          localStream.removeTrack(t);
-          t.stop();
+          if (t !== newTrack) { localStream.removeTrack(t); t.stop(); }
         });
         localStream.addTrack(newTrack);
         el.localVideo.srcObject = localStream;
-        facing = nextFacing;
+        facing = targetFacing;
         el.localVideo.classList.toggle("mirror", facing === "user");
+      });
+    }
+    navigator.mediaDevices.getUserMedia({
+      audio: false, video: { facingMode: nextFacing }
+    }).then(function (stream) {
+      return applySwitched(stream, nextFacing);
+    }).catch(function (err) {
+      var name = err && err.name ? err.name : "";
+      if (name !== "NotReadableError" && name !== "AbortError") throw err;
+      // 部分安卓机型不能同时打开前后摄：先停旧摄再等 200ms 重开
+      localStream.getVideoTracks().forEach(function (t) {
+        localStream.removeTrack(t);
+        try { t.stop(); } catch (e) { /* ignore */ }
+      });
+      return delayMs(200).then(function () {
+        return navigator.mediaDevices.getUserMedia({
+          audio: false, video: { facingMode: nextFacing }
+        });
+      }).then(function (stream) {
+        return applySwitched(stream, nextFacing);
+      }).catch(function (err2) {
+        return navigator.mediaDevices.getUserMedia({
+          audio: false, video: { facingMode: prevFacing }
+        }).then(function (restored) {
+          return applySwitched(restored, prevFacing);
+        }).catch(function () { /* ignore restore failure */ }).then(function () {
+          throw err2;
+        });
       });
     }).catch(function () {
       setStatus("切换摄像头失败：此设备可能只有一个摄像头");
     });
+  });
+
+  el.fallbackAudioBtn.addEventListener("click", function () {
+    if (mode !== "outgoing" || !peerId || peerId <= 0) return;
+    media = "audio";
+    el.mediaLabel.textContent = "语音通话";
+    document.title = "语音通话";
+    el.localVideo.style.display = "none";
+    el.cameraBtn.classList.add("hidden");
+    el.switchBtn.classList.add("hidden");
+    el.fallbackAudioBtn.classList.add("hidden");
+    el.errorPanel.style.display = "none";
+    finished = false;
+    callId = "";
+    startOutgoing();
   });
 
   function startOutgoing() {
@@ -651,7 +707,7 @@ export const CALL_PAGE_HTML = `<!DOCTYPE html>
       .catch(function (err) {
         if (finished) return;
         if (err && err.isMediaError) {
-          showError(mediaErrorText(err));
+          showError(mediaErrorText(err), err.mediaDevice === "cam");
           cleanup();
           return;
         }
