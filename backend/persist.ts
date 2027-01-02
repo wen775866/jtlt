@@ -259,6 +259,7 @@ export function validatePersistedState(value: unknown): PersistedState {
     checkList("files", "nextFileId", (r) =>
       ["files", "album", "media", "downloads"].includes(r.category as string) &&
       isStr(r.name) && isStr(r.stored_name) &&
+      r.stored_name !== "." && r.stored_name !== ".." &&
       !(r.stored_name as string).includes("/") && !(r.stored_name as string).includes("\\") &&
       isNonNegNumber(r.size) && isStr(r.mime) &&
       isIdOrNullOrUndef(r.owner_device_id) && isStr(r.owner_name) && isStr(r.created_at) &&

@@ -575,6 +575,13 @@ function wrap(fn: (req: Request, res: Response) => void | Promise<void>) {
 
 const app = express();
 
+// 全局基础安全响应头（不设 X-Frame-Options，兼容内嵌预览与通话 iframe）
+app.use((_req, res, next) => {
+  res.setHeader("X-Content-Type-Options", "nosniff");
+  res.setHeader("Referrer-Policy", "no-referrer");
+  next();
+});
+
 // 可选白名单 CORS（仅在显式配置 CORS_ORIGINS 时开启，绝不使用通配符 *）
 // 放在 body 解析之前，413/JSON 错误响应也带 CORS 头，浏览器端能读到错误
 app.use((req, res, next) => {
@@ -614,10 +621,12 @@ app.use((err: unknown, _req: Request, res: Response, next: NextFunction) => {
 app.use((req, res, next) => {
   if (req.method === "GET" || req.method === "HEAD" || req.method === "OPTIONS") { next(); return; }
   if (
-    req.path === "/api/chat/read" ||
-    req.path === "/api/token/rotate" ||
-    /^\/api\/reminders\/\d+\/ack$/.test(req.path) ||
-    /^\/api\/(files|album|media|downloads)\/\d+\/ticket$/.test(req.path)
+    req.method === "POST" && (
+      req.path === "/api/chat/read" ||
+      req.path === "/api/token/rotate" ||
+      /^\/api\/reminders\/\d+\/ack$/.test(req.path) ||
+      /^\/api\/(files|album|media|downloads)\/\d+\/ticket$/.test(req.path)
+    )
   ) { next(); return; }
   const device = getDevice(req);
   if (device?.role === "guest") {

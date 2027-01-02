@@ -170,17 +170,20 @@ if [ -n "${CF_AI_ACCOUNT:-}" ] && [ -n "${CF_AI_TOKEN:-}" ]; then
   log "配置 Worker AI…"
   touch "$ENV_FILE"
   chmod 600 "$ENV_FILE"
-  # 幂等：先删旧的 CF_AI_* 行再追加
-  grep -v '^CF_AI_' "$ENV_FILE" > "$ENV_FILE.tmp" 2>/dev/null || true
+  # 幂等：用 0600 临时文件先删旧的 CF_AI_* 行再追加，避免密钥短暂暴露
+  ENV_TMP="$(mktemp "${ENV_FILE}.tmp.XXXXXX")"
+  ENV_NEW="$(mktemp "${ENV_FILE}.new.XXXXXX")"
+  chmod 600 "$ENV_TMP" "$ENV_NEW"
+  grep -v '^CF_AI_' "$ENV_FILE" > "$ENV_TMP" 2>/dev/null || true
   {
-    cat "$ENV_FILE.tmp" 2>/dev/null || true
+    cat "$ENV_TMP" 2>/dev/null || true
     printf 'CF_AI_ACCOUNT_ID=%s\n' "$CF_AI_ACCOUNT"
     printf 'CF_AI_API_TOKEN=%s\n' "$CF_AI_TOKEN"
     [ -n "${CF_AI_MODEL:-}" ] && printf 'CF_AI_MODEL=%s\n' "$CF_AI_MODEL"
-  } > "$ENV_FILE.new"
-  mv "$ENV_FILE.new" "$ENV_FILE"
-  chmod 600 "$ENV_FILE"
-  rm -f "$ENV_FILE.tmp"
+  } > "$ENV_NEW"
+  chmod 600 "$ENV_NEW"
+  mv "$ENV_NEW" "$ENV_FILE"
+  rm -f "$ENV_TMP"
   if systemctl is-active --quiet jtlt.service 2>/dev/null; then
     systemctl restart jtlt.service >/dev/null 2>&1 || true
   fi

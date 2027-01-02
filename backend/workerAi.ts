@@ -65,10 +65,21 @@ export function loadWorkerAiConfig(dataDir: string): WorkerAiConfig {
 export function saveWorkerAiConfig(dataDir: string, cfg: WorkerAiConfig): void {
   fs.mkdirSync(dataDir, { recursive: true });
   const file = configPath(dataDir);
-  const tmp = `${file}.tmp-${process.pid}`;
-  fs.writeFileSync(tmp, JSON.stringify(cfg, null, 2) + "\n", { mode: 0o600 });
-  fs.renameSync(tmp, file);
-  try { fs.chmodSync(file, 0o600); } catch { /* Windows/Termux 忽略 */ }
+  const tmp = `${file}.tmp-${process.pid}-${Math.random().toString(36).slice(2, 10)}`;
+  try {
+    const fd = fs.openSync(tmp, "wx", 0o600);
+    try {
+      fs.writeFileSync(fd, JSON.stringify(cfg, null, 2) + "\n");
+      fs.fsyncSync(fd);
+    } finally {
+      fs.closeSync(fd);
+    }
+    fs.renameSync(tmp, file);
+    try { fs.chmodSync(file, 0o600); } catch { /* Windows/Termux 忽略 */ }
+  } catch (err) {
+    try { fs.rmSync(tmp, { force: true }); } catch { /* ignore */ }
+    throw err;
+  }
 }
 
 export function workerAiReady(cfg: WorkerAiConfig): boolean {
@@ -99,7 +110,7 @@ export function validateWorkerAiInput(data: Record<string, unknown>, existing: W
     throw new Error("invalid_account_id");
   }
   const model = str("model", 200);
-  if (model !== undefined && model !== "" && !/^@?[A-Za-z0-9._\-/]+$/.test(model)) {
+  if (model !== undefined && model !== "" && (!/^@?[A-Za-z0-9._\-/]+$/.test(model) || model.includes(".."))) {
     throw new Error("invalid_model");
   }
   // api_token 留空 = 保留已存的；传 null 或 clear_token=true = 清除
