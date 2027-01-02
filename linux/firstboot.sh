@@ -72,9 +72,10 @@ const fields = {
   SSH_KEY: get(cfg, "ssh_public_key"),
   SSH_USER: get(cfg, "ssh_user"),
 };
+const shQuote = (s) => "\x27" + s.replace(/\x27/g, "\x27\\\x27\x27") + "\x27";
 for (const [k, v] of Object.entries(fields)) {
-  if (/[\r\n]/.test(v)) { console.error("字段 " + k + " 含换行，已拒绝"); process.exit(2); }
-  console.log(k + "=" + JSON.stringify(v));
+  if (/[\r\n\0]/.test(v)) { console.error("字段 " + k + " 含非法字符，已拒绝"); process.exit(2); }
+  console.log(k + "=" + shQuote(v));
 }
 ' "$CONFIG")" || { warn "配置文件解析失败，跳过预配置。后端照常运行，修好配置后重跑本脚本。"; exit 0; }
 eval "$PARSED"
@@ -224,9 +225,14 @@ if [ -n "${SSH_KEY:-}" ]; then
   fi
 fi
 
-# --- 健康检查（不阻断）---
+# --- 健康检查（不阻断，重启后最多等 10 秒）---
 if command -v curl >/dev/null 2>&1; then
-  if curl -fsS "http://127.0.0.1:$PORT/api/health" >/dev/null 2>&1; then
+  OK=0
+  for _ in 1 2 3 4 5 6 7 8 9 10; do
+    if curl -fsS "http://127.0.0.1:$PORT/api/health" >/dev/null 2>&1; then OK=1; break; fi
+    sleep 1
+  done
+  if [ "$OK" -eq 1 ]; then
     log "后端健康检查通过（端口 $PORT）。"
   else
     warn "后端暂时没响应（可能还没装/没启动）：先跑 sudo bash linux/install.sh，再看 journalctl -u jtlt。"

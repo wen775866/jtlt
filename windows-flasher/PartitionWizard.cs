@@ -1,6 +1,7 @@
 using System.Diagnostics;
 using System.Globalization;
 using System.Runtime.InteropServices;
+using System.Text;
 using Microsoft.Win32;
 
 namespace JtltFlasher;
@@ -18,12 +19,12 @@ internal sealed class PartitionWizardPanel : UserControl
     /// 检测明确报红时，光勾选清单也不能写入，必须处理后重新检测。</summary>
     public static string DetectionBlockers { get; private set; } = "";
 
-    private readonly Label _detectLabel = new() { Width = 560, Height = 280, AutoSize = false };
+    private readonly Label _detectLabel = new() { AutoSize = true, MaximumSize = new Size(570, 0), Margin = new Padding(3, 6, 3, 6) };
     private readonly List<CheckBox> _checks = new();
-    private readonly Label _checkStatus = new() { Width = 560, Height = 30, AutoSize = false, ForeColor = Color.DarkRed };
+    private readonly Label _checkStatus = new() { AutoSize = true, MaximumSize = new Size(570, 0), Margin = new Padding(3, 6, 3, 6), ForeColor = Color.DarkRed };
     private readonly RichTextBox _guide = new()
     {
-        Width = 560,
+        Width = 570,
         Height = 300,
         ReadOnly = true,
         BorderStyle = BorderStyle.FixedSingle,
@@ -31,6 +32,7 @@ internal sealed class PartitionWizardPanel : UserControl
     };
     private readonly Button _refreshBtn = new() { Text = "重新检测", Width = 110, Height = 34 };
     private readonly Button _diskMgmtBtn = new() { Text = "打开磁盘管理", Width = 140, Height = 34 };
+    private readonly Button _powerOptBtn = new() { Text = "打开电源选项", Width = 140, Height = 34 };
 
     public PartitionWizardPanel()
     {
@@ -58,8 +60,10 @@ internal sealed class PartitionWizardPanel : UserControl
         var btnRow = new FlowLayoutPanel { AutoSize = true };
         _refreshBtn.Click += async (_, _) => await DetectAsync();
         _diskMgmtBtn.Click += (_, _) => OpenDiskManagement();
+        _powerOptBtn.Click += (_, _) => OpenPowerOptions();
         btnRow.Controls.Add(_refreshBtn);
         btnRow.Controls.Add(_diskMgmtBtn);
+        btnRow.Controls.Add(_powerOptBtn);
         layout.Controls.Add(btnRow);
 
         layout.Controls.Add(new Label
@@ -106,7 +110,6 @@ internal sealed class PartitionWizardPanel : UserControl
                 ? "✅ 检查清单全部确认，可以去「② 制作启动盘」写入。"
                 : $"⛔ 检查清单 {done}/{_checks.Count}，未全部确认前禁止写入启动盘。";
         _checkStatus.ForeColor = AllConfirmed ? Color.DarkGreen : Color.DarkRed;
-        _checkStatus.Height = DetectionBlockers.Length > 0 ? 58 : 30;
     }
 
     private async Task DetectAsync()
@@ -206,13 +209,14 @@ internal sealed class PartitionWizardPanel : UserControl
         try
         {
             const string script =
+                "[Console]::OutputEncoding = [System.Text.Encoding]::UTF8; " +
                 "$d = Get-Disk | Where-Object { $_.IsBoot -eq $true } | Select-Object -First 1; " +
                 "if ($d) { $used = (Get-Partition -DiskNumber $d.Number | Measure-Object -Property Size -Sum).Sum; " +
                 "Write-Output ('DISKGB=' + [math]::Round($d.Size / 1GB, 1)); " +
                 "Write-Output ('UNALLOCGB=' + [math]::Round(($d.Size - $used) / 1GB, 1)); " +
                 "Write-Output ('STYLE=' + $d.PartitionStyle) }";
             var output = RunCapture("powershell.exe",
-                $"-NoProfile -ExecutionPolicy Bypass -Command \"{script}\"", 20000);
+                $"-NoProfile -ExecutionPolicy Bypass -Command \"{script}\"", 20000, Encoding.UTF8);
             double disk = -1, unalloc = -1;
             var style = "未知";
             foreach (var line in output.Split('\n'))
@@ -250,7 +254,8 @@ internal sealed class PartitionWizardPanel : UserControl
                 double.TryParse(pctMatch.Groups[1].Value, NumberStyles.Float, CultureInfo.InvariantCulture, out var pct) &&
                 pct > 0)
                 return $"磁盘已加密 {pct:F0}%（含暂停保护状态）。装双系统前务必保存恢复密钥（设置→隐私和安全性→设备加密，或微软账号网页查），否则可能进不了 Windows。";
-            if (lower.Contains("protection on") || output.Contains("保护已打开") || output.Contains("保护状态:    已打开"))
+            if (lower.Contains("protection on") || lower.Contains("fully encrypted") ||
+                output.Contains("保护已打开") || output.Contains("保护状态:    已打开") || output.Contains("完全加密"))
                 return "已开启。装双系统前务必保存恢复密钥（设置→隐私和安全性→设备加密，或微软账号网页查），否则可能进不了 Windows。";
             if (lower.Contains("protection off") || output.Contains("保护已关闭") || output.Contains("已解密"))
                 return "未开启/已解密，可以正常分区。";
@@ -322,8 +327,9 @@ internal sealed class PartitionWizardPanel : UserControl
         {
             var output = RunCapture("powershell.exe",
                 "-NoProfile -ExecutionPolicy Bypass -Command \"" +
+                "[Console]::OutputEncoding = [System.Text.Encoding]::UTF8; " +
                 "Get-PhysicalDisk | ForEach-Object { Write-Output ($_.FriendlyName + '|' + $_.HealthStatus + '|' + $_.OperationalStatus) }\"",
-                20000);
+                20000, Encoding.UTF8);
             var rows = output.Split('\n').Select(l => l.Trim())
                 .Where(l => l.Contains("|")).ToList();
             if (rows.Count == 0)
@@ -339,7 +345,7 @@ internal sealed class PartitionWizardPanel : UserControl
         }
     }
 
-    private static string RunCapture(string fileName, string arguments, int timeoutMs)
+    private static string RunCapture(string fileName, string arguments, int timeoutMs, Encoding? stdoutEncoding = null)
     {
         var psi = new ProcessStartInfo(fileName, arguments)
         {
@@ -348,6 +354,7 @@ internal sealed class PartitionWizardPanel : UserControl
             UseShellExecute = false,
             CreateNoWindow = true,
         };
+        if (stdoutEncoding != null) psi.StandardOutputEncoding = stdoutEncoding;
         using var proc = Process.Start(psi) ?? throw new InvalidOperationException("启动检测命令失败");
         var stdoutTask = proc.StandardOutput.ReadToEndAsync();
         var stderrTask = proc.StandardError.ReadToEndAsync();
@@ -369,6 +376,19 @@ internal sealed class PartitionWizardPanel : UserControl
         catch (Exception ex)
         {
             MessageBox.Show("打不开磁盘管理：" + ex.Message + "\n手动打开：右键开始菜单→磁盘管理。",
+                "提示", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+        }
+    }
+
+    private static void OpenPowerOptions()
+    {
+        try
+        {
+            Process.Start(new ProcessStartInfo("control.exe", "powercfg.cpl,,3") { UseShellExecute = true });
+        }
+        catch (Exception ex)
+        {
+            MessageBox.Show("打不开电源选项：" + ex.Message + "\n手动打开：控制面板→电源选项→选择电源按钮的功能。",
                 "提示", MessageBoxButtons.OK, MessageBoxIcon.Warning);
         }
     }
