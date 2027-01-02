@@ -48,7 +48,11 @@ function isIdOrNullOrUndef(v: unknown): boolean {
 /** 校验 nextId（若存在）为正整数且大于所有已用 id，避免恢复后新记录撞号。 */
 function checkNextId(section: Record<string, unknown>, key: string, ids: number[]): boolean {
   const next = section[key];
-  if (next === undefined) return true;
+  if (next === undefined) {
+    // 缺失计数器按最大 ID + 1 重建，避免恢复后新记录撞号覆盖旧记录
+    section[key] = (ids.length ? Math.max(...ids) : 0) + 1;
+    return true;
+  }
   if (!isPosInt(next)) return false;
   return ids.every((id) => next > id);
 }
@@ -221,6 +225,29 @@ function formatBackupStamp(d = new Date()): string {
   return `${d.getFullYear()}${pad2(d.getMonth() + 1)}${pad2(d.getDate())}-${pad2(d.getHours())}${pad2(d.getMinutes())}${pad2(d.getSeconds())}`;
 }
 
+/** 临时文件（随机后缀、排他创建）+ fsync 文件 + rename + fsync 目录：
+ *  断电后已确认的数据不回退。 */
+function writeFileAtomic(file: string, content: string): void {
+  const tmp = `${file}.tmp-${process.pid}-${Math.random().toString(36).slice(2, 10)}`;
+  try {
+    const fd = fs.openSync(tmp, "wx", 0o600);
+    try {
+      fs.writeFileSync(fd, content);
+      fs.fsyncSync(fd);
+    } finally {
+      fs.closeSync(fd);
+    }
+    fs.renameSync(tmp, file);
+    try {
+      const dirFd = fs.openSync(path.dirname(file), "r");
+      try { fs.fsyncSync(dirFd); } finally { fs.closeSync(dirFd); }
+    } catch { /* 部分文件系统不支持目录 fsync，忽略 */ }
+  } catch (err) {
+    try { fs.rmSync(tmp, { force: true }); } catch { /* ignore */ }
+    throw err;
+  }
+}
+
 export class JsonStateFile {
   private file: string;
   readonly backupDir: string;
@@ -233,8 +260,9 @@ export class JsonStateFile {
   load(): PersistedState {
     try {
       const raw = fs.readFileSync(this.file, "utf8");
-      const parsed = JSON.parse(raw) as PersistedState;
-      if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) return parsed;
+      const parsed: unknown = JSON.parse(raw);
+      // 语义损坏（结构不对/版本不符）也隔离原文件，禁止以空状态覆盖
+      return validatePersistedState(parsed);
     } catch (err) {
       const code = (err as NodeJS.ErrnoException).code;
       if (code !== "ENOENT") {
@@ -249,14 +277,7 @@ export class JsonStateFile {
 
   save(state: PersistedState): void {
     fs.mkdirSync(path.dirname(this.file), { recursive: true });
-    const tmp = `${this.file}.tmp-${process.pid}`;
-    try {
-      fs.writeFileSync(tmp, JSON.stringify(state), { mode: 0o600 });
-      fs.renameSync(tmp, this.file);
-    } catch (err) {
-      try { fs.rmSync(tmp, { force: true }); } catch { /* ignore */ }
-      throw err;
-    }
+    writeFileAtomic(this.file, JSON.stringify(state));
   }
 
   resolveBackupPath(name: string): string | null {
@@ -264,6 +285,9 @@ export class JsonStateFile {
     const baseDir = path.resolve(this.backupDir);
     const resolved = path.resolve(baseDir, name);
     if (!resolved.startsWith(baseDir + path.sep)) return null;
+    try {
+      if (fs.existsSync(resolved) && fs.lstatSync(resolved).isSymbolicLink()) return null;
+    } catch { return null; }
     return resolved;
   }
 
@@ -278,15 +302,7 @@ export class JsonStateFile {
       fullPath = path.join(this.backupDir, name);
       seq++;
     }
-    const content = JSON.stringify(state, null, 2);
-    const tmp = `${fullPath}.tmp-${process.pid}`;
-    try {
-      fs.writeFileSync(tmp, content, { mode: 0o600 });
-      fs.renameSync(tmp, fullPath);
-    } catch (err) {
-      try { fs.rmSync(tmp, { force: true }); } catch { /* ignore */ }
-      throw err;
-    }
+    writeFileAtomic(fullPath, JSON.stringify(state, null, 2));
     this.pruneBackups();
     const stat = fs.statSync(fullPath);
     return {

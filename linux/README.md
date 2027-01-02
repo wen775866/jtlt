@@ -78,12 +78,15 @@ C 盘剩余、系统盘未分配空间、BitLocker 状态、快速启动状态�
 
 1. 下载 Debian ISO（推荐 Debian 12/13，netinst 或 live 版均可），
    并记下官网公布的 SHA256。
-2. 运行刷机工具 `jtlt-flasher.exe`（在仓库 Actions 构建产物或 Release 里下载），
+2. 运行刷机工具 `jtlt-flasher.exe`（在仓库 Release 的 `flasher-latest` 里下载，
+   仅 64 位 Windows）。工具未做代码签名，Windows 会弹蓝色拦截
+   「Windows 已保护你的电脑」：点「更多信息」→「仍要运行」。
    它会要求管理员权限。先在「① 双系统分区向导」确认分区就绪，
    再切到「② 制作启动盘」。
 3. 选 U 盘（工具只列可移动 USB 磁盘，系统盘不会出现）、选 ISO、
-   可选填 SHA256 先校验，确认两次后写入。
-   **写入会清空 U 盘全部数据。**
+   可选填 SHA256 先校验，确认两次后写入，写完会自动读回校验。
+   **写入会清空 U 盘全部数据。**写完 Windows 若弹出
+   「使用驱动器前需要格式化」，千万别点格式化，点「取消」。
 
 ## 第 2 步：安装 Debian（双系统）
 
@@ -110,11 +113,18 @@ C 盘剩余、系统盘未分配空间、BitLocker 状态、快速启动状态�
 ## 第 3 步：一条命令装后端（Debian 里做）
 
 ```bash
-sudo apt update && sudo apt install -y git
+sudo apt update && sudo apt install -y git ca-certificates curl
 git clone https://github.com/wen775866/jtlt.git
 cd jtlt
 sudo bash linux/install.sh
 ```
+
+> 若 `sudo` 报 command not found 或不在 sudoers（装 Debian 时设了 root
+> 密码就会这样）：先 `su -` 切到 root，执行
+> `apt install -y sudo && usermod -aG sudo 你的用户名`，退出重新登录后再跑上面命令；
+> 或者全程用 root 执行（去掉 sudo）。
+> 脚本需要能访问 GitHub/NodeSource/npm；国内网络慢时可加镜像：
+> `JTLT_NPM_REGISTRY=https://registry.npmmirror.com sudo -E bash linux/install.sh`
 
 脚本会：装 Node.js 22（已有新版则跳过）、把代码放到 `/opt/jtlt`、
 建数据目录 `/var/lib/jtlt`、注册 systemd 服务（开机自启、崩溃自动重启），
@@ -122,7 +132,8 @@ sudo bash linux/install.sh
 
 ## 第 4 步：绑定 APK
 
-1. 看首次配对码：`journalctl -u jtlt -n 30 --no-pager`
+1. 看首次配对码：`journalctl -u jtlt --no-pager | grep 配对码 | tail -1`
+   （配对码 30 分钟过期；过期就 `sudo systemctl restart jtlt` 再看新码）
 2. 家人手机连同一个 WiFi，APK 设置里填 `小主机IP:3000` 和配对码绑定。
 3. 第一个绑定的设备自动成为管理员，其他家人由管理员生成配对码加入。
 4. 建议在路由器里给小主机固定局域网 IP，避免重启后地址变化。
@@ -141,7 +152,9 @@ sudo bash /opt/jtlt/linux/install.sh   # 更新到最新代码并重启
 
 刷机工具向导里有硬性检查清单：备份、BitLocker 恢复密钥、关快速启动、
 接通电源、磁盘健康、固件/分区表匹配、分区红线等未全部勾选时，
-**禁止写入启动盘**。检测不到状态的项目必须手动核对后勾选。
+**禁止写入启动盘**。其中快速启动未关、磁盘健康异常、固件/分区表组合
+不正常这三项由工具自动检测，检测报红时光勾选也没用，必须处理后
+点「重新检测」；检测不到状态的项目必须手动核对后勾选。
 
 | 顺序 | 目的 | 操作 | 成功标志 | 失败停在哪 |
 | --- | --- | --- | --- | --- |
@@ -173,3 +186,23 @@ sudo bash /opt/jtlt/linux/install.sh   # 更新到最新代码并重启
 5. **立即停止并联系卖家，不要继续点**：提示分区表损坏、硬盘异响或
    BIOS 里检测不到硬盘、BitLocker 密钥丢失、没备份却提示格式化、
    磁盘健康警告。继续操作可能把可恢复变成不可恢复。
+
+## 可选：离线语音转文字（ASR）
+
+默认不装语音引擎（保持低配机轻量）。管理员想启用时在小主机上：
+
+```bash
+cd /opt/jtlt && sudo npm install sherpa-onnx-node
+# 下载模型（约 79MB）并解压到 /opt/jtlt-models
+sudo mkdir -p /opt/jtlt-models && cd /opt/jtlt-models
+sudo curl -LO https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models/sherpa-onnx-paraformer-zh-small-2024-03-09.tar.bz2
+sudo tar -xjf sherpa-onnx-paraformer-zh-small-2024-03-09.tar.bz2
+echo 'ASR_MODEL_DIR=/opt/jtlt-models/sherpa-onnx-paraformer-zh-small-2024-03-09' | sudo tee /etc/jtlt.env
+sudo systemctl restart jtlt
+```
+
+内存账：2 线程识别峰值约 173MB，2GB 机器可用，识别串行排队。
+注意：重跑 `linux/install.sh` 更新代码会用 `npm ci` 重装依赖，
+`sherpa-onnx-node` 会被清掉，更新后需重装一次。
+目前后端接口 `/api/asr`（16kHz PCM16 WAV，base64，最长 20 秒）已接通；
+APK/网页的录音按钮还没接，界面仍提示先用文字输入，不会假装识别。

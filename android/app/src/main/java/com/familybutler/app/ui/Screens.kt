@@ -1419,7 +1419,7 @@ private fun PersonalSettingsCard(
                 }
             }
             Text(
-                "家庭 AI 管家 v0.3.3 · 数据保存在家里设备上。",
+                "家庭 AI 管家 v0.3.4 · 数据保存在家里设备上。",
                 fontSize = 12.sp,
                 color = MaterialTheme.colorScheme.onSurfaceVariant
             )

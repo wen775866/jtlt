@@ -19,7 +19,7 @@ node --version
 node -e 'const [M,m]=process.versions.node.split(".").map(Number); if (M<22||(M===22&&m<18)) { console.error("需要 Node.js 22.18 及以上，当前版本:", process.versions.node); process.exit(1); }'
 
 echo "== 2/4 安装后端依赖（只有 express，纯 JS 无需编译）=="
-npm install --omit=dev
+npm ci --omit=dev
 
 echo "== 3/4 准备数据目录和启动脚本 =="
 mkdir -p "$DATA_DIR" "$HOME/.termux/boot"

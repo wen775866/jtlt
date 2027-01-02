@@ -48,7 +48,7 @@ class ReminderWorker(
         } catch (e: Exception) {
             // 网络不通（小主机离线/WiFi 切换等）：交给 WorkManager 退避重试
             return Result.retry()
-        } ?: return Result.retry()
+        } ?: return Result.success() // 401/403 等业务错误：重试不会好，等重新绑定
 
         if (!json.optBoolean("ok")) {
             // 绑定失效等业务错误重试也不会好，等下个周期/用户重新绑定
@@ -89,6 +89,13 @@ class ReminderWorker(
         ) return false
         val mgr = context.getSystemService(Context.NOTIFICATION_SERVICE)
             as? NotificationManager ?: return false
+        // 用户在系统设置里关了本应用通知/渠道时 notify() 会静默丢弃：
+        // 此时返回 false 不 ack，等打开应用时前台弹窗还能看到，不静默丢失
+        if (!mgr.areNotificationsEnabled()) return false
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            val channel = mgr.getNotificationChannel(CHANNEL_ID)
+            if (channel != null && channel.importance == NotificationManager.IMPORTANCE_NONE) return false
+        }
         val openIntent = Intent(context, MainActivity::class.java).apply {
             flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP
         }

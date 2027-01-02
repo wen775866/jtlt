@@ -99,7 +99,7 @@ export class AuthStore {
     if (snapshot) {
       this.nextDeviceId = snapshot.nextDeviceId || 1;
       this.nextCodeId = snapshot.nextCodeId || 1;
-      for (const d of snapshot.devices || []) this.devices.set(d.id, d);
+      for (const d of snapshot.devices || []) this.devices.set(d.id, { ...d, revoked_at: d.revoked_at ?? null });
       this.codes = snapshot.codes || [];
       this.lockedUntilMs = snapshot.lockedUntilMs || 0;
     }

@@ -16,12 +16,14 @@
 
 ## 安装（一条命令）
 
-先把代码弄到手机上，二选一：
+在 Termux 里粘贴这一条（仓库已公开，不需要账号；全新 Termux 没有 git，
+这条命令会先装 git 再拉代码）：
 
-- 卖方给了代码包：解压后在 Termux 里进入代码目录；
-- 有仓库权限：在 Termux 里 `git clone <仓库地址>` 后进入目录。
-  注意本仓库是私有仓库，客户没有权限时不要把账号密码给客户，
-  应由卖方提供代码包或只读部署方式。
+```bash
+pkg update -y && pkg install -y git && git clone https://github.com/wen775866/jtlt.git && cd jtlt
+```
+
+（卖方给了代码包的，解压后在 Termux 里进入代码目录即可。）
 
 然后运行：
 
@@ -47,6 +49,8 @@ bash termux/start.sh
 
 家人打开 APK → 设置 → 填 `192.168.1.10:3000`（换成屏幕上打印的 IP）和
 6 位配对码绑定。第一个绑定的自动成为管理员，之后由管理员生成配对码给其他家人。
+配对码 30 分钟过期；过期了在 Termux 里按 `Ctrl+C` 停掉、重跑
+`bash termux/start.sh`，屏幕会打印新码。
 
 停止后端：在 Termux 窗口按 `Ctrl+C`。
 

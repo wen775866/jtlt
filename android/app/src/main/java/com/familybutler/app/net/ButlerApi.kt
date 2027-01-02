@@ -203,8 +203,13 @@ class ButlerApi(
             if (host.isBlank()) return false
             if (url.protocol == "https") return true
             if (url.protocol != "http") return false
+            // 拒绝非规范数字 IP（134744072、0x08080808、010.0.0.1 等）：
+            // 校验层与连接层解析不一致会被用来把令牌明文发到公网
+            if (host.all { it.isDigit() } || host.startsWith("0x")) return false
             if (host == "localhost" || host.endsWith(".local") ||
-                host.endsWith(".ts.net") || !host.contains('.') && !host.contains(':')
+                host.endsWith(".ts.net") ||
+                (!host.contains('.') && !host.contains(':') &&
+                    host.all { it.isLetter() || it == '-' })
             ) return true
             if (host == "::1" || host.startsWith("fe80:") ||
                 host.startsWith("fc") && host.contains(':') ||
@@ -212,6 +217,7 @@ class ButlerApi(
             ) return true
             val parts = host.split('.')
             if (parts.size != 4) return false
+            if (parts.any { it.length > 1 && it.startsWith("0") }) return false
             val octets = parts.map { it.toIntOrNull() ?: return false }
             if (octets.any { it !in 0..255 }) return false
             val (a, b) = octets

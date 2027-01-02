@@ -1,12 +1,12 @@
 {
   "name": "family-butler-jtlt",
   "private": true,
-  "version": "0.3.3",
+  "version": "0.3.4",
   "type": "module",
   "scripts": {
     "dev": "tsx server.ts",
     "build": "vite build",
-    "start": "NODE_ENV=production node server.ts",
+    "start": "node server.ts",
     "lint": "tsc --noEmit",
     "test:backend": "node tests/backend-smoke.mjs"
   },

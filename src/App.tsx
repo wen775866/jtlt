@@ -87,10 +87,15 @@ export function App() {
     const api = fromPrefs();
     setDueBusy(true);
     try {
-      if (mode === "postpone") {
-        await api.postponeReminder(activeDue.id, 10);
-      } else if (mode === "complete") {
-        await api.completeReminder(activeDue.id);
+      // 推迟/完成失败时绝不 ack：ack 会让后端不再投递，提醒就被吞了
+      if (mode !== "ack") {
+        const r = mode === "postpone"
+          ? await api.postponeReminder(activeDue.id, 10)
+          : await api.completeReminder(activeDue.id);
+        if (r.error || r.data?.ok !== true) {
+          window.alert("操作失败，提醒还在，请检查小主机连接后重试");
+          return;
+        }
       }
       await api.ackReminder(activeDue.id, activeDue.trigger_at);
       setDueQueue((prev) => prev.filter((r) => !(r.id === activeDue.id && r.trigger_at === activeDue.trigger_at)));

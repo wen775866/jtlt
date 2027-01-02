@@ -13,6 +13,8 @@
 ├── backend/                 # 后端逻辑：鉴权、提醒/群聊存储、提醒解析、系统检测
 ├── server.ts                # Express 后端入口（默认端口 3000，绑定 0.0.0.0）
 ├── src/                     # 网页前端（React，开发/可选托管）
+├── linux/                   # Linux 小主机一键安装脚本与双系统说明
+├── windows-flasher/         # Windows 刷机工具源码（制作 Linux 启动盘 EXE）
 ├── termux/                  # 闲置手机 Termux 部署脚本与说明
 ├── tests/                   # 后端冒烟测试
 └── .github/workflows/       # CI：网页构建检查 + Android 正式签名 APK 发布
@@ -20,9 +22,10 @@
 
 ## 部署方式一：闲置手机（Termux，推荐给没有小主机的家庭）
 
-闲置安卓手机装 Termux，把代码弄到手机上后运行：
+闲置安卓手机装 Termux，在 Termux 里粘贴：
 
 ```bash
+pkg update -y && pkg install -y git && git clone https://github.com/wen775866/jtlt.git && cd jtlt
 bash termux/install.sh
 bash termux/start.sh
 ```
@@ -31,9 +34,13 @@ bash termux/start.sh
 家人 APK 设置里填地址和配对码绑定。详细步骤、开机自启、固定 IP、
 常见问题见 [termux/README.md](termux/README.md)。
 
-## 部署方式二：Linux 小主机
+## 部署方式二：Linux 小主机（推荐一键安装）
 
-需要 Node.js 22.18+。生产模式只依赖 express（纯 JS，无原生编译）：
+Debian/Ubuntu 小主机一条命令装好（自动装 Node、写 systemd 开机自启、
+健康检查）：先 clone 本仓库，再 `sudo bash linux/install.sh`，
+完整步骤见 [linux/README.md](linux/README.md)。
+
+手动方式（备选）：需要 Node.js 22.18+。生产模式只依赖 express（纯 JS，无原生编译）：
 
 ```bash
 npm install --omit=dev
@@ -95,7 +102,7 @@ npm run test:backend   # 后端冒烟测试：配对/提醒/群聊/重启持久�
 | 数据落盘、手动备份与恢复、审计日志 | 已实现 | 恢复前深度校验，损坏备份拒绝恢复 |
 | 网页前端（管家/聊天/家人/设置） | 已实现 | 有 `dist/` 时后端托管，没有时只跑 API |
 | Android 后台提醒（WorkManager 周期拉取到时提醒） | 待真机验证 | 代码已接入，需真机验证后台存活、通知权限与厂商省电策略 |
-| 语音转文字（ASR） | 待接通 | 接口预留，未内置离线引擎；未配置模型时明确返回未就绪，先用文字输入 |
+| 语音转文字（ASR） | 后端可选接通，客户端录音待接 | 管理员装 sherpa-onnx-node 并配 paraformer-zh-small 模型后 `/api/asr` 可用（见 linux/README.md）；未配置时明确返回 503 待接通，APK/网页语音按钮仍提示先用文字 |
 | 文件共享、密码保险箱、家庭相册、影视库、智能家居、下载机 | 规划中 | 尚未提供，服务目录中标注「规划中」且不可勾选 |
 | 服务自动安装/重启/卸载（Docker 部署等） | 规划中 | 目前只保存服务方案配置，未真正执行安装动作 |
 

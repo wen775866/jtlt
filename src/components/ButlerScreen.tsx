@@ -90,7 +90,9 @@ export function ButlerScreen({ bindingVersion = 0 }: { bindingVersion?: number }
         const cpuPart = cpu > 0 ? `CPU ${cpu}核` : "CPU 未知";
         const archPart = arch ? `(${arch})` : "";
         setStatusText(
-          `小主机在线 · 待触发提醒 ${pending} 条\n${cpuPart}${archPart} · 可用内存 ${memAvail}/${memTotal} · 磁盘剩余 ${diskFree}`,
+          sys
+            ? `小主机在线 · 待触发提醒 ${pending} 条\n${cpuPart}${archPart} · 可用内存 ${memAvail}/${memTotal} · 磁盘剩余 ${diskFree}`
+            : `小主机在线 · 待触发提醒 ${pending} 条`,
         );
       } else if (!error && data?.error === "unauthorized") {
         setStatusText("登录已失效，请去「设置」重新绑定小主机");

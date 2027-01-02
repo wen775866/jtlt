@@ -202,6 +202,13 @@ try {
   const ackByTarget = await api("POST", `/api/reminders/${byIdRid}/ack`, memberToken, {});
   assert(ackByTarget.json.ok === true, "target device can ack own reminder");
 
+  // ack 不能提前确认未来提醒（会永久抑制投递）
+  const futureRem = await api("POST", "/api/reminders", adminToken, {
+    target: "爸爸", matter: "未来提醒", trigger_at: "2099-01-01T09:00:00", confirmed: true,
+  });
+  const ackFuture = await api("POST", `/api/reminders/${futureRem.json.reminder.id}/ack`, adminToken, {});
+  assert(ackFuture.status === 409 && ackFuture.json.error === "reminder_not_due", "ack future reminder rejected 409");
+
   // 目标不存在 / ID 不存在 / 同名多个
   const targetMissing = await api("POST", "/api/reminders", adminToken, {
     target: "不存在的人", matter: "x", trigger_at: trigger, confirmed: true,
@@ -211,12 +218,10 @@ try {
     target_device_id: 99999, matter: "x", trigger_at: trigger, confirmed: true,
   });
   assert(targetIdMissing.status === 400 && targetIdMissing.json.error === "target_not_found", "unknown target_device_id rejected 400");
-  await api("POST", `/api/devices/${thirdId}/rename`, adminToken, { user: "妈妈" });
-  const ambiguous = await api("POST", "/api/reminders", adminToken, {
-    target: "妈妈", matter: "x", trigger_at: trigger, confirmed: true,
-  });
-  assert(ambiguous.status === 400 && ambiguous.json.error === "ambiguous_target", "duplicate nickname target rejected 400 ambiguous");
-  await api("POST", `/api/devices/${thirdId}/rename`, adminToken, { user: "孩子" });
+  const dupRename = await api("POST", `/api/devices/${thirdId}/rename`, adminToken, { user: "妈妈" });
+  assert(dupRename.status === 409 && dupRename.json.error === "nickname_taken", "duplicate nickname rename rejected 409");
+  const reservedRename = await api("POST", `/api/devices/${thirdId}/rename`, adminToken, { user: "全家" });
+  assert(reservedRename.status === 409, "reserved nickname rejected 409");
 
   // 全家提醒：target_device_id = null，成员可见
   const familyRem = await api("POST", "/api/reminders", adminToken, {
@@ -251,6 +256,14 @@ try {
     action: "install_service", confirmed: true, selected: ["ai_reminder", "files"],
   });
   assert(saveUnimpl.status === 400 && saveUnimpl.json.error === "service_not_implemented", "unimplemented service save rejected 400");
+
+  // ASR 可选接通：测试环境没装引擎/没配模型，必须明确 503 待接通，不假成功
+  const asrStatus = await api("GET", "/api/asr/status", adminToken);
+  assert(asrStatus.json.ok && asrStatus.json.ready === false && asrStatus.json.reason, "asr status reports not ready with reason");
+  const asrTry = await api("POST", "/api/asr", adminToken, { audio_base64: Buffer.from("not-a-wav").toString("base64") });
+  assert(asrTry.status === 503 && asrTry.json.error === "asr_not_ready", "asr unconfigured returns 503 not fake success");
+  const asrNoAuth = await api("GET", "/api/asr/status", null);
+  assert(asrNoAuth.status === 401, "asr status requires auth");
 
   // 重复提醒逾期完成：推进到未来下一次（daily / monthly）
   const tenDaysAgo = new Date(Date.now() - 10 * 86400_000).toISOString().slice(0, 19);

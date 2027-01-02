@@ -32,11 +32,13 @@ import type { AuthSnapshot } from "./backend/auth.ts";
 import { JsonStateFile } from "./backend/persist.ts";
 import type { PersistedState, SavedServiceConfig } from "./backend/persist.ts";
 import { detectSystem, recommendServices, SERVICES } from "./backend/systemInfo.ts";
+import { AsrError, asrStatus, transcribeWav } from "./backend/asr.ts";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const PORT = Number.parseInt(process.env.PORT || "3000", 10) || 3000;
 const MAX_BODY_BYTES = 1024 * 1024;
-const ASR_AUDIO_DIR = process.env.ASR_AUDIO_DIR || "";
+// 可选离线语音：装 sherpa-onnx-node 并把 ASR_MODEL_DIR 指向模型目录才启用，
+// 未启用时 /api/asr 明确返回 503，不假装识别（见 backend/asr.ts）。
 const ASR_MODEL_DIR = process.env.ASR_MODEL_DIR || "";
 const ALLOWED_CORS_ORIGINS = new Set(
   (process.env.CORS_ORIGINS || "")
@@ -185,7 +187,17 @@ function validateTriggerAt(value: unknown): string {
   if (typeof value !== "string") throw new BadRequest("invalid_trigger_at");
   const d = new Date(value);
   if (Number.isNaN(d.getTime())) throw new BadRequest("invalid_trigger_at");
-  return value;
+  // 无时区的本地时间逐项核对，拒绝 2027-02-30 这类被 JS 滚动成 3 月的日期
+  const m = value.match(/^(\d{4})-(\d{2})-(\d{2})[T ](\d{2}):(\d{2})(?::(\d{2}))?$/);
+  if (m) {
+    const [, y, mo, da, h, mi, se] = m.map(Number) as unknown as number[];
+    if (
+      d.getFullYear() !== y || d.getMonth() + 1 !== mo || d.getDate() !== da ||
+      d.getHours() !== h || d.getMinutes() !== mi || d.getSeconds() !== (se || 0)
+    ) throw new BadRequest("invalid_trigger_at");
+  }
+  // 统一规范化为小主机本地 ISO：带 Z/+08:00 的输入不再按字符串误判到期
+  return nowLocalIso(d);
 }
 
 function validateRepeat(value: unknown): string | null {
@@ -240,6 +252,10 @@ function canManageReminder(existing: ReminderRecord, device: AuthedDevice): bool
 /** 列表可见性：管理员全部；成员只看自己创建 / 发给自己 / 全家的提醒。 */
 function canSeeReminder(existing: ReminderRecord, device: AuthedDevice): boolean {
   if (device.role === "admin") return true;
+  // 未确认草稿只有创建人能看，目标不能替创建人确认/编辑
+  if (existing.status === "pending") {
+    return reminderCreatedBy(existing, device.id, device.user);
+  }
   return (
     reminderCreatedBy(existing, device.id, device.user) ||
     reminderTargetsDevice(existing, device.id, device.user)
@@ -339,17 +355,19 @@ function asBodyObj(req: Request): Record<string, unknown> {
   return {};
 }
 
-function wrap(fn: (req: Request, res: Response) => void) {
+function wrap(fn: (req: Request, res: Response) => void | Promise<void>) {
   return (req: Request, res: Response) => {
-    try {
-      fn(req, res);
-    } catch (err) {
+    const onError = (err: unknown) => {
       if (res.headersSent) {
         console.error(`[error] ${req.method} ${req.path}（响应已发送）:`, err);
         return;
       }
       if (err instanceof BadRequest) {
         res.status(err.code).json({ ok: false, error: err.errorCode });
+        return;
+      }
+      if (err instanceof AsrError) {
+        res.status(err.status).json({ ok: false, error: err.code, message: err.message });
         return;
       }
       if (lastSaveError !== null && err === lastSaveError) {
@@ -362,14 +380,20 @@ function wrap(fn: (req: Request, res: Response) => void) {
       }
       console.error(`[error] ${req.method} ${req.path}:`, err);
       res.status(500).json({ ok: false, error: "internal_error" });
+    };
+    try {
+      const result = fn(req, res);
+      if (result instanceof Promise) result.catch(onError);
+    } catch (err) {
+      onError(err);
     }
   };
 }
 
 const app = express();
-app.use(express.json({ limit: MAX_BODY_BYTES }));
 
 // 可选白名单 CORS（仅在显式配置 CORS_ORIGINS 时开启，绝不使用通配符 *）
+// 放在 body 解析之前，413/JSON 错误响应也带 CORS 头，浏览器端能读到错误
 app.use((req, res, next) => {
   const origin = req.headers.origin;
   if (origin && ALLOWED_CORS_ORIGINS.has(origin)) {
@@ -384,6 +408,8 @@ app.use((req, res, next) => {
   }
   next();
 });
+
+app.use(express.json({ limit: MAX_BODY_BYTES }));
 
 // 处理 body-parser 的 JSON 错误 / 413 错误
 app.use((err: unknown, _req: Request, res: Response, next: NextFunction) => {
@@ -406,6 +432,13 @@ app.get("/api/health", (_req, res) => {
   res.json({ ok: true, service: "family-butler", port: PORT });
 });
 
+/** 昵称唯一且不能占用保留词，防止冒充家人或让提醒目标解析失效。 */
+function nicknameProblem(user: string, exceptId?: number): string | null {
+  if (user === "全家" || user === "我") return "昵称不能用「全家」或「我」，换一个吧";
+  const taken = authStore.listFamily().some((m) => m.user === user && m.id !== exceptId);
+  return taken ? `已经有家人叫「${user}」了，换个昵称再绑定` : null;
+}
+
 // 唯一免令牌业务接口：配对换令牌
 app.post(
   "/api/pair",
@@ -414,6 +447,11 @@ app.post(
     const code = requireStr(data, "code", 20, true)!.trim();
     const deviceName = (requireStr(data, "device_name", 100) || "").trim() || "手机";
     const user = (requireStr(data, "user", 50) || "").trim() || "家人";
+    const nickProblem = nicknameProblem(user);
+    if (nickProblem) {
+      res.status(409).json({ ok: false, error: "nickname_taken", message: nickProblem });
+      return;
+    }
     const [token, result] = authStore.pair(code, deviceName, user);
     if (token === null || typeof result === "string") {
       if (result === "pairing_locked") {
@@ -531,6 +569,12 @@ app.post(
     }
     const data = asBodyObj(req);
     const user = requireStr(data, "user", 50, true)!.trim();
+    if (!user) throw new BadRequest("invalid_user");
+    const nickProblem = nicknameProblem(user, id);
+    if (nickProblem) {
+      res.status(409).json({ ok: false, error: "nickname_taken", message: nickProblem });
+      return;
+    }
     const prev = authStore.getDevice(id);
     const [dev, err] = authStore.rename(id, user);
     if (err || !dev) {
@@ -588,12 +632,13 @@ app.get(
   wrap((req, res) => {
     const device = requireAuth(req, res);
     if (!device) return;
-    const pendingCount =
-      reminderStore.list("confirmed").length + reminderStore.list("triggered").length;
+    const visible = [...reminderStore.list("confirmed"), ...reminderStore.list("triggered")]
+      .filter((r) => canSeeReminder(r, device));
     res.json({
       ok: true,
-      system: detectSystem(),
-      reminders_pending: pendingCount,
+      // 主机系统信息只给管理员；普通成员只看与自己相关的待处理数量
+      system: device.role === "admin" ? detectSystem() : null,
+      reminders_pending: visible.length,
       device,
     });
   }),
@@ -805,7 +850,7 @@ app.post(
     if (!triggerRaw) throw new BadRequest("trigger_at_required");
     const trigger = validateTriggerAt(triggerRaw);
     const repeat = validateRepeat(data.repeat || parsed?.repeat);
-    const confirmed = Boolean(data.confirmed);
+    const confirmed = data.confirmed === true;
     if (!allowRate("reminder_create", device.id, 30, 60_000)) {
       rateLimited(res);
       return;
@@ -845,6 +890,10 @@ const handleUpdateReminder = wrap((req, res) => {
       error: "forbidden",
       message: "只能操作自己创建或发给自己的提醒",
     });
+    return;
+  }
+  if (existing.status === "done" || existing.status === "cancelled") {
+    res.status(409).json({ ok: false, error: "reminder_closed", message: "这条提醒已完成或已取消，不能编辑" });
     return;
   }
   const data = asBodyObj(req);
@@ -918,15 +967,23 @@ app.post(
       return;
     }
     if (
-      action === "postpone" &&
       existing &&
-      (existing.status === "done" || existing.status === "cancelled")
+      (existing.status === "done" || existing.status === "cancelled") &&
+      ["postpone", "confirm", "complete", "cancel"].includes(action)
     ) {
       res.status(409).json({
         ok: false,
         error: "reminder_closed",
-        message: "这条提醒已完成或已取消，不能推迟",
+        message: "这条提醒已完成或已取消，不能再操作",
       });
+      return;
+    }
+    // 确认草稿只能创建人/管理员，目标不能替创建人确认
+    if (
+      action === "confirm" && existing && device.role !== "admin" &&
+      !reminderCreatedBy(existing, device.id, device.user)
+    ) {
+      res.status(403).json({ ok: false, error: "forbidden", message: "只有创建人能确认这条提醒" });
       return;
     }
 
@@ -936,7 +993,16 @@ app.post(
         data.trigger_at !== undefined && data.trigger_at !== null
           ? validateTriggerAt(data.trigger_at)
           : null;
-      rem = reminderStore.ack(device.id, rid, triggerAt);
+      const acked = reminderStore.ack(device.id, rid, triggerAt);
+      if (acked === "not_due") {
+        res.status(409).json({
+          ok: false,
+          error: "reminder_not_due",
+          message: "这条提醒还没到时间或已处理，不能提前确认",
+        });
+        return;
+      }
+      rem = acked;
     } else if (action === "confirm") {
       rem = reminderStore.confirm(rid);
     } else if (action === "complete") {
@@ -950,6 +1016,9 @@ app.post(
         throw new BadRequest("postpone_needs_trigger_at_or_delay");
       }
       const triggerAt = hasTrigger ? validateTriggerAt(data.trigger_at) : null;
+      if (triggerAt && triggerAt <= nowLocalIso()) {
+        throw new BadRequest("postpone_to_past");
+      }
       const delay = hasDelay ? validateDelay(data.delay) : null;
       rem = reminderStore.postpone(rid, triggerAt, delay);
     } else {
@@ -969,7 +1038,7 @@ app.get(
   "/api/services/recommend",
   wrap((req, res) => {
     const device = requireAuth(req, res);
-    if (!device) return;
+    if (!device || !requireAdmin(device, res)) return;
     let mem: number | null = null;
     if (req.query.mem_gb !== undefined) {
       mem = validateMemGb(Number(req.query.mem_gb));
@@ -987,7 +1056,7 @@ app.post(
   "/api/services/recommend",
   wrap((req, res) => {
     const device = requireAuth(req, res);
-    if (!device) return;
+    if (!device || !requireAdmin(device, res)) return;
     const data = asBodyObj(req);
     const mem =
       data.mem_gb !== undefined && data.mem_gb !== null ? validateMemGb(data.mem_gb) : null;
@@ -1210,34 +1279,32 @@ app.delete(
   }),
 );
 
-app.post(
-  "/api/asr",
-  wrap((req, res) => {
+app.get(
+  "/api/asr/status",
+  wrap(async (req, res) => {
     const device = requireAuth(req, res);
     if (!device) return;
+    const status = await asrStatus(ASR_MODEL_DIR);
+    res.json({ ok: true, ...status });
+  }),
+);
+
+app.post(
+  "/api/asr",
+  wrap(async (req, res) => {
+    const device = requireAuth(req, res);
+    if (!device) return;
+    // 语音识别吃 CPU/内存：每设备 60 秒最多 10 次，低配机防刷爆
+    if (!allowRate("asr", device.id, 10, 60_000)) {
+      rateLimited(res);
+      return;
+    }
     const data = asBodyObj(req);
-    requireStr(data, "audio_path", 500, true);
-    if (!ASR_AUDIO_DIR) {
-      res.status(503).json({
-        ok: false,
-        error: "audio_dir_not_configured",
-        message: "语音上传目录未配置",
-      });
-      return;
-    }
-    if (!ASR_MODEL_DIR) {
-      res.status(503).json({
-        ok: false,
-        error: "model_not_configured",
-        message: "未配置语音模型：请设置 ASR_MODEL_DIR 指向 paraformer-zh-small int8 模型目录",
-      });
-      return;
-    }
-    res.status(503).json({
-      ok: false,
-      error: "sherpa_onnx_not_installed",
-      message: "Web 环境暂未内置 sherpa-onnx 离线语音引擎，先用文字输入",
-    });
+    const audioBase64 = requireStr(data, "audio_base64", 900_000, true);
+    const wav = Buffer.from(audioBase64!, "base64");
+    if (wav.length === 0) throw new BadRequest("invalid_audio");
+    const { text } = await transcribeWav(ASR_MODEL_DIR, wav);
+    res.json({ ok: true, text });
   }),
 );
 
@@ -1250,9 +1317,13 @@ async function startServer() {
   const hasDist = fs.existsSync(path.join(distPath, "index.html"));
   // 生产模式（小主机/Termux）不依赖 vite 等 devDependency：
   // 有 dist 就托管网页前端，没有就只跑 API（APK 直连即可）。
-  const isProd =
-    process.env.NODE_ENV === "production" ||
-    (hasDist && process.env.npm_lifecycle_event !== "dev");
+  // 只有显式开发（npm run dev / NODE_ENV=development）才加载 vite；
+  // 其余一律生产模式，Windows 上 npm start / 直接 node server.ts 都能跑，
+  // 没装 devDependency、没有 dist 时也不会去 import vite 而崩。
+  const isDev =
+    process.env.npm_lifecycle_event === "dev" ||
+    process.env.NODE_ENV === "development";
+  const isProd = !isDev;
 
   if (isProd) {
     if (hasDist) {

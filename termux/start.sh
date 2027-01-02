@@ -17,7 +17,9 @@ log() { echo "[$(date '+%Y-%m-%d %H:%M:%S')] $*"; }
 # 已有守护在跑就不要重复启动，避免端口冲突
 if [ -f "$PID_FILE" ]; then
   OLD_PID="$(cat "$PID_FILE" 2>/dev/null || true)"
-  if [[ "$OLD_PID" =~ ^[0-9]+$ ]] && kill -0 "$OLD_PID" 2>/dev/null; then
+  # PID 复用防护：进程 cmdline 不是本守护脚本就当残留文件，不误拒启动
+  if [[ "$OLD_PID" =~ ^[0-9]+$ ]] && kill -0 "$OLD_PID" 2>/dev/null && \
+     tr '\0' ' ' < "/proc/$OLD_PID/cmdline" 2>/dev/null | grep -q "termux/start.sh"; then
     log "后端似乎已在运行（守护进程 PID $OLD_PID），不要重复启动。"
     log "如需重启：先运行 bash termux/update.sh 停旧进程，或手动 kill $OLD_PID 后再启动。"
     exit 1
@@ -52,7 +54,9 @@ echo "$$" > "$PID_FILE"
 log "启动家庭AI管家后端，端口 $PORT，数据目录 $DATA_DIR"
 log "停止：在本窗口按 Ctrl+C（正常退出不会自动重启）"
 
+FAIL_STREAK=0
 while [ "$STOP" -eq 0 ]; do
+  START_AT=$(date +%s)
   node server.ts &
   CHILD=$!
   echo "$CHILD" > "$CHILD_PID_FILE"
@@ -67,8 +71,21 @@ while [ "$STOP" -eq 0 ]; do
     log "后端正常退出（退出码 0），守护结束。"
     break
   fi
-  log "后端异常退出（退出码 $CODE），5 秒后自动重启…（Ctrl+C 可停止）"
-  sleep 5
+  # 崩溃退避：启动后 30 秒内就崩算快速失败，连续快速失败拉长间隔，
+  # 10 次还起不来就停下说清原因，别无限刷日志耗电（常见是端口被占）
+  if [ $(( $(date +%s) - START_AT )) -lt 30 ]; then
+    FAIL_STREAK=$((FAIL_STREAK + 1))
+  else
+    FAIL_STREAK=0
+  fi
+  if [ "$FAIL_STREAK" -ge 10 ]; then
+    log "后端连续快速失败 10 次，守护停止。请看上面报错：常见原因是端口 $PORT 被占用或数据目录损坏。修好后重跑 bash termux/start.sh"
+    break
+  fi
+  DELAY=$((5 * (FAIL_STREAK + 1)))
+  [ "$DELAY" -gt 60 ] && DELAY=60
+  log "后端异常退出（退出码 $CODE），$DELAY 秒后自动重启…（Ctrl+C 可停止）"
+  sleep "$DELAY"
 done
 
 rm -f "$PID_FILE" "$CHILD_PID_FILE"

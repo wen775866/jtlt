@@ -10,6 +10,7 @@ import android.os.Build
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
+import android.widget.Toast
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.result.contract.ActivityResultContracts
@@ -211,8 +212,14 @@ fun FamilyButlerApp() {
                     prefs.getString("base_url", "") ?: "",
                     prefs.getString("token", "") ?: ""
                 )
-                val afterAck: (JSONObject?, String?) -> Unit = { _, _ ->
-                    api.ackReminder(rid, triggerAt.ifBlank { null }) { _, _ ->
+                // 推迟/完成失败时绝不 ack：ack 会让后端不再投递，提醒就被吞了。
+                // 失败保留弹窗并提示，用户可重试或点「知道了」。
+                val afterAck: (JSONObject?, String?) -> Unit = { json, err ->
+                    if (err != null || json?.optBoolean("ok") != true) {
+                        main.post {
+                            Toast.makeText(context, "操作失败，提醒还在，请检查小主机连接后重试", Toast.LENGTH_LONG).show()
+                        }
+                    } else api.ackReminder(rid, triggerAt.ifBlank { null }) { _, _ ->
                         main.post {
                             val nm = context.getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager
                             nm?.cancel(if (rid.toInt() != 0) rid.toInt() else 1)
@@ -225,7 +232,7 @@ fun FamilyButlerApp() {
                 when (mode) {
                     "postpone" -> api.postponeReminder(rid, 10, afterAck)
                     "complete" -> api.completeReminder(rid, afterAck)
-                    else -> afterAck(null, null)
+                    else -> afterAck(JSONObject().put("ok", true), null)
                 }
             }
             AlertDialog(

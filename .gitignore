@@ -40,3 +40,12 @@ data/
 state.json.tmp-*
 *.corrupt-*
 *.local
+windows-flasher/bin/
+windows-flasher/obj/
+windows-flasher/publish/
+android/dist/
+*.exe
+*.iso
+.env.*
+!/.env.example
+job-logs*.txt

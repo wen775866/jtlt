@@ -213,6 +213,7 @@ function PersonalSettingsCard({
           <input
             type="text"
             value={nickname}
+            maxLength={50}
             onChange={(e) => setNickname(e.target.value)}
             placeholder="修改我的昵称"
             className="h-10 flex-1 rounded-md border border-m3-outline bg-transparent px-3 text-[14px] text-m3-on-surface focus:border-m3-primary focus:outline-none"
@@ -243,7 +244,7 @@ function PersonalSettingsCard({
       )}
 
       <div className="text-[12px] text-m3-on-surface-variant">
-        家庭 AI 管家 v0.3.3 · 所有提醒和聊天仅保存在家里设备上，不经第三方平台。
+        家庭 AI 管家 v0.3.4 · 所有提醒和聊天仅保存在家里设备上，不经第三方平台。
       </div>
 
       {notice && <p className="text-[13px] text-m3-on-surface-variant">{notice}</p>}
@@ -359,6 +360,7 @@ function BindingCard({
           <input
             type="text"
             value={nickname}
+            maxLength={50}
             onChange={(e) => setNickname(e.target.value)}
             placeholder="你的昵称，如：妈妈"
             className="h-11 w-full rounded-md border border-m3-outline bg-transparent px-3 text-[15px] text-m3-on-surface placeholder:text-m3-on-surface-variant focus:border-m3-primary focus:outline-none"
@@ -375,9 +377,16 @@ function BindingCard({
                 setNotice("公网地址必须用 https；局域网/Tailscale 地址可用 http");
               } else if (error) {
                 setNotice("连不上小主机，检查地址和 Wi-Fi 是否同一局域网");
+              } else if (data?.error === "nickname_taken") {
+                setNotice(data.message ?? "昵称已被家人占用，换一个再绑定");
               } else if (data?.ok) {
                 const base = normalizeBaseUrl(address);
                 const token = String(data.token ?? "");
+                const deviceIdCheck = (data.device as { id?: number } | undefined)?.id ?? 0;
+                if (!token || !deviceIdCheck) {
+                  setNotice("绑定返回不完整（没拿到令牌），请重试；还不行就重启后端再绑");
+                  return;
+                }
                 const user = String(data.user ?? nickname);
                 const role = String(data.role ?? "member");
                 const deviceObj = data.device as { id?: number } | undefined;

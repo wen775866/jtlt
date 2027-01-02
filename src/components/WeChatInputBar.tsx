@@ -1,4 +1,4 @@
-import { useRef, useState } from "react";
+import { useState } from "react";
 import { Keyboard, Mic, Plus, X } from "lucide-react";
 
 interface QuickAction {
@@ -13,26 +13,6 @@ interface WeChatInputBarProps {
   placeholder?: string;
 }
 
-type SpeechRecCtor = new () => {
-  lang: string;
-  interimResults: boolean;
-  maxAlternatives: number;
-  onresult: ((ev: { results: ArrayLike<ArrayLike<{ transcript: string }>> }) => void) | null;
-  onerror: (() => void) | null;
-  onend: (() => void) | null;
-  start: () => void;
-  stop: () => void;
-};
-
-function getSpeechRecognition(): SpeechRecCtor | null {
-  if (typeof window === "undefined") return null;
-  const w = window as unknown as {
-    SpeechRecognition?: SpeechRecCtor;
-    webkitSpeechRecognition?: SpeechRecCtor;
-  };
-  return w.SpeechRecognition ?? w.webkitSpeechRecognition ?? null;
-}
-
 export function WeChatInputBar({
   onSendText,
   onSendVoice,
@@ -45,7 +25,6 @@ export function WeChatInputBar({
   const [recording, setRecording] = useState(false);
   const [sending, setSending] = useState(false);
   const [showMore, setShowMore] = useState(false);
-  const recRef = useRef<InstanceType<SpeechRecCtor> | null>(null);
 
   const handleSend = async () => {
     const trimmed = text.trim();
@@ -62,56 +41,16 @@ export function WeChatInputBar({
     }
   };
 
+  // 不用浏览器 SpeechRecognition：Chrome 下音频会发到厂商云端转写，
+  // 与「数据只存家里、不经第三方」的承诺矛盾。后端离线 ASR 接口已可选接通，
+  // 客户端录音接好之前，语音按钮明确提示待接通，不假装录音。
   const startVoice = () => {
-    const Ctor = getSpeechRecognition();
-    if (!Ctor) {
-      setRecording(true);
-      return;
-    }
-    try {
-      const rec = new Ctor();
-      rec.lang = "zh-CN";
-      rec.interimResults = false;
-      rec.maxAlternatives = 1;
-      rec.onresult = (ev) => {
-        const transcript = ev.results?.[0]?.[0]?.transcript?.trim() ?? "";
-        if (transcript) {
-          setVoiceMode(false);
-          setText((prev) => (prev ? `${prev} ${transcript}` : transcript));
-          onSendVoice?.(`已转写语音：「${transcript}」，确认后点发送`);
-        }
-      };
-      rec.onerror = () => {
-        setRecording(false);
-        onSendVoice?.("语音识别失败，请改用文字或检查麦克风权限");
-      };
-      rec.onend = () => {
-        setRecording(false);
-        recRef.current = null;
-      };
-      recRef.current = rec;
-      setRecording(true);
-      rec.start();
-    } catch {
-      setRecording(false);
-      onSendVoice?.("当前浏览器不支持语音输入，请直接打字");
-    }
+    onSendVoice?.("离线语音待接通（不用云端识别，保护隐私），先用文字输入");
+    setVoiceMode(false);
   };
 
   const stopVoice = () => {
-    if (recRef.current) {
-      try {
-        recRef.current.stop();
-      } catch {
-        setRecording(false);
-      }
-      return;
-    }
-    if (recording) {
-      setRecording(false);
-      onSendVoice?.("当前环境未接通离线语音，已为你切换为文字输入");
-      setVoiceMode(false);
-    }
+    setRecording(false);
   };
 
   return (

@@ -13,5 +13,6 @@ Android 客户端骨架：Kotlin + Jetpack Compose。界面已同步空间原型
 ## 构建与发布
 - 推送到 `main`（或手动触发 `workflow_dispatch`）时，根目录 `.github/workflows/build-apk.yml` 会构建 Release APK 并发布到 `latest-release`（设为 `Latest`）。
 - 配置 `KEYSTORE_BASE64`、`KEYSTORE_PASSWORD`、`KEY_ALIAS`、`KEY_PASSWORD` 四个 GitHub Secrets 后，CI 会校验密钥有效性、使用固定正式签名输出 `family-butler-v<版本>-release.apk`，并在 Release 说明中附上签名证书 SHA-256 指纹（支持直接覆盖升级）；仅配置部分 Secrets 时 CI 会直接报错提示缺少哪一项。
-- 推送形如 `v0.3.1` 的 tag 时，会自动创建/更新对应的正式 GitHub Release。
-- 本地签名构建（在 `android/` 目录）：设置环境变量 `RELEASE_STORE_FILE`、`RELEASE_STORE_PASSWORD`、`RELEASE_KEY_ALIAS`、`RELEASE_KEY_PASSWORD` 后运行 `gradle :app:assembleRelease`（不设置时输出未签名包）。
+- 推送形如 `v0.3.4` 的 tag 时，会自动创建/更新对应的正式 GitHub Release。
+- 本地构建（在 `android/` 目录）：仓库已带 Gradle Wrapper（8.10.2），Android Studio 直接打开 `android/` 即可同步构建；命令行运行 `./gradlew :app:assembleRelease`（Windows 用 `gradlew.bat`）。
+- 本地签名构建：设置环境变量 `RELEASE_STORE_FILE`、`RELEASE_STORE_PASSWORD`、`RELEASE_KEY_ALIAS`、`RELEASE_KEY_PASSWORD` 后运行上面的命令（不设置时输出未签名包）。

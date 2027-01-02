@@ -14,7 +14,11 @@ internal sealed class PartitionWizardPanel : UserControl
     /// <summary>安全检查清单是否全部确认；未全部确认时禁止写入启动盘。</summary>
     public static bool AllConfirmed { get; private set; }
 
-    private readonly Label _detectLabel = new() { Width = 560, Height = 190, AutoSize = false };
+    /// <summary>自动检测到的硬拦截项（快速启动未关/磁盘异常/固件组合不正常）。
+    /// 检测明确报红时，光勾选清单也不能写入，必须处理后重新检测。</summary>
+    public static string DetectionBlockers { get; private set; } = "";
+
+    private readonly Label _detectLabel = new() { Width = 560, Height = 280, AutoSize = false };
     private readonly List<CheckBox> _checks = new();
     private readonly Label _checkStatus = new() { Width = 560, Height = 30, AutoSize = false, ForeColor = Color.DarkRed };
     private readonly RichTextBox _guide = new()
@@ -78,7 +82,7 @@ internal sealed class PartitionWizardPanel : UserControl
         };
         foreach (var item in checkItems)
         {
-            var cb = new CheckBox { Text = item, Width = 560, Height = 30, AutoSize = false };
+            var cb = new CheckBox { Text = item, Width = 560, AutoSize = true, MaximumSize = new Size(560, 0) };
             cb.CheckedChanged += (_, _) => UpdateCheckStatus();
             _checks.Add(cb);
             layout.Controls.Add(cb);
@@ -95,11 +99,14 @@ internal sealed class PartitionWizardPanel : UserControl
     private void UpdateCheckStatus()
     {
         var done = _checks.Count(c => c.Checked);
-        AllConfirmed = done == _checks.Count;
-        _checkStatus.Text = AllConfirmed
-            ? "✅ 检查清单全部确认，可以去「② 制作启动盘」写入。"
-            : $"⛔ 检查清单 {done}/{_checks.Count}，未全部确认前禁止写入启动盘。";
+        AllConfirmed = done == _checks.Count && DetectionBlockers.Length == 0;
+        _checkStatus.Text = DetectionBlockers.Length > 0
+            ? "⛔ 自动检测有红项未处理，禁止写入：" + DetectionBlockers + "（处理后点「重新检测」）"
+            : AllConfirmed
+                ? "✅ 检查清单全部确认，可以去「② 制作启动盘」写入。"
+                : $"⛔ 检查清单 {done}/{_checks.Count}，未全部确认前禁止写入启动盘。";
         _checkStatus.ForeColor = AllConfirmed ? Color.DarkGreen : Color.DarkRed;
+        _checkStatus.Height = DetectionBlockers.Length > 0 ? 58 : 30;
     }
 
     private async Task DetectAsync()
@@ -108,8 +115,10 @@ internal sealed class PartitionWizardPanel : UserControl
         _detectLabel.Text = "正在检测磁盘、BitLocker 和快速启动状态…";
         try
         {
-            var report = await Task.Run(Detect);
+            var (report, blockers) = await Task.Run(Detect);
+            DetectionBlockers = blockers;
             _detectLabel.Text = report;
+            UpdateCheckStatus();
         }
         catch (Exception ex)
         {
@@ -121,9 +130,10 @@ internal sealed class PartitionWizardPanel : UserControl
         }
     }
 
-    private static string Detect()
+    private static (string Report, string Blockers) Detect()
     {
         var lines = new List<string>();
+        var blockers = new List<string>();
 
         // C 盘容量与剩余（DriveInfo，只读）
         double freeGb = -1;
@@ -144,7 +154,7 @@ internal sealed class PartitionWizardPanel : UserControl
         var (diskGb, unallocGb, style) = QuerySystemDisk();
         if (diskGb > 0)
         {
-            lines.Add($"系统盘：总 {diskGb:F0} GB，分区表 {style}，当前未分配空间约 {unallocGb:F1} GB");
+            lines.Add($"系统盘：总 {diskGb:F0} GB，分区表 {style}，当前未分配空间约 {unallocGb:F1} GB（所有空隙总和估算，以磁盘管理里黑色区域为准）");
             if (unallocGb >= 28)
                 lines.Add("✅ 未分配空间已够装 Linux（≥30GB 左右），不用再压缩，直接做启动盘。");
         }
@@ -153,22 +163,32 @@ internal sealed class PartitionWizardPanel : UserControl
             lines.Add("系统盘未分配空间：自动检测失败，打开磁盘管理看有没有黑色「未分配」区域。");
         }
 
-        // 建议大小分档
-        lines.Add(Recommend(freeGb));
+        // 建议大小分档（已压够空间就不再给压缩建议，免得自相矛盾）
+        if (unallocGb < 28)
+            lines.Add(Recommend(freeGb));
 
         // BitLocker
         lines.Add("BitLocker：" + QueryBitLocker());
 
         // 快速启动（注册表只读）
-        lines.Add("快速启动：" + QueryFastStartup());
+        var fastStartup = QueryFastStartup();
+        lines.Add("快速启动：" + fastStartup);
+        if (fastStartup.StartsWith("已开启"))
+            blockers.Add("快速启动还没关");
 
         // 固件类型 + Secure Boot（只读）
-        lines.Add("固件：" + QueryFirmware(style));
+        var firmware = QueryFirmware(style);
+        lines.Add("固件：" + firmware);
+        if (firmware.Contains("组合不正常") || firmware.Contains("无法从这块盘启动"))
+            blockers.Add("固件与分区表组合不正常");
 
         // 磁盘健康（PowerShell Get-PhysicalDisk，只读）
-        lines.Add("磁盘健康：" + QueryDiskHealth());
+        var health = QueryDiskHealth();
+        lines.Add("磁盘健康：" + health);
+        if (health.StartsWith("⚠"))
+            blockers.Add("磁盘健康异常");
 
-        return string.Join("\n", lines);
+        return (string.Join("\n", lines), string.Join("、", blockers));
     }
 
     private static string Recommend(double freeGb)
@@ -222,6 +242,14 @@ internal sealed class PartitionWizardPanel : UserControl
                 sysDrive = "C:";
             var output = RunCapture("manage-bde.exe", $"-status {sysDrive}", 20000);
             var lower = output.ToLowerInvariant();
+            // 暂停保护时 Protection Off 但加密百分比仍是 100%，盘还是加密的，
+            // 不能报"已解密"；只要加密百分比 >0 就按已开启处理。
+            var pctMatch = System.Text.RegularExpressions.Regex.Match(
+                output, @"(?:Percentage Encrypted|已加密百分比)[:：]\s*([0-9.]+)\s*%");
+            if (pctMatch.Success &&
+                double.TryParse(pctMatch.Groups[1].Value, NumberStyles.Float, CultureInfo.InvariantCulture, out var pct) &&
+                pct > 0)
+                return $"磁盘已加密 {pct:F0}%（含暂停保护状态）。装双系统前务必保存恢复密钥（设置→隐私和安全性→设备加密，或微软账号网页查），否则可能进不了 Windows。";
             if (lower.Contains("protection on") || output.Contains("保护已打开") || output.Contains("保护状态:    已打开"))
                 return "已开启。装双系统前务必保存恢复密钥（设置→隐私和安全性→设备加密，或微软账号网页查），否则可能进不了 Windows。";
             if (lower.Contains("protection off") || output.Contains("保护已关闭") || output.Contains("已解密"))
@@ -245,7 +273,7 @@ internal sealed class PartitionWizardPanel : UserControl
             var value = key?.GetValue("HiberbootEnabled");
             if (value is int i)
                 return i == 1
-                    ? "已开启，需关闭：控制面板→电源选项→选择电源按钮的功能→更改当前不可用的设置→取消「启用快速启动」。不关的话 Linux 可能读不到 Windows 分区、双系统时钟也会乱。"
+                    ? "已开启，需关闭：控制面板→电源选项→选择电源按钮的功能→更改当前不可用的设置→取消「启用快速启动」。不关的话 Linux 可能读不到 Windows 分区、双系统时钟也会乱。（若电源选项里根本没有「启用快速启动」勾选项，说明休眠已关、快速启动已自动失效，可视为已关闭。）"
                     : "已关闭 ✅";
             return "读不到状态，请手动确认：控制面板→电源选项→选择电源按钮的功能→取消「启用快速启动」。";
         }
@@ -296,8 +324,11 @@ internal sealed class PartitionWizardPanel : UserControl
                 "-NoProfile -ExecutionPolicy Bypass -Command \"" +
                 "Get-PhysicalDisk | ForEach-Object { Write-Output ($_.FriendlyName + '|' + $_.HealthStatus + '|' + $_.OperationalStatus) }\"",
                 20000);
-            var bad = output.Split('\n').Select(l => l.Trim())
-                .Where(l => l.Length > 0 && !l.Contains("|Healthy|")).ToList();
+            var rows = output.Split('\n').Select(l => l.Trim())
+                .Where(l => l.Contains("|")).ToList();
+            if (rows.Count == 0)
+                return "检测不到（命令无输出），请在磁盘管理里确认磁盘状态为「联机/正常」，有警告就停。";
+            var bad = rows.Where(l => !l.Contains("|Healthy|")).ToList();
             return bad.Count == 0
                 ? "Healthy ✅（仍建议装前备份，SMART 正常不等于不会坏）"
                 : "⚠ 有磁盘状态异常：" + string.Join("；", bad) + "。先备份数据、停下来咨询，不要分区。";

@@ -228,6 +228,8 @@ async function rawRequest<T>(
       headers,
       body: body !== undefined && body !== null ? JSON.stringify(body) : undefined,
       redirect: "manual",
+      // 后端半死时不能无限转圈：12 秒超时明确报错
+      signal: AbortSignal.timeout(12_000),
     });
     if (resp.type === "opaqueredirect" || resp.status === 0) {
       return { data: null, error: "redirect_blocked" };

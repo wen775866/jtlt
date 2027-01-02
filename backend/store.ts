@@ -264,6 +264,7 @@ export class ReminderStore {
   cancel(rid: number): ReminderRecord | null {
     const r = this.items.get(rid);
     if (!r) return null;
+    if (r.status === "done" || r.status === "cancelled") return { ...r };
     r.status = "cancelled";
     this.changed();
     return { ...r };
@@ -280,7 +281,8 @@ export class ReminderStore {
     if (r.status === "cancelled" || r.status === "done") return { ...r };
     let nextTrigger = triggerAt ?? r.trigger_at;
     if (delay) {
-      const base = new Date(r.trigger_at);
+      // 逾期提醒从「现在」推迟，不是原定时间，否则推迟完仍立即到期
+      const base = new Date(Math.max(new Date(r.trigger_at).getTime(), Date.now()));
       if (Number.isNaN(base.getTime())) throw new Error("invalid_stored_trigger_at");
       const deltaMs =
         (delay.seconds ?? 0) * 1000 +
@@ -363,10 +365,19 @@ export class ReminderStore {
     return due;
   }
 
-  ack(deviceId: number, rid: number, triggerAt?: string | null): ReminderRecord | null {
+  ack(
+    deviceId: number,
+    rid: number,
+    triggerAt?: string | null,
+  ): ReminderRecord | null | "not_due" {
     const r = this.items.get(rid);
     if (!r) return null;
-    const key = `${rid}:${deviceId}:${triggerAt ?? r.trigger_at}`;
+    // 只能确认「已到期且正是这一期」的投递：提前 ack 会永久抑制提醒，
+    // 乱填 trigger_at 还能刷投递记录，一律拒绝。
+    if (r.status !== "confirmed" && r.status !== "triggered") return "not_due";
+    if (r.trigger_at > nowLocalIso()) return "not_due";
+    if (triggerAt && triggerAt !== r.trigger_at) return "not_due";
+    const key = `${rid}:${deviceId}:${r.trigger_at}`;
     if (!this.deliveries.has(key)) {
       this.deliveries.set(key, nowLocalIso());
       this.pruneDeliveries();

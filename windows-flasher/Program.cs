@@ -125,10 +125,13 @@ internal sealed class MainForm : Form
         _diskBox.Items.Clear();
         foreach (var disk in DiskIo.ListRemovableDisks())
             _diskBox.Items.Add(disk);
-        if (_diskBox.Items.Count > 0) _diskBox.SelectedIndex = 0;
+        // 只有一个盘才自动选中；多个盘必须用户自己核对容量/盘符再选，防写错盘
+        if (_diskBox.Items.Count == 1) _diskBox.SelectedIndex = 0;
         _status.Text = _diskBox.Items.Count == 0
-            ? "没检测到可移动 U 盘。插上 U 盘后点「刷新」。"
-            : $"检测到 {_diskBox.Items.Count} 个可移动磁盘。";
+            ? "没检测到可移动 U 盘。插上普通 U 盘后点「刷新」。（移动硬盘盒类设备不会被列出，请换普通 U 盘）"
+            : _diskBox.Items.Count == 1
+                ? "检测到 1 个可移动磁盘，已选中，请核对容量和盘符。"
+                : $"检测到 {_diskBox.Items.Count} 个可移动磁盘，请自己核对容量/盘符后选择，不要选错。";
     }
 
     private async Task WriteAsync()
@@ -136,7 +139,10 @@ internal sealed class MainForm : Form
         if (!PartitionWizardPanel.AllConfirmed)
         {
             MessageBox.Show(
-                "安全检查清单还没全部确认，已拦截写入。\n\n先去「① 双系统分区向导」页签，逐项核对并勾选：\n备份、BitLocker 恢复密钥、关快速启动、接通电源、磁盘健康、分区红线等。\n全部确认后才能写入启动盘，防止装完进不了系统。",
+                PartitionWizardPanel.DetectionBlockers.Length > 0
+                    ? "自动检测有红项未处理，已拦截写入：" + PartitionWizardPanel.DetectionBlockers +
+                      "\n\n先去「① 双系统分区向导」页签处理，处理后点「重新检测」，红项消失且清单全勾才能写入。"
+                    : "安全检查清单还没全部确认，已拦截写入。\n\n先去「① 双系统分区向导」页签，逐项核对并勾选：\n备份、BitLocker 恢复密钥、关快速启动、接通电源、磁盘健康、分区红线等。\n全部确认后才能写入启动盘，防止装完进不了系统。",
                 "检查清单未完成", MessageBoxButtons.OK, MessageBoxIcon.Stop);
             return;
         }
@@ -170,6 +176,14 @@ internal sealed class MainForm : Form
             return;
         }
 
+        if (!DiskIo.LooksLikeIso9660(iso))
+        {
+            var go = MessageBox.Show(
+                "这个文件不像标准 Linux ISO 镜像（没找到 ISO9660 标识）。\n选错文件写完也启动不了。确定还要继续吗？",
+                "镜像可能不对", MessageBoxButtons.YesNo, MessageBoxIcon.Warning);
+            if (go != DialogResult.Yes) return;
+        }
+
         var confirm1 = MessageBox.Show(
             $"即将清空并写入：\n{disk}\n\nU 盘上的全部数据都会消失，无法恢复。\n确定这是你要用的 U 盘吗？",
             "第一次确认", MessageBoxButtons.YesNo, MessageBoxIcon.Warning);
@@ -199,12 +213,14 @@ internal sealed class MainForm : Form
                 _progress.Value = Math.Clamp(pct, 0, 100);
                 _status.Text = $"正在写入… {pct}%（不要拔 U 盘）";
             });
-            await Task.Run(() => DiskIo.WriteIsoToDisk(iso, disk.DiskNumber, progress));
+            await Task.Run(() => DiskIo.WriteIsoToDisk(iso, disk, progress));
 
             _progress.Value = 100;
-            _status.Text = "写入完成。可以安全弹出 U 盘，再重启选 U 盘启动装双系统。";
+            _status.Text = "写入完成并已读回校验。可以安全弹出 U 盘，再重启选 U 盘启动装双系统。";
             MessageBox.Show(
-                "启动盘制作完成。\n\n重启小主机，按启动菜单键（F12/F7/Del）选 U 盘启动。\n" +
+                "启动盘制作完成（已读回校验）。\n\n" +
+                "⚠ Windows 若弹出「使用驱动器前需要格式化」，千万别点格式化，点「取消」——点了启动盘就毁了。\n\n" +
+                "重启小主机，按启动菜单键（F12/F7/Del）选 U 盘启动。\n" +
                 "装系统时选「向导 - 使用最大的连续空闲空间」，不要动 Windows 分区。",
                 "完成", MessageBoxButtons.OK, MessageBoxIcon.Information);
         }
@@ -304,7 +320,9 @@ internal static class DiskIo
         var result = new List<UsbDisk>();
         foreach (var (number, entry) in byDisk.OrderBy(kv => kv.Key))
         {
-            var size = entry.Size > 0 ? entry.Size : GetPhysicalDiskSize(number);
+            // 容量用物理盘大小：做过启动盘的 U 盘卷大小只有几 MB，用卷大小会误拒
+            var phys = GetPhysicalDiskSize(number);
+            var size = phys > 0 ? phys : entry.Size;
             result.Add(new UsbDisk(number, string.Join(" ", entry.Letters), size, entry.Label));
         }
         return result;
@@ -344,6 +362,21 @@ internal static class DiskIo
         finally { Marshal.FreeHGlobal(buffer); }
     }
 
+    /// <summary>ISO9660 主卷描述符在 32KB 处，标识 "CD001"；Debian 混合镜像都有。</summary>
+    public static bool LooksLikeIso9660(string path)
+    {
+        try
+        {
+            using var stream = File.OpenRead(path);
+            if (stream.Length < 32768 + 6) return false;
+            stream.Seek(32768 + 1, SeekOrigin.Begin);
+            var buf = new byte[5];
+            return stream.Read(buf, 0, 5) == 5 &&
+                   System.Text.Encoding.ASCII.GetString(buf) == "CD001";
+        }
+        catch { return false; }
+    }
+
     public static string Sha256OfFile(string path)
     {
         using var stream = File.OpenRead(path);
@@ -351,8 +384,9 @@ internal static class DiskIo
     }
 
     /// <summary>写入前再次确认目标磁盘仍为可移动盘且非系统/固定盘，锁定并卸载卷后原始写入 ISO。</summary>
-    public static void WriteIsoToDisk(string isoPath, int diskNumber, IProgress<int> progress)
+    public static void WriteIsoToDisk(string isoPath, UsbDisk expected, IProgress<int> progress)
     {
+        var diskNumber = expected.DiskNumber;
         var isoLen = new FileInfo(isoPath).Length;
         if (isoLen <= 0)
             throw new IOException("ISO 文件为空，已取消写入。");
@@ -394,6 +428,12 @@ internal static class DiskIo
             if (!foundRemovable)
                 throw new IOException($"未再检测到可移动磁盘 {diskNumber}（可能已拔出或编号变化），请点「刷新」重新选择。");
 
+            // 身份复核：确认后若换了盘（编号被复用），盘符/容量对不上就拦截
+            var now = ListRemovableDisks().FirstOrDefault(d => d.DiskNumber == diskNumber);
+            if (now == null || now.Letters != expected.Letters ||
+                (expected.SizeBytes > 0 && now.SizeBytes > 0 && now.SizeBytes != expected.SizeBytes))
+                throw new IOException("目标 U 盘和确认时不一致（可能中途换了盘），已拦截。请点「刷新」重新选择确认。");
+
             var physSize = GetPhysicalDiskSize(diskNumber);
             if (physSize > 0 && isoLen > physSize)
                 throw new IOException("ISO 文件大于目标 U 盘实际容量，已停止写入。");
@@ -424,6 +464,30 @@ internal static class DiskIo
                 if (pct != lastPct) { progress.Report(pct); lastPct = pct; }
             }
             diskStream.Flush(true);
+            diskStream.Dispose();
+
+            // 读回校验：坏 U 盘/写入损坏在这里发现，别等重启装系统时才知道
+            using var verifyHandle = CreateFile($@"\\.\PhysicalDrive{diskNumber}",
+                GenericRead, FileShareRead | FileShareWrite,
+                IntPtr.Zero, OpenExisting, 0, IntPtr.Zero);
+            if (verifyHandle.IsInvalid)
+                throw new IOException("写入后读回校验打不开 U 盘，请换个 U 盘重试。");
+            using var verifyStream = new FileStream(verifyHandle, FileAccess.Read);
+            using var sha = SHA256.Create();
+            var remaining = isoLen;
+            var vbuf = new byte[1024 * 1024];
+            while (remaining > 0)
+            {
+                var want = (int)Math.Min(vbuf.Length, remaining);
+                var got = verifyStream.Read(vbuf, 0, want);
+                if (got <= 0) throw new IOException("读回校验时 U 盘提前结束，写入可能不完整，请换个 U 盘重试。");
+                sha.TransformBlock(vbuf, 0, got, null, 0);
+                remaining -= got;
+            }
+            sha.TransformFinalBlock(Array.Empty<byte>(), 0, 0);
+            var readBack = Convert.ToHexString(sha.Hash!).ToLowerInvariant();
+            if (!string.Equals(readBack, Sha256OfFile(isoPath), StringComparison.OrdinalIgnoreCase))
+                throw new IOException("读回校验不一致，U 盘可能损坏或写入被拦截，请换个 U 盘重新制作。");
         }
         finally
         {
