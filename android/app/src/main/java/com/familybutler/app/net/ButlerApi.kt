@@ -497,6 +497,13 @@ class ButlerApi(
         request("POST", "/api/token/rotate", JSONObject(), onResult)
 
     /** Worker AI 配置状态（管理员，脱敏不含 token） */
+    fun licenseStatus(onResult: (JSONObject?, String?) -> Unit) =
+        request("GET", "/api/license/status", null, onResult)
+    fun activateLicense(code: String, onResult: (JSONObject?, String?) -> Unit) =
+        request("POST", "/api/license/activate", JSONObject().put("code", code), onResult)
+    fun deactivateLicense(onResult: (JSONObject?, String?) -> Unit) =
+        request("DELETE", "/api/license", null, onResult)
+
     fun workerAiStatus(onResult: (JSONObject?, String?) -> Unit) =
         request("GET", "/api/admin/worker-ai", null, onResult)
 
@@ -788,6 +795,11 @@ class ButlerApi(
                 "nickname_taken" -> "昵称已被占用或为保留词，请换一个"
                 "pairing_locked" -> "输错太多次，5 分钟后再试"
                 "last_admin" -> "最后一个管理员不能降级"
+                "guest_readonly" -> "访客账号只能查看，不能修改"
+                "invalid_license_code" -> "授权码无效，请核对后重试"
+                "license_expired" -> "授权码已过期，请联系卖方续期"
+                "license_device_limit" -> "已达到授权设备上限"
+                "license_required" -> "软件尚未激活授权，请管理员先激活"
                 "invalid_backup_format" -> "备份文件损坏或格式不合法"
                 "vault_locked" -> "保险箱已锁定，请重新解锁"
                 "too_many_downloads" -> "同时进行的下载已达上限，请等完成后再试"

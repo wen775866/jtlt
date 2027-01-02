@@ -13,6 +13,7 @@ import { fileURLToPath } from "node:url";
 import { AuthStore } from "../backend/auth.ts";
 import { lunarToSolar, solarToLunar } from "../backend/lunar.ts";
 import { jtltConfigSummary, parseJtltConfig } from "../backend/jtltConfig.ts";
+import crypto from "node:crypto";
 
 function getFreePort() {
   return new Promise((resolve, reject) => {
@@ -98,7 +99,7 @@ try {
   assert(true, "health endpoint up (production, no vite)");
   const health = await (await fetch(`${base}/api/health`)).json();
   assert(
-    health.ok && health.service === "family-butler" && health.version === "0.6.0" &&
+    health.ok && health.service === "family-butler" && health.version === "0.7.0" &&
     typeof health.uptime_sec === "number" && health.port === PORT,
     "health reports version/uptime/port",
   );
@@ -1701,6 +1702,41 @@ try {
       mock.close();
       delete process.env.WORKER_AI_API_BASE;
     }
+  }
+
+
+  // 离线授权 + 访客只读 + 自动备份
+  {
+    const backups0 = await api("GET", "/api/admin/backups", adminToken);
+    assert(backups0.json.auto_backup?.enabled === true, "auto backup enabled by default");
+    assert(backups0.json.backups.some((b) => b.name.includes("-auto.")), "auto backup created on startup");
+    const { publicKey, privateKey } = crypto.generateKeyPairSync("ed25519");
+    await stop(proc);
+    process.env.LICENSE_PUBLIC_KEY = publicKey.export({ type: "spki", format: "der" }).toString("base64");
+    proc = start();
+    await waitHealth();
+    const st0 = await api("GET", "/api/license/status", adminToken);
+    assert(st0.json.license.enabled === true && st0.json.license.activated === false, "license enabled not activated");
+    const bad = await api("POST", "/api/license/activate", adminToken, { code: "abc.def" });
+    assert(bad.status === 400, "invalid license code rejected");
+    const payload = { v: 1, licensee: "测试家庭", plan: "standard", max_devices: 100, issued_at: new Date().toISOString(), expires_at: null, features: ["nas"] };
+    const body = Buffer.from(JSON.stringify(payload)).toString("base64url");
+    const code = body + "." + crypto.sign(null, Buffer.from(body), privateKey).toString("base64url");
+    const act = await api("POST", "/api/license/activate", adminToken, { code });
+    assert(act.json.ok && act.json.license.activated && act.json.license.licensee === "测试家庭", "license activated offline");
+    const memberAct = await api("POST", "/api/license/activate", memberToken, { code });
+    assert(memberAct.status === 403, "member cannot activate license");
+    // 访客只读
+    const guestCode = await api("POST", "/api/pairing-code", adminToken, {});
+    const guestPair = await api("POST", "/api/pair", null, { code: guestCode.json.code, device_name: "访客手机", user: "访客甲" });
+    assert(guestPair.json.ok, "guest device paired");
+    const setGuest = await api("POST", `/api/devices/${guestPair.json.device.id}/role`, adminToken, { role: "guest" });
+    assert(setGuest.json.ok && setGuest.json.device.role === "guest", "role set to guest");
+    const guestRead = await api("GET", "/api/family", guestPair.json.token);
+    assert(guestRead.json.ok, "guest can read");
+    const guestWrite = await api("POST", "/api/chat/messages", guestPair.json.token, { text: "访客发言" });
+    assert(guestWrite.status === 403 && guestWrite.json.error === "guest_readonly", "guest write rejected readonly");
+    delete process.env.LICENSE_PUBLIC_KEY;
   }
 
   console.log("\nALL BACKEND SMOKE TESTS PASSED");

@@ -192,6 +192,19 @@ export class ReminderStore {
     return migrated;
   }
 
+  /** 清理 180 天前已完成/已取消提醒，防数据文件无限增长；未完成永不删。 */
+  pruneOldFinished(nowMs = Date.now()): number {
+    const cutoff = nowMs - 180 * 86400_000;
+    let removed = 0;
+    for (const [id, r] of this.items) {
+      if (r.status !== "done" && r.status !== "cancelled" && r.status !== "history") continue;
+      const t = new Date(r.trigger_at).getTime();
+      if (!Number.isNaN(t) && t < cutoff) { this.items.delete(id); removed++; }
+    }
+    if (removed > 0) this.changed();
+    return removed;
+  }
+
   replaceFromSnapshot(snapshot?: ReminderSnapshot | null): void {
     this.applySnapshot(snapshot);
     this.changed();

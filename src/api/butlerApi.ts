@@ -126,6 +126,11 @@ export interface BackupMetaRow {
   size_bytes: number;
   created_at: string;
 }
+export interface LicenseRow {
+  enabled?: boolean; required?: boolean; activated?: boolean; expired?: boolean;
+  licensee?: string | null; plan?: string | null; max_devices?: number | null;
+  expires_at?: string | null; device_count?: number; features?: string[];
+}
 
 export interface AuditEntryRow {
   id: number;
@@ -563,7 +568,17 @@ export class ButlerApi {
   }
 
   listBackups() {
-    return this.req<{ backups?: BackupMetaRow[] }>("GET", "/api/admin/backups");
+    return this.req<{ backups?: BackupMetaRow[]; auto_backup?: { enabled?: boolean; interval_hours?: number; keep?: number } }>("GET", "/api/admin/backups");
+  }
+
+  licenseStatus() {
+    return this.req<{ license?: LicenseRow }>("GET", "/api/license/status");
+  }
+  activateLicense(code: string) {
+    return this.req<{ license?: LicenseRow }>("POST", "/api/license/activate", { code });
+  }
+  deactivateLicense() {
+    return this.req<{ license?: LicenseRow }>("DELETE", "/api/license");
   }
 
   createBackup() {
@@ -791,7 +806,7 @@ export class ButlerApi {
     }>("GET", "/api/devices");
   }
 
-  setDeviceRole(id: number, role: "admin" | "member") {
+  setDeviceRole(id: number, role: "admin" | "member" | "guest") {
     return this.req("POST", `/api/devices/${id}/role`, { role });
   }
 
@@ -1063,6 +1078,11 @@ const ERROR_CODE_TEXT: Record<string, string> = {
   service_not_implemented: "所选服务包含规划中项目，暂未实现",
   over_budget: "所选服务超出安全内存预算",
   too_many_downloads: "同时进行的下载已达上限，请等完成后再试",
+  guest_readonly: "访客账号只能查看，不能修改",
+  invalid_license_code: "授权码无效，请核对后重试",
+  license_expired: "授权码已过期，请联系卖方续期",
+  license_device_limit: "已达到授权设备上限",
+  license_required: "软件尚未激活授权，请管理员先激活",
   invalid_backup_format: "备份文件损坏或格式不合法，已拒绝恢复，现有数据未受影响",
   call_busy: "对方正在通话中（忙线），稍后再打",
   call_not_found: "这通电话已不存在，可能已结束",

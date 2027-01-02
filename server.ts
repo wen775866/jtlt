@@ -29,6 +29,7 @@ import type {
   ReminderSnapshot,
 } from "./backend/store.ts";
 import { AuthStore } from "./backend/auth.ts";
+import { LicenseStore } from "./backend/license.ts";
 import type { AuthSnapshot } from "./backend/auth.ts";
 import { JsonStateFile } from "./backend/persist.ts";
 import type { PersistedState, SavedServiceConfig } from "./backend/persist.ts";
@@ -162,6 +163,7 @@ const chatStore = new ChatStore(savedState.chat as ChatSnapshot | undefined, sav
 const auditStore = new AuditStore(savedState.audit as AuditSnapshot | undefined, saveState);
 const nasStore = new NasStore(DATA_DIR, savedState.nas as NasSnapshot | undefined, saveState);
 nasStore.ensureDirs();
+const licenseStore = new LicenseStore(DATA_DIR);
 
 // 语音/视频通话信令：状态只存内存（重启即结束，不进 state.json），
 // 结束时往双方私聊写一条 kind:"call" 记录；写记录落盘失败只记日志，
@@ -235,7 +237,7 @@ type AuthedDevice = {
   id: number;
   device_name: string;
   user: string;
-  role: "admin" | "member";
+  role: "admin" | "member" | "guest";
   created_at: string;
 };
 
@@ -608,6 +610,18 @@ app.use((err: unknown, _req: Request, res: Response, next: NextFunction) => {
   next(err);
 });
 
+// 访客只读：guest 只能读（已读回执除外），所有写操作统一拒绝
+app.use((req, res, next) => {
+  if (req.method === "GET" || req.method === "HEAD" || req.method === "OPTIONS") { next(); return; }
+  if (req.path === "/api/chat/read") { next(); return; }
+  const device = getDevice(req);
+  if (device?.role === "guest") {
+    res.status(403).json({ ok: false, error: "guest_readonly", message: "访客账号只能查看，不能修改" });
+    return;
+  }
+  next();
+});
+
 // 服务 gating：未勾选的服务 API 直接拒绝（先鉴权 401，再判启用 403）。
 // 管理员保存方案/推荐/备份等配置接口不在此列，关掉服务也能重新打开。
 const SERVICE_ROUTE_PREFIXES: Array<[string, string]> = [
@@ -837,6 +851,17 @@ app.post(
     // 配对失败锁定按来源 IP 计数，一个 IP 输错多次不连累其他家人
     const sourceIp = (req.ip || req.socket.remoteAddress || "")
       .replace(/^::ffff:/, "");
+    const licenseBlock = licenseStore.pairingBlock(authStore.listFamily().length);
+    if (licenseBlock) {
+      res.status(403).json({
+        ok: false,
+        error: licenseBlock,
+        message: licenseBlock === "license_device_limit"
+          ? "已达到授权设备上限，请联系管理员移除旧设备或升级授权"
+          : "软件尚未激活授权，请管理员先在设置里激活",
+      });
+      return;
+    }
     const [token, result] = authStore.pair(code, deviceName, user, sourceIp);
     if (token === null || typeof result === "string") {
       if (result === "pairing_locked") {
@@ -858,7 +883,7 @@ app.post(
       "pair_device",
       result.id,
       result.user,
-      `绑定设备：${result.device_name}（${result.role === "admin" ? "管理员" : "成员"}）`,
+      `绑定设备：${result.device_name}（${result.role === "admin" ? "管理员" : result.role === "guest" ? "访客" : "成员"}）`,
     );
     res.json({
       ok: true,
@@ -943,7 +968,7 @@ app.post(
     if (!device || !requireAdmin(device, res)) return;
     const data = asBodyObj(req);
     const role = data.role;
-    if (role !== "admin" && role !== "member") throw new BadRequest("invalid_role");
+    if (role !== "admin" && role !== "member" && role !== "guest") throw new BadRequest("invalid_role");
     const rawId = String(req.params.id);
     if (!/^\d+$/.test(rawId)) throw new BadRequest("invalid_device_id");
     const id = Number.parseInt(rawId, 10);
@@ -956,7 +981,7 @@ app.post(
       "change_role",
       device.id,
       device.user,
-      `将 ${dev.user}（#${dev.id}）角色设为${role === "admin" ? "管理员" : "成员"}`,
+      `将 ${dev.user}（#${dev.id}）角色设为${role === "admin" ? "管理员" : role === "guest" ? "访客（只读）" : "成员"}`,
     );
     res.json({ ok: true, device: dev });
   }),
@@ -2023,6 +2048,38 @@ app.post(
   }),
 );
 
+// 软件授权（离线校验）：状态已登录可见，激活/停用仅管理员
+app.get("/api/license/status", wrap((req, res) => {
+  const device = requireAuth(req, res);
+  if (!device) return;
+  res.json({ ok: true, license: licenseStore.status(authStore.listFamily().length) });
+}));
+app.post("/api/license/activate", wrap((req, res) => {
+  const device = requireAuth(req, res);
+  if (!device || !requireAdmin(device, res)) return;
+  const code = requireStr(asBodyObj(req), "code", 4096, true)!.trim();
+  const err = licenseStore.activate(code);
+  if (err) {
+    const messages: Record<string, string> = {
+      license_not_enabled: "本机未启用授权校验（未配置公钥），无需激活",
+      invalid_license_code: "授权码无效，请核对后重试",
+      license_expired: "授权码已过期，请联系卖方续期",
+    };
+    res.status(400).json({ ok: false, error: err, message: messages[err] || "授权码无效" });
+    return;
+  }
+  const st = licenseStore.status(authStore.listFamily().length);
+  auditStore.log("license_activate", device.id, device.user, `激活授权：${st.licensee}（${st.plan}，上限 ${st.max_devices} 台）`);
+  res.json({ ok: true, license: st });
+}));
+app.delete("/api/license", wrap((req, res) => {
+  const device = requireAuth(req, res);
+  if (!device || !requireAdmin(device, res)) return;
+  licenseStore.deactivate();
+  auditStore.log("license_deactivate", device.id, device.user, "停用软件授权");
+  res.json({ ok: true, license: licenseStore.status(authStore.listFamily().length) });
+}));
+
 // 管理员审计日志
 app.get(
   "/api/admin/audit",
@@ -2039,7 +2096,15 @@ app.get(
   wrap((req, res) => {
     const device = requireAuth(req, res);
     if (!device || !requireAdmin(device, res)) return;
-    res.json({ ok: true, backups: stateFile.listBackups() });
+    res.json({
+      ok: true,
+      backups: stateFile.listBackups(),
+      auto_backup: {
+        interval_hours: AUTO_BACKUP_HOURS,
+        keep: AUTO_BACKUP_KEEP,
+        enabled: AUTO_BACKUP_HOURS > 0,
+      },
+    });
   }),
 );
 
@@ -3062,6 +3127,28 @@ app.get(
 app.use("/api", (_req, res) => {
   res.status(404).json({ ok: false, error: "not_found" });
 });
+
+const AUTO_BACKUP_HOURS = Math.max(0, Number.parseFloat(process.env.AUTO_BACKUP_HOURS || "24") || 0);
+const AUTO_BACKUP_KEEP = Math.min(100, Math.max(1, Number.parseInt(process.env.AUTO_BACKUP_KEEP || "14", 10) || 14));
+function runMaintenance(): void {
+  try {
+    const removed = reminderStore.pruneOldFinished();
+    if (removed > 0) console.log(`[maintenance] 清理 ${removed} 条过期已完成/已取消提醒`);
+  } catch (err) { console.error("[maintenance] 提醒清理失败:", err); }
+  if (AUTO_BACKUP_HOURS <= 0) return;
+  try {
+    const backups = stateFile.listBackups();
+    const latest = backups[0] ? Date.parse(backups[0].created_at) : 0;
+    if (Date.now() - latest >= AUTO_BACKUP_HOURS * 3600_000) {
+      const backup = stateFile.createBackup(currentStateSnapshot(), "auto");
+      console.log(`[maintenance] 自动备份 ${backup.name}`);
+      const autos = stateFile.listBackups().filter((b) => b.name.includes("-auto."));
+      for (const old of autos.slice(AUTO_BACKUP_KEEP)) stateFile.deleteBackup(old.name);
+    }
+  } catch (err) { console.error("[maintenance] 自动备份失败:", err); }
+}
+runMaintenance();
+setInterval(runMaintenance, 3600_000).unref();
 
 async function startServer() {
   const distPath = path.join(__dirname, "dist");

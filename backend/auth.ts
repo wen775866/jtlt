@@ -13,7 +13,7 @@ export interface DeviceRecord {
   token_hash: string;
   device_name: string;
   user: string;
-  role: "admin" | "member";
+  role: "admin" | "member" | "guest";
   created_at: string;
   revoked_at: string | null;
 }
@@ -22,7 +22,7 @@ export interface PublicDevice {
   id: number;
   device_name: string;
   user: string;
-  role: "admin" | "member";
+  role: "admin" | "member" | "guest";
   created_at: string;
   revoked_at: string | null;
 }
@@ -30,7 +30,7 @@ export interface PublicDevice {
 export interface FamilyMemberRow {
   id: number;
   user: string;
-  role: "admin" | "member";
+  role: "admin" | "member" | "guest";
 }
 
 interface PairingCodeRecord {
@@ -233,7 +233,7 @@ export class AuthStore {
     // 清理已使用/过期配对码
     this.codes = this.codes.filter((c) => c.used_at === null && c.expires_at > now);
 
-    const role: "admin" | "member" = this.devices.size === 0 ? "admin" : "member";
+    const role: "admin" | "member" | "guest" = this.devices.size === 0 ? "admin" : "member";
     const token = crypto.randomBytes(32).toString("base64url");
     const id = this.nextDeviceId++;
     const dev: DeviceRecord = {
@@ -307,7 +307,7 @@ export class AuthStore {
     return n;
   }
 
-  setRole(deviceId: number, role: "admin" | "member"): [PublicDevice | null, string | null] {
+  setRole(deviceId: number, role: "admin" | "member" | "guest"): [PublicDevice | null, string | null] {
     const d = this.devices.get(deviceId);
     if (!d || d.revoked_at !== null) return [null, "device_not_found"];
     if (d.role === "admin" && role !== "admin" && this.activeAdminCount() <= 1) {

@@ -1,7 +1,13 @@
 package com.familybutler.app.ui
 
 import android.Manifest
+import android.app.AlarmManager
+import android.app.NotificationManager
 import android.content.Context
+import android.content.Intent
+import android.os.Build
+import android.os.PowerManager
+import android.provider.Settings
 import android.content.pm.PackageManager
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
@@ -1405,7 +1411,7 @@ fun FamilyScreen(
                             fontWeight = FontWeight.SemiBold
                         )
                         Text(
-                            if (member.role == "admin") "管理员" else "成员",
+                            if (member.role == "admin") "管理员" else if (member.role == "guest") "访客（只读）" else "成员",
                             color = MaterialTheme.colorScheme.onSurfaceVariant
                         )
                     }
@@ -2070,7 +2076,7 @@ fun SettingsScreen(
                 val role = me?.optString("role") ?: ""
                 when {
                     err == null && json?.optBoolean("ok") == true &&
-                        (role == "admin" || role == "member") -> {
+                        (role == "admin" || role == "member" || role == "guest") -> {
                         val edit = prefs.edit()
                             .putString("role", role)
                             .putString("user", me?.optString("user") ?: "")
@@ -2128,6 +2134,7 @@ fun SettingsScreen(
                 onBindingChanged()
             })
         }
+        item { ReliabilityCard() }
         item {
             InfoCard(
                 "后台提醒说明",
@@ -2156,6 +2163,7 @@ fun SettingsScreen(
                     )
                 }
             } else {
+                item { LicenseCard() }
                 item { WorkerAiCard() }
                 item { ServiceConfigCard() }
                 item { MemberManageCard() }
@@ -2163,6 +2171,101 @@ fun SettingsScreen(
                 item { AuditLogCard() }
                 item { NetworkInfoCard() }
             }
+        }
+    }
+}
+
+
+@Composable
+private fun ReliabilityCard() {
+    val context = LocalContext.current
+    var tick by remember { mutableStateOf(0) }
+    val notifOk = if (Build.VERSION.SDK_INT >= 33)
+        context.checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) == PackageManager.PERMISSION_GRANTED else true
+    val alarmMgr = context.getSystemService(Context.ALARM_SERVICE) as AlarmManager
+    val exactOk = if (Build.VERSION.SDK_INT >= 31) alarmMgr.canScheduleExactAlarms() else true
+    val powerMgr = context.getSystemService(Context.POWER_SERVICE) as PowerManager
+    val batteryOk = powerMgr.isIgnoringBatteryOptimizations(context.packageName)
+    val nm = context.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+    val fullOk = if (Build.VERSION.SDK_INT >= 34) nm.canUseFullScreenIntent() else true
+    @Composable
+    fun Row2(label: String, ok: Boolean, action: () -> Unit) {
+        Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+            Text(label + if (ok) "：已开启" else "：未开启", Modifier.weight(1f))
+            if (!ok) OutlinedButton(onClick = { action(); tick++ }) { Text("去开启") }
+        }
+    }
+    Card(Modifier.fillMaxWidth()) {
+        Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            Text("后台提醒与来电可靠性", fontSize = 18.sp, fontWeight = FontWeight.SemiBold)
+            Text("四项都开启，提醒和来电最不容易被系统拦截。", color = MaterialTheme.colorScheme.onSurfaceVariant)
+            Row2("通知权限", notifOk) {
+                context.startActivity(Intent(Settings.ACTION_APP_NOTIFICATION_SETTINGS)
+                    .putExtra(Settings.EXTRA_APP_PACKAGE, context.packageName))
+            }
+            Row2("精确闹钟", exactOk) {
+                if (Build.VERSION.SDK_INT >= 31) context.startActivity(
+                    Intent(Settings.ACTION_REQUEST_SCHEDULE_EXACT_ALARM, Uri.parse("package:" + context.packageName)))
+            }
+            Row2("电池白名单", batteryOk) {
+                try {
+                    context.startActivity(Intent(Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS,
+                        Uri.parse("package:" + context.packageName)))
+                } catch (e: Exception) {
+                    context.startActivity(Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS))
+                }
+            }
+            Row2("来电全屏弹窗", fullOk) {
+                if (Build.VERSION.SDK_INT >= 34) try {
+                    context.startActivity(Intent(Settings.ACTION_MANAGE_APP_USE_FULL_SCREEN_INTENT,
+                        Uri.parse("package:" + context.packageName)))
+                } catch (e: Exception) { }
+            }
+            OutlinedButton(onClick = { tick++ }) { Text("刷新状态") }
+        }
+    }
+}
+
+@Composable
+private fun LicenseCard() {
+    val context = LocalContext.current
+    val prefs = remember { context.getSharedPreferences("butler", Context.MODE_PRIVATE) }
+    val api = remember { ButlerApi(prefs.getString("base_url", "") ?: "", prefs.getString("token", "") ?: "") }
+    val main = remember { Handler(Looper.getMainLooper()) }
+    var lic by remember { mutableStateOf<JSONObject?>(null) }
+    var code by remember { mutableStateOf("") }
+    var notice by remember { mutableStateOf<String?>(null) }
+    var busy by remember { mutableStateOf(false) }
+    fun reload() { if (api.isBound) api.licenseStatus { json, _ -> main.post { lic = json?.optJSONObject("license") } } }
+    LaunchedEffect(Unit) { reload() }
+    Card(Modifier.fillMaxWidth()) {
+        Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            Text("软件授权", fontSize = 18.sp, fontWeight = FontWeight.SemiBold)
+            val l = lic
+            Text(when {
+                !api.isBound -> "绑定小主机后可查看授权状态。"
+                l == null -> "正在拉取授权状态…"
+                !l.optBoolean("enabled") -> "本机未启用授权校验，无需激活。"
+                l.optBoolean("activated") -> "已激活：" + l.optString("licensee") + " · " + l.optString("plan") +
+                    " · 设备 " + l.optInt("device_count") + "/" + l.optInt("max_devices") +
+                    if (l.isNull("expires_at")) " · 永久" else " · 到期 " + l.optString("expires_at").take(10)
+                else -> "尚未激活。把卖方给的授权码粘贴到下面激活（离线校验，不联网）。"
+            }, color = MaterialTheme.colorScheme.onSurfaceVariant)
+            if (api.isBound && l?.optBoolean("enabled") == true) {
+                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    OutlinedTextField(value = code, onValueChange = { code = it }, modifier = Modifier.weight(1f),
+                        placeholder = { Text("粘贴授权码") }, singleLine = true)
+                    Button(enabled = !busy && code.isNotBlank(), onClick = {
+                        busy = true
+                        api.activateLicense(code.trim()) { json, err -> main.post {
+                            busy = false
+                            if (err == null && json?.optBoolean("ok") == true) { notice = "授权激活成功"; code = ""; reload() }
+                            else notice = apiErrorText(json, err, "授权码无效，请核对后重试")
+                        } }
+                    }) { Text("激活") }
+                }
+            }
+            notice?.let { Text(it, color = MaterialTheme.colorScheme.onSurfaceVariant) }
         }
     }
 }
@@ -2227,7 +2330,7 @@ private fun PersonalSettingsCard(
                 }
             }
             Text(
-                "家庭 AI 管家 v0.6.0 · 数据保存在家里设备上。",
+                "家庭 AI 管家 v0.7.0 · 数据保存在家里设备上。",
                 fontSize = 12.sp,
                 color = MaterialTheme.colorScheme.onSurfaceVariant
             )
@@ -2277,7 +2380,7 @@ private fun MemberManageCard() {
                     Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
                         Text(
                             dev.optString("user") + (if (id == myId) "（本机）" else "") +
-                                " · " + (if (dev.optString("role") == "admin") "管理员" else "成员") +
+                                " · " + (if (dev.optString("role") == "admin") "管理员" else if (dev.optString("role") == "guest") "访客（只读）" else "成员") +
                                 (if (revoked) " · 已移除" else ""),
                             fontWeight = FontWeight.SemiBold
                         )

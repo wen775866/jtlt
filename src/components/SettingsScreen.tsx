@@ -70,7 +70,7 @@ export function SettingsScreen({
     fromPrefs().me().then(({ data, error }) => {
       if (!active) return;
       const role = data?.me?.role ?? "";
-      if (!error && data?.ok && (role === "admin" || role === "member")) {
+      if (!error && data?.ok && (role === "admin" || role === "member" || role === "guest")) {
         savePrefs({
           role,
           user: data.me?.user ?? loadPrefs().user,
@@ -120,7 +120,7 @@ export function SettingsScreen({
           if (!isNowBound) {
             setBoundRole("");
             setRoleChecked(false);
-          } else if (role === "admin" || role === "member") {
+          } else if (role === "admin" || role === "member" || role === "guest") {
             setBoundRole(role);
             setRoleChecked(true);
           }
@@ -154,6 +154,7 @@ export function SettingsScreen({
           />
         ) : (
           <div className="space-y-3">
+            <LicenseCard />
             <WorkerAiCard />
             <UpdateCheckCard />
             <ServiceConfigCard />
@@ -279,7 +280,7 @@ function PersonalSettingsCard({
       )}
 
       <div className="text-[12px] text-m3-on-surface-variant">
-        家庭 AI 管家 v0.6.0 · 所有提醒和聊天仅保存在家里设备上，不经第三方平台。
+        家庭 AI 管家 v0.7.0 · 所有提醒和聊天仅保存在家里设备上，不经第三方平台。
       </div>
 
       {notice && <p className="text-[13px] text-m3-on-surface-variant">{notice}</p>}
@@ -317,7 +318,7 @@ function BindingCard({
       {isBound ? (
         <>
           <div className="whitespace-pre-line text-[14px] text-m3-on-surface">
-            {`已绑定：${boundBase}\n${boundUser} · ${boundRole === "admin" ? "管理员" : boundRole === "member" ? "成员" : "正在确认角色…"}`}
+            {`已绑定：${boundBase}\n${boundUser} · ${boundRole === "admin" ? "管理员" : boundRole === "guest" ? "访客（只读）" : boundRole === "member" ? "成员" : "正在确认角色…"}`}
           </div>
 
           {boundRole === "admin" && (
@@ -490,7 +491,7 @@ function BindingCard({
                 setBoundUser(user);
                 setCode("");
                 onBindingChanged(true, role);
-                setNotice(`绑定成功，你是${role === "admin" ? "管理员" : "成员"}`);
+                setNotice(`绑定成功，你是${role === "admin" ? "管理员" : role === "guest" ? "访客（只读）" : "成员"}`);
               } else if (data?.error === "pairing_locked") {
                 setNotice("配对码输错太多次，5 分钟后再试");
               } else {
@@ -567,7 +568,7 @@ function MemberManageCard() {
               <div key={dev.id} className="space-y-1.5 border-b border-m3-outline-variant/50 pb-2.5 last:border-b-0">
                 <div className="font-semibold text-m3-on-surface">
                   {dev.user}
-                  {dev.id === myId ? "（本机）" : ""} · {dev.role === "admin" ? "管理员" : "成员"}
+                  {dev.id === myId ? "（本机）" : ""} · {dev.role === "admin" ? "管理员" : dev.role === "guest" ? "访客（只读）" : "成员"}
                   {revoked ? " · 已移除" : ""}
                 </div>
                 <div className="text-[13px] text-m3-on-surface-variant">
@@ -649,6 +650,22 @@ function MemberManageCard() {
                           {dev.role === "admin" ? "降为成员" : "升为管理员"}
                         </button>
 
+                        <button
+                          type="button"
+                          disabled={busy}
+                          onClick={async () => {
+                            setBusy(true);
+                            const target = dev.role === "guest" ? "member" : "guest";
+                            const { data, error } = await api.setDeviceRole(dev.id, target);
+                            setBusy(false);
+                            if (!error && data?.ok) setNotice(target === "guest" ? "已设为访客（只读）" : "已恢复为成员");
+                            else setNotice("改角色失败，检查小主机连接");
+                            reload();
+                          }}
+                          className="rounded-full border border-m3-outline px-3.5 py-1 text-sm font-medium text-m3-primary disabled:opacity-50"
+                        >
+                          {dev.role === "guest" ? "恢复成员" : "设为访客"}
+                        </button>
                         {confirmRevokeId === dev.id ? (
                           <>
                             <button
@@ -966,7 +983,7 @@ function BackupCard({ onRestored }: { onRestored: () => void }) {
     <div className="space-y-2.5 rounded-xl border border-m3-outline-variant/40 bg-m3-surface-container-low p-4 shadow-sm">
       <div className="text-[18px] font-semibold text-m3-on-surface">备份与恢复</div>
       <p className="text-[13px] text-m3-on-surface-variant">
-        备份保存在小主机数据目录 backups/ 下，恢复前会自动保留一份当前快照。
+        备份保存在小主机数据目录 backups/ 下，每天自动备份一份（保留最近 14 份自动备份），恢复前会自动保留一份当前快照。文件实体请另行备份整个数据目录。
       </p>
 
       {!api.isBound ? (
@@ -1158,6 +1175,46 @@ function AuditLogCard() {
   );
 }
 
+
+function LicenseCard() {
+  const api = fromPrefs();
+  const [lic, setLic] = useState<import("../api/butlerApi").LicenseRow | null>(null);
+  const [code, setCode] = useState("");
+  const [notice, setNotice] = useState<string | null>(null);
+  const [busy, setBusy] = useState(false);
+  const reload = () => { if (api.isBound) api.licenseStatus().then(({ data }) => setLic(data?.license ?? null)); };
+  useEffect(reload, [api.isBound]);
+  return (
+    <div className="space-y-2.5 rounded-xl border border-m3-outline-variant/40 bg-m3-surface-container-low p-4 shadow-sm">
+      <div className="text-[18px] font-semibold text-m3-on-surface">软件授权</div>
+      {!api.isBound ? <p className="text-[14px] text-m3-on-surface-variant">绑定小主机后可查看授权状态。</p>
+      : lic === null ? <p className="text-[14px] text-m3-on-surface-variant">正在拉取授权状态…</p>
+      : !lic.enabled ? <p className="text-[14px] text-m3-on-surface-variant">本机未启用授权校验，无需激活。</p>
+      : lic.activated ? (
+        <p className="text-[14px] text-m3-on-surface-variant">
+          已激活：{lic.licensee} · {lic.plan} · 设备 {lic.device_count}/{lic.max_devices}
+          {lic.expires_at ? ` · 到期 ${lic.expires_at.slice(0, 10)}` : " · 永久"}
+          {lic.expired ? "（已过期）" : ""}
+        </p>
+      ) : <p className="text-[14px] text-m3-on-surface-variant">尚未激活{lic.required ? "，激活前不能新增家人设备" : ""}。把卖方给的授权码粘贴到下面激活（离线校验，不联网）。</p>}
+      {api.isBound && lic?.enabled && (
+        <div className="flex gap-2">
+          <input type="text" value={code} onChange={(e) => setCode(e.target.value)} placeholder="粘贴授权码" aria-label="授权码"
+            className="h-10 flex-1 rounded-md border border-m3-outline bg-transparent px-3 text-[14px] text-m3-on-surface focus:border-m3-primary focus:outline-none" />
+          <button type="button" disabled={busy || !code.trim()} onClick={async () => {
+            setBusy(true);
+            const { data, error } = await api.activateLicense(code.trim());
+            setBusy(false);
+            if (!error && data?.ok) { setNotice("授权激活成功"); setCode(""); reload(); }
+            else setNotice(chineseError(data, error, "授权码无效，请核对后重试"));
+          }} className="rounded-full bg-m3-primary px-4 py-1.5 text-sm font-medium text-m3-on-primary disabled:opacity-50">激活</button>
+        </div>
+      )}
+      {notice && <p className="text-[13px] text-m3-on-surface-variant">{notice}</p>}
+    </div>
+  );
+}
+
 function WorkerAiCard() {
   const api = fromPrefs();
   const [enabled, setEnabled] = useState(false);
@@ -1237,7 +1294,7 @@ function UpdateCheckCard() {
     <div className="space-y-2.5 rounded-xl border border-m3-outline-variant/40 bg-m3-surface-container-low p-4 shadow-sm">
       <div className="text-[18px] font-semibold text-m3-on-surface">版本与更新</div>
       <p className="text-[13px] text-m3-on-surface-variant">
-        网页前端 v0.6.0。点下面按钮查看小主机后端版本和是否有新版。
+        网页前端 v0.7.0。点下面按钮查看小主机后端版本和是否有新版。
       </p>
       <button
         type="button"

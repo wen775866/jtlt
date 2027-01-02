@@ -85,7 +85,7 @@ export function validatePersistedState(value: unknown): PersistedState {
         !isStr(dev.token_hash) || dev.token_hash.length === 0 ||
         !isStr(dev.device_name) ||
         !isStr(dev.user) ||
-        (dev.role !== "admin" && dev.role !== "member") ||
+        (dev.role !== "admin" && dev.role !== "member" && dev.role !== "guest") ||
         !isStr(dev.created_at) ||
         !(dev.revoked_at === undefined || isStrOrNull(dev.revoked_at))
       ) bad();
