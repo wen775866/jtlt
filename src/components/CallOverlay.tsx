@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from "react";
-import { Mic, MicOff, Phone, PhoneOff, SwitchCamera, Video, VideoOff, Volume2, X } from "lucide-react";
+import { Mic, MicOff, Phone, PhoneOff, SwitchCamera, Video, VideoOff, X } from "lucide-react";
 import {
   chineseError,
   fromPrefs,
@@ -19,18 +19,6 @@ import {
 const SECURE_CONTEXT_MSG =
   "浏览器限制：局域网 http 下不能用摄像头/麦克风，请用 APK 打开，或给后端配 https/localhost 访问";
 const DEFAULT_ICE_SERVERS: RTCIceServer[] = [{ urls: "stun:stun.l.google.com:19302" }];
-const GAIN_LEVELS = [1, 1.8, 2.6] as const;
-const GAIN_STORAGE_KEY = "jtlt_call_gain_v1";
-
-function loadInitialGain(): number {
-  try {
-    const saved = Number(localStorage.getItem(GAIN_STORAGE_KEY));
-    if (saved === 1 || saved === 1.8 || saved === 2.6) return saved;
-  } catch {
-    // ignore
-  }
-  return 1.8;
-}
 
 type Phase = "idle" | "incoming" | "outgoing" | "connecting" | "active" | "ended";
 type Direction = "in" | "out";
@@ -136,8 +124,6 @@ export function CallOverlay({ bindingVersion = 0 }: { bindingVersion?: number })
   } | null>(null);
   const [localVersion, setLocalVersion] = useState(0);
   const [remoteVersion, setRemoteVersion] = useState(0);
-  const [gainLevel, setGainLevel] = useState<number>(loadInitialGain);
-  const gainLevelRef = useRef<number>(gainLevel);
 
   const uiRef = useRef<CallUi>(INITIAL_UI);
   const callRef = useRef<CallRow | null>(null);
@@ -173,13 +159,6 @@ export function CallOverlay({ bindingVersion = 0 }: { bindingVersion?: number })
   const localVideoRef = useRef<HTMLVideoElement | null>(null);
   const remoteVideoRef = useRef<HTMLVideoElement | null>(null);
   const remoteAudioRef = useRef<HTMLAudioElement | null>(null);
-  const boostRef = useRef<{
-    ctx: AudioContext;
-    source: MediaStreamAudioSourceNode;
-    comp: DynamicsCompressorNode;
-    gain: GainNode;
-    trackIds: string;
-  } | null>(null);
 
   const patchUi = (patch: Partial<CallUi>) => {
     uiRef.current = { ...uiRef.current, ...patch };
@@ -317,98 +296,10 @@ export function CallOverlay({ bindingVersion = 0 }: { bindingVersion?: number })
 
   // ---------- 资源清理 / 状态收尾 ----------
 
-  const teardownBoost = () => {
-    const b = boostRef.current;
-    boostRef.current = null;
-    if (b) {
-      try {
-        b.source.disconnect();
-        b.comp.disconnect();
-        b.gain.disconnect();
-        void b.ctx.close().catch(() => undefined);
-      } catch {
-        // ignore
-      }
-    }
-    for (const el of [remoteVideoRef.current, remoteAudioRef.current]) {
-      if (el) {
-        el.muted = false;
-        el.volume = 1;
-      }
-    }
-  };
-
-  const applyBoost = (stream: MediaStream | null, targetEl: HTMLMediaElement | null) => {
-    if (!stream || !targetEl) return;
-    targetEl.volume = 1;
-    const audioTracks = stream.getAudioTracks();
-    if (audioTracks.length === 0) {
-      targetEl.muted = false;
-      return;
-    }
-    const Ctor =
-      window.AudioContext ??
-      (window as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext;
-    if (!Ctor) {
-      targetEl.muted = false;
-      return;
-    }
-    const trackIds = audioTracks.map((t) => t.id).join(",");
-    const current = boostRef.current;
-    if (current && current.trackIds === trackIds) {
-      try {
-        current.gain.gain.value = gainLevelRef.current;
-        if (current.ctx.state === "suspended") {
-          void current.ctx.resume().catch(() => undefined);
-        }
-        targetEl.muted = current.ctx.state === "running";
-      } catch {
-        targetEl.muted = false;
-      }
-      return;
-    }
-    teardownBoost();
-    try {
-      const ctx = new Ctor();
-      const source = ctx.createMediaStreamSource(new MediaStream(audioTracks));
-      // 软限幅压缩：抬高轻声同时防止大声破音
-      const comp = ctx.createDynamicsCompressor();
-      comp.threshold.value = -14;
-      comp.knee.value = 18;
-      comp.ratio.value = 8;
-      comp.attack.value = 0.003;
-      comp.release.value = 0.15;
-      const gain = ctx.createGain();
-      gain.gain.value = gainLevelRef.current;
-      source.connect(comp).connect(gain).connect(ctx.destination);
-      const syncMuted = () => {
-        const elNow =
-          uiRef.current.media === "video" ? remoteVideoRef.current : remoteAudioRef.current;
-        if (elNow && boostRef.current?.ctx === ctx) {
-          elNow.muted = ctx.state === "running";
-        }
-      };
-      ctx.onstatechange = syncMuted;
-      boostRef.current = { ctx, source, comp, gain, trackIds };
-      if (ctx.state === "suspended") {
-        void ctx
-          .resume()
-          .then(syncMuted)
-          .catch(() => {
-            targetEl.muted = false;
-          });
-      }
-      syncMuted();
-    } catch {
-      teardownBoost();
-    }
-  };
-
   const teardownMedia = () => {
     mediaGenRef.current += 1;
     stopRingtone();
     stopCallTimers();
-    teardownBoost();
     if (pcRef.current) {
       pcRef.current.ontrack = null;
       pcRef.current.onicecandidate = null;
@@ -1223,6 +1114,7 @@ export function CallOverlay({ bindingVersion = 0 }: { bindingVersion?: number })
     const el = ui.media === "video" ? remoteVideoRef.current : remoteAudioRef.current;
     if (!el) return;
     if (el.srcObject !== stream) el.srcObject = stream;
+    el.muted = false;
     el.volume = 1;
     el
       .play()
@@ -1230,7 +1122,6 @@ export function CallOverlay({ bindingVersion = 0 }: { bindingVersion?: number })
         if (uiRef.current.playBlocked) patchUi({ playBlocked: false });
       })
       .catch(() => patchUi({ playBlocked: true }));
-    applyBoost(stream, el);
     // patchUi 只读 refs
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [ui.phase, ui.media, remoteVersion]);
@@ -1249,20 +1140,6 @@ export function CallOverlay({ bindingVersion = 0 }: { bindingVersion?: number })
     if (!track) return;
     track.enabled = !track.enabled;
     patchUi({ cameraOff: !track.enabled });
-  };
-
-  const cycleGain = () => {
-    const idx = GAIN_LEVELS.indexOf(gainLevelRef.current as (typeof GAIN_LEVELS)[number]);
-    const next = GAIN_LEVELS[(idx + 1) % GAIN_LEVELS.length];
-    gainLevelRef.current = next;
-    setGainLevel(next);
-    try {
-      localStorage.setItem(GAIN_STORAGE_KEY, String(next));
-    } catch {
-      // ignore
-    }
-    const el = uiRef.current.media === "video" ? remoteVideoRef.current : remoteAudioRef.current;
-    applyBoost(remoteStreamRef.current, el);
   };
 
   const switchCamera = async () => {
@@ -1355,11 +1232,14 @@ export function CallOverlay({ bindingVersion = 0 }: { bindingVersion?: number })
 
   const tryPlayRemote = () => {
     const el = ui.media === "video" ? remoteVideoRef.current : remoteAudioRef.current;
+    if (el) {
+      el.muted = false;
+      el.volume = 1;
+    }
     void el
       ?.play()
       .then(() => patchUi({ playBlocked: false }))
       .catch(() => undefined);
-    applyBoost(remoteStreamRef.current, el);
   };
 
   // ---------- 渲染 ----------
@@ -1413,8 +1293,8 @@ export function CallOverlay({ bindingVersion = 0 }: { bindingVersion?: number })
       )}
 
       {ui.phase !== "idle" && (
-        <div className="fixed inset-0 z-[60] flex justify-center bg-[#0e0a14]">
-          <div className="relative flex h-full w-full max-w-md flex-col overflow-hidden bg-[linear-gradient(180deg,#281d3a_0%,#17121f_52%,#0e0a14_100%)] text-white">
+        <div className="fixed inset-0 z-[60] flex justify-center bg-[#111113]">
+          <div className="relative flex h-full w-full max-w-md flex-col overflow-hidden bg-[linear-gradient(180deg,#2a2a2d_0%,#19191b_55%,#111113_100%)] text-white">
             {ui.media === "video" && inCall && (
               <video
                 ref={remoteVideoRef}
@@ -1432,58 +1312,61 @@ export function CallOverlay({ bindingVersion = 0 }: { bindingVersion?: number })
                 autoPlay
                 playsInline
                 muted
-                className={`absolute right-4 top-4 z-10 aspect-[3/4] w-24 rounded-xl border border-white/40 object-cover shadow-lg ${
+                className={`absolute right-3.5 top-20 z-10 aspect-[3/4] w-[90px] rounded-xl border border-white/70 object-cover shadow-lg ${
                   ui.facing === "user" ? "-scale-x-100" : ""
                 } ${ui.cameraOff ? "hidden" : ""}`}
               />
             )}
 
-            {ui.phase === "incoming" && (
-              <div className="relative z-10 pt-10 text-center text-[15px] font-medium text-white/70">
-                {ui.media === "video" ? "视频来电" : "语音来电"}
+            {ui.media === "video" && ui.phase === "active" && ui.hasRemoteVideo ? (
+              <div className="relative z-10 bg-gradient-to-b from-black/60 via-black/25 to-transparent px-5 pb-10 pt-5 text-center">
+                <div className="truncate text-[22px] font-semibold [text-shadow:0_1px_6px_rgba(0,0,0,0.45)]">
+                  {ui.peerName}
+                </div>
+                <div className="mt-1 text-[14px] text-white/85 tabular-nums [text-shadow:0_1px_6px_rgba(0,0,0,0.45)]">
+                  {ui.status}
+                  {showElapsed ? ` · ${formatElapsed(ui.elapsedSec)}` : ""}
+                </div>
               </div>
+            ) : (
+              ui.phase === "incoming" && (
+                <div className="relative z-10 pt-10 text-center text-[15px] font-medium text-white/70">
+                  {ui.media === "video" ? "视频来电" : "语音来电"}
+                </div>
+              )
             )}
 
             <div className="relative z-10 flex flex-1 flex-col items-center justify-center px-6 text-center">
               {!(ui.media === "video" && ui.phase === "active" && ui.hasRemoteVideo) && (
                 <>
-                  <div className="relative flex h-44 w-44 items-center justify-center">
+                  <div className="relative flex h-36 w-36 items-center justify-center">
                     {ui.phase === "incoming" && (
-                      <>
-                        <span
-                          aria-hidden="true"
-                          className="absolute h-28 w-28 rounded-full border-2 border-violet-300/45 motion-safe:animate-ping [animation-duration:2.2s]"
-                        />
-                        <span
-                          aria-hidden="true"
-                          className="absolute h-36 w-36 rounded-full border border-violet-300/20"
-                        />
-                      </>
+                      <span
+                        aria-hidden="true"
+                        className="absolute h-28 w-28 rounded-[20px] border-2 border-white/30 motion-safe:animate-ping [animation-duration:2.2s]"
+                      />
                     )}
-                    <div className="relative flex h-28 w-28 items-center justify-center rounded-full border-2 border-white/20 bg-[linear-gradient(135deg,#7c5cbf,#5b4396)] text-[44px] font-semibold text-white shadow-xl">
+                    <div className="relative flex h-[104px] w-[104px] items-center justify-center rounded-[18px] bg-[linear-gradient(145deg,#4b5563,#2f3540)] text-[44px] font-semibold text-white shadow-xl">
                       {ui.peerName.slice(0, 1) || "?"}
                     </div>
                   </div>
-                  <div className="mt-4 max-w-full truncate text-[30px] font-semibold tracking-tight">
+                  <div className="mt-4 max-w-full truncate text-[28px] font-semibold tracking-tight">
                     {ui.peerName}
                   </div>
+                  <div className="mt-2 text-[15px] text-white/72 tabular-nums">
+                    {ui.phase === "incoming"
+                      ? ui.status || `邀请你${mediaLabel(ui.media)}`
+                      : `${mediaLabel(ui.media)} · ${ui.status}${
+                          showElapsed ? ` · ${formatElapsed(ui.elapsedSec)}` : ""
+                        }`}
+                  </div>
                 </>
-              )}
-              {ui.phase === "incoming" ? (
-                <div className="mt-2 text-[16px] text-white/72">
-                  {ui.status || `邀请你${mediaLabel(ui.media)}`}
-                </div>
-              ) : (
-                <div className="mt-2 rounded-full bg-black/35 px-3 py-1 text-[14px] text-white/90 tabular-nums">
-                  {mediaLabel(ui.media)} · {ui.status}
-                  {showElapsed ? ` · ${formatElapsed(ui.elapsedSec)}` : ""}
-                </div>
               )}
               {ui.playBlocked && inCall && (
                 <button
                   type="button"
                   onClick={tryPlayRemote}
-                  className="mt-4 rounded-full bg-m3-primary px-5 py-2 text-sm font-medium text-m3-on-primary"
+                  className="mt-4 rounded-full bg-[#07C160] px-5 py-2 text-sm font-medium text-white shadow-lg"
                 >
                   点这里开启声音
                 </button>
@@ -1491,43 +1374,43 @@ export function CallOverlay({ bindingVersion = 0 }: { bindingVersion?: number })
             </div>
 
             <div
-              className={`relative z-10 flex items-end pb-14 pt-4 ${
-                ui.phase === "incoming"
-                  ? "w-full justify-evenly px-6"
-                  : "justify-center gap-3 px-4 sm:gap-5 sm:px-6"
+              className={`relative z-10 flex flex-col items-center gap-6 px-4 pb-10 pt-9 ${
+                ui.media === "video" && ui.phase === "active" && ui.hasRemoteVideo
+                  ? "bg-gradient-to-t from-black/72 via-black/34 to-transparent"
+                  : ""
               }`}
             >
               {ui.phase === "incoming" ? (
-                <>
-                  <div className="flex flex-col items-center gap-3">
+                <div className="flex w-full max-w-[320px] items-start justify-between px-4">
+                  <div className="flex flex-col items-center gap-2.5">
                     <button
                       type="button"
                       aria-label="拒接"
                       disabled={ui.busy}
                       onClick={() => void rejectOrHangup()}
-                      className="flex h-[76px] w-[76px] items-center justify-center rounded-full bg-[#dc2626] text-white shadow-xl transition-transform active:scale-95 disabled:opacity-50"
+                      className="flex h-[68px] w-[68px] items-center justify-center rounded-full bg-[#FA5151] text-white shadow-xl transition-transform active:scale-95 disabled:opacity-50"
                     >
-                      <PhoneOff className="h-8 w-8" />
+                      <PhoneOff className="h-[30px] w-[30px]" />
                     </button>
-                    <span className="text-[15px] font-medium text-white/90">拒接</span>
+                    <span className="text-[13px] text-white/90">拒绝</span>
                   </div>
-                  <div className="flex flex-col items-center gap-3">
+                  <div className="flex flex-col items-center gap-2.5">
                     <button
                       type="button"
                       aria-label="接听"
                       disabled={ui.busy}
                       onClick={() => void acceptCall()}
-                      className="flex h-[76px] w-[76px] items-center justify-center rounded-full bg-[#16a34a] text-white shadow-xl transition-transform active:scale-95 disabled:opacity-50"
+                      className="flex h-[68px] w-[68px] items-center justify-center rounded-full bg-[#07C160] text-white shadow-xl transition-transform active:scale-95 disabled:opacity-50"
                     >
                       {ui.media === "video" ? (
-                        <Video className="h-8 w-8" />
+                        <Video className="h-[30px] w-[30px]" />
                       ) : (
-                        <Phone className="h-8 w-8" />
+                        <Phone className="h-[30px] w-[30px]" />
                       )}
                     </button>
-                    <span className="text-[15px] font-medium text-white/90">接听</span>
+                    <span className="text-[13px] text-white/90">接听</span>
                   </div>
-                </>
+                </div>
               ) : ui.phase === "ended" ? (
                 <button
                   type="button"
@@ -1539,80 +1422,75 @@ export function CallOverlay({ bindingVersion = 0 }: { bindingVersion?: number })
                 </button>
               ) : (
                 <>
-                  <div className="flex flex-col items-center gap-1.5">
-                    <button
-                      type="button"
-                      aria-label={ui.muted ? "取消静音" : "静音"}
-                      onClick={toggleMute}
-                      className={`flex h-12 w-12 items-center justify-center rounded-full shadow-lg sm:h-14 sm:w-14 ${
-                        ui.muted ? "bg-white text-[#17121f]" : "bg-white/15 text-white"
-                      }`}
-                    >
-                      {ui.muted ? <MicOff className="h-5 w-5 sm:h-6 sm:w-6" /> : <Mic className="h-5 w-5 sm:h-6 sm:w-6" />}
-                    </button>
-                    <span className="text-[11px] text-white/80 sm:text-[12px]">
-                      {ui.muted ? "已静音" : "静音"}
-                    </span>
+                  <div className="flex w-full max-w-[340px] items-start justify-evenly gap-2">
+                    <div className="flex flex-col items-center gap-2">
+                      <button
+                        type="button"
+                        aria-label={ui.muted ? "取消静音" : "静音"}
+                        onClick={toggleMute}
+                        className={`flex h-[58px] w-[58px] items-center justify-center rounded-full border transition-transform active:scale-95 ${
+                          ui.muted
+                            ? "border-white bg-white text-[#19191b]"
+                            : "border-white/15 bg-white/18 text-white backdrop-blur-md"
+                        }`}
+                      >
+                        {ui.muted ? <MicOff className="h-6 w-6" /> : <Mic className="h-6 w-6" />}
+                      </button>
+                      <span className="whitespace-nowrap text-[13px] text-white/90 [text-shadow:0_1px_4px_rgba(0,0,0,0.45)]">
+                        {ui.muted ? "已静音" : "静音"}
+                      </span>
+                    </div>
+                    {ui.media === "video" && (
+                      <>
+                        <div className="flex flex-col items-center gap-2">
+                          <button
+                            type="button"
+                            aria-label={ui.cameraOff ? "打开摄像头" : "关摄像头"}
+                            onClick={toggleCamera}
+                            className={`flex h-[58px] w-[58px] items-center justify-center rounded-full border transition-transform active:scale-95 ${
+                              ui.cameraOff
+                                ? "border-white bg-white text-[#19191b]"
+                                : "border-white/15 bg-white/18 text-white backdrop-blur-md"
+                            }`}
+                          >
+                            {ui.cameraOff ? (
+                              <VideoOff className="h-6 w-6" />
+                            ) : (
+                              <Video className="h-6 w-6" />
+                            )}
+                          </button>
+                          <span className="whitespace-nowrap text-[13px] text-white/90 [text-shadow:0_1px_4px_rgba(0,0,0,0.45)]">
+                            {ui.cameraOff ? "已关摄" : "摄像头"}
+                          </span>
+                        </div>
+                        <div className="flex flex-col items-center gap-2">
+                          <button
+                            type="button"
+                            aria-label="切换前后摄像头"
+                            onClick={() => void switchCamera()}
+                            className="flex h-[58px] w-[58px] items-center justify-center rounded-full border border-white/15 bg-white/18 text-white backdrop-blur-md transition-transform active:scale-95"
+                          >
+                            <SwitchCamera className="h-6 w-6" />
+                          </button>
+                          <span className="whitespace-nowrap text-[13px] text-white/90 [text-shadow:0_1px_4px_rgba(0,0,0,0.45)]">
+                            翻转
+                          </span>
+                        </div>
+                      </>
+                    )}
                   </div>
-                  <div className="flex flex-col items-center gap-1.5">
-                    <button
-                      type="button"
-                      aria-label="切换音量放大"
-                      onClick={cycleGain}
-                      className={`flex h-12 w-12 items-center justify-center rounded-full shadow-lg sm:h-14 sm:w-14 ${
-                        gainLevel > 1 ? "bg-white text-[#17121f]" : "bg-white/15 text-white"
-                      }`}
-                    >
-                      <Volume2 className="h-5 w-5 sm:h-6 sm:w-6" />
-                    </button>
-                    <span className="text-[11px] text-white/80 sm:text-[12px]">
-                      {gainLevel === 1 ? "音量100%" : `放大${Math.round(gainLevel * 100)}%`}
-                    </span>
-                  </div>
-                  {ui.media === "video" && (
-                    <>
-                      <div className="flex flex-col items-center gap-1.5">
-                        <button
-                          type="button"
-                          aria-label={ui.cameraOff ? "打开摄像头" : "关摄像头"}
-                          onClick={toggleCamera}
-                          className={`flex h-12 w-12 items-center justify-center rounded-full shadow-lg sm:h-14 sm:w-14 ${
-                            ui.cameraOff ? "bg-white text-[#17121f]" : "bg-white/15 text-white"
-                          }`}
-                        >
-                          {ui.cameraOff ? (
-                            <VideoOff className="h-5 w-5 sm:h-6 sm:w-6" />
-                          ) : (
-                            <Video className="h-5 w-5 sm:h-6 sm:w-6" />
-                          )}
-                        </button>
-                        <span className="text-[11px] text-white/80 sm:text-[12px]">
-                          {ui.cameraOff ? "已关摄" : "关摄"}
-                        </span>
-                      </div>
-                      <div className="flex flex-col items-center gap-1.5">
-                        <button
-                          type="button"
-                          aria-label="切换前后摄像头"
-                          onClick={() => void switchCamera()}
-                          className="flex h-12 w-12 items-center justify-center rounded-full bg-white/15 text-white shadow-lg sm:h-14 sm:w-14"
-                        >
-                          <SwitchCamera className="h-5 w-5 sm:h-6 sm:w-6" />
-                        </button>
-                        <span className="text-[11px] text-white/80 sm:text-[12px]">切镜头</span>
-                      </div>
-                    </>
-                  )}
-                  <div className="flex flex-col items-center gap-1.5">
+                  <div className="flex flex-col items-center gap-2">
                     <button
                       type="button"
                       aria-label="挂断"
                       onClick={() => void rejectOrHangup()}
-                      className="flex h-14 w-14 items-center justify-center rounded-full bg-m3-error text-white shadow-lg sm:h-16 sm:w-16"
+                      className="flex h-[68px] w-[68px] items-center justify-center rounded-full bg-[#FA5151] text-white shadow-xl transition-transform active:scale-95"
                     >
-                      <PhoneOff className="h-6 w-6 sm:h-7 sm:w-7" />
+                      <PhoneOff className="h-[30px] w-[30px]" />
                     </button>
-                    <span className="text-[11px] text-white/80 sm:text-[12px]">挂断</span>
+                    <span className="text-[13px] text-white/90 [text-shadow:0_1px_4px_rgba(0,0,0,0.45)]">
+                      挂断
+                    </span>
                   </div>
                 </>
               )}

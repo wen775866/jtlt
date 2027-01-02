@@ -47,6 +47,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Call
 import androidx.compose.material.icons.filled.CallEnd
@@ -703,7 +704,7 @@ fun CallWebViewScreen(
             else -> Box(
                 Modifier
                     .fillMaxSize()
-                    .background(Color(0xFF17121F))
+                    .background(Color(0xFF19191B))
                     .padding(24.dp),
                 contentAlignment = Alignment.Center
             ) {
@@ -718,7 +719,7 @@ fun CallWebViewScreen(
                         color = Color.White
                     )
                     Spacer(Modifier.height(20.dp))
-                    CircularProgressIndicator(color = Color(0xFFD0BCFF))
+                    CircularProgressIndicator(color = Color(0xFF07C160))
                     Spacer(Modifier.height(16.dp))
                     Text(
                         if (permissionState == "pending") "正在申请权限…" else "正在连接通话…",
@@ -779,9 +780,9 @@ fun IncomingCallOverlay(
 
     val bgBrush = Brush.verticalGradient(
         colors = listOf(
-            Color(0xFF281D3A),
-            Color(0xFF17121F),
-            Color(0xFF0E0A14)
+            Color(0xFF2A2A2D),
+            Color(0xFF19191B),
+            Color(0xFF111113)
         )
     )
 
@@ -814,48 +815,48 @@ fun IncomingCallOverlay(
 
             Spacer(Modifier.weight(0.85f))
 
-            // 来电者头像与柔和扩散光环
+            // 微信风格圆角方形头像与柔和扩散光环
+            val avatarShape = RoundedCornerShape(18.dp)
             Box(
-                modifier = Modifier.size(188.dp),
+                modifier = Modifier.size(164.dp),
                 contentAlignment = Alignment.Center
             ) {
                 Box(
                     modifier = Modifier
-                        .size(116.dp)
+                        .size(108.dp)
                         .graphicsLayer {
-                            val s = 1f + ring1 * 0.62f
+                            val s = 1f + ring1 * 0.52f
                             scaleX = s
                             scaleY = s
-                            alpha = (1f - ring1) * 0.36f
+                            alpha = (1f - ring1) * 0.34f
                         }
-                        .clip(CircleShape)
-                        .border(2.dp, Color(0xFFC4B5FD), CircleShape)
+                        .clip(avatarShape)
+                        .border(2.dp, Color.White.copy(alpha = 0.55f), avatarShape)
                 )
                 Box(
                     modifier = Modifier
-                        .size(116.dp)
+                        .size(108.dp)
                         .graphicsLayer {
-                            val s = 1f + ring2 * 0.62f
+                            val s = 1f + ring2 * 0.52f
                             scaleX = s
                             scaleY = s
-                            alpha = (1f - ring2) * 0.36f
+                            alpha = (1f - ring2) * 0.34f
                         }
-                        .clip(CircleShape)
-                        .border(2.dp, Color(0xFFC4B5FD), CircleShape)
+                        .clip(avatarShape)
+                        .border(2.dp, Color.White.copy(alpha = 0.55f), avatarShape)
                 )
                 Box(
                     modifier = Modifier
-                        .size(112.dp)
-                        .clip(CircleShape)
+                        .size(104.dp)
+                        .clip(avatarShape)
                         .background(
                             Brush.linearGradient(
                                 colors = listOf(
-                                    Color(0xFF7C5CBF),
-                                    Color(0xFF5B4396)
+                                    Color(0xFF4B5563),
+                                    Color(0xFF2F3540)
                                 )
                             )
-                        )
-                        .border(2.dp, Color.White.copy(alpha = 0.18f), CircleShape),
+                        ),
                     contentAlignment = Alignment.Center
                 ) {
                     Text(
@@ -867,11 +868,11 @@ fun IncomingCallOverlay(
                 }
             }
 
-            Spacer(Modifier.height(22.dp))
+            Spacer(Modifier.height(20.dp))
 
             Text(
                 text = displayName,
-                fontSize = 32.sp,
+                fontSize = 30.sp,
                 fontWeight = FontWeight.SemiBold,
                 color = Color.White,
                 maxLines = 1,
@@ -882,13 +883,13 @@ fun IncomingCallOverlay(
 
             Text(
                 text = inviteText,
-                fontSize = 16.sp,
+                fontSize = 15.sp,
                 color = Color.White.copy(alpha = 0.72f)
             )
 
             Spacer(Modifier.weight(1.15f))
 
-            // 底部拇指操作区：两个大圆按钮充分拉开间距，防止误触
+            // 底部拇指操作区：微信红/绿大圆按钮，充分拉开间距防误触
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
@@ -899,35 +900,34 @@ fun IncomingCallOverlay(
                 Column(horizontalAlignment = Alignment.CenterHorizontally) {
                     Surface(
                         onClick = onReject,
-                        modifier = Modifier.size(76.dp),
+                        modifier = Modifier.size(68.dp),
                         shape = CircleShape,
-                        color = Color(0xFFDC2626),
+                        color = Color(0xFFFA5151),
                         shadowElevation = 8.dp
                     ) {
                         Box(contentAlignment = Alignment.Center) {
                             Icon(
                                 imageVector = Icons.Filled.CallEnd,
-                                contentDescription = "拒接",
+                                contentDescription = "拒绝",
                                 tint = Color.White,
-                                modifier = Modifier.size(32.dp)
+                                modifier = Modifier.size(30.dp)
                             )
                         }
                     }
-                    Spacer(Modifier.height(12.dp))
+                    Spacer(Modifier.height(10.dp))
                     Text(
-                        text = "拒接",
-                        fontSize = 15.sp,
-                        fontWeight = FontWeight.Medium,
-                        color = Color.White.copy(alpha = 0.92f)
+                        text = "拒绝",
+                        fontSize = 13.sp,
+                        color = Color.White.copy(alpha = 0.9f)
                     )
                 }
 
                 Column(horizontalAlignment = Alignment.CenterHorizontally) {
                     Surface(
                         onClick = onAccept,
-                        modifier = Modifier.size(76.dp),
+                        modifier = Modifier.size(68.dp),
                         shape = CircleShape,
-                        color = Color(0xFF16A34A),
+                        color = Color(0xFF07C160),
                         shadowElevation = 8.dp
                     ) {
                         Box(contentAlignment = Alignment.Center) {
@@ -935,16 +935,15 @@ fun IncomingCallOverlay(
                                 imageVector = if (isVideo) Icons.Filled.Videocam else Icons.Filled.Call,
                                 contentDescription = "接听",
                                 tint = Color.White,
-                                modifier = Modifier.size(32.dp)
+                                modifier = Modifier.size(30.dp)
                             )
                         }
                     }
-                    Spacer(Modifier.height(12.dp))
+                    Spacer(Modifier.height(10.dp))
                     Text(
                         text = "接听",
-                        fontSize = 15.sp,
-                        fontWeight = FontWeight.Medium,
-                        color = Color.White.copy(alpha = 0.92f)
+                        fontSize = 13.sp,
+                        color = Color.White.copy(alpha = 0.9f)
                     )
                 }
             }

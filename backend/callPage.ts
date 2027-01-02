@@ -13,70 +13,134 @@ export const CALL_PAGE_HTML = `<!DOCTYPE html>
 <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no, viewport-fit=cover">
 <title>语音/视频通话</title>
 <style>
-  * { box-sizing: border-box; margin: 0; padding: 0; }
+  * { box-sizing: border-box; margin: 0; padding: 0; -webkit-tap-highlight-color: transparent; }
   html, body { height: 100%; }
   body {
-    font-family: -apple-system, "PingFang SC", "Microsoft YaHei", sans-serif;
-    background: linear-gradient(160deg, #efe9ff 0%, #ddd0ff 55%, #c9b8f5 100%);
-    color: #2e2450; overflow: hidden; -webkit-user-select: none; user-select: none;
+    font-family: -apple-system, "PingFang SC", "MiSans", "Microsoft YaHei", sans-serif;
+    background: linear-gradient(180deg, #2a2a2d 0%, #19191b 55%, #111113 100%);
+    color: #fff;
+    overflow: hidden;
+    -webkit-user-select: none;
+    user-select: none;
   }
   #stage { position: fixed; inset: 0; }
   #remoteVideo {
     position: absolute; inset: 0; width: 100%; height: 100%;
-    object-fit: cover; background: #241b45; display: none;
+    object-fit: cover; background: #19191b; display: none;
   }
   #topBar {
     position: absolute; top: 0; left: 0; right: 0; z-index: 5;
-    padding: calc(14px + env(safe-area-inset-top)) 18px 10px;
+    padding: calc(18px + env(safe-area-inset-top)) 20px 36px;
     text-align: center; pointer-events: none;
   }
-  #peerName { font-size: 22px; font-weight: 700; text-shadow: 0 1px 8px rgba(255,255,255,.6); }
-  #status { margin-top: 4px; font-size: 15px; color: #574a8a; }
-  #timer { margin-top: 2px; font-size: 15px; color: #574a8a; font-variant-numeric: tabular-nums; }
-  body.on-video #peerName { color: #fff; text-shadow: 0 1px 10px rgba(0,0,0,.55); }
-  body.on-video #status, body.on-video #timer { color: #efe9ff; text-shadow: 0 1px 8px rgba(0,0,0,.55); }
+  body.on-video #topBar {
+    background: linear-gradient(180deg, rgba(0,0,0,.62) 0%, rgba(0,0,0,.28) 62%, rgba(0,0,0,0) 100%);
+  }
+  #peerName {
+    font-size: 22px; font-weight: 600; color: #fff;
+    text-shadow: 0 1px 6px rgba(0,0,0,.45);
+    overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+  }
+  #status {
+    margin-top: 4px; font-size: 14px; color: rgba(255,255,255,.82);
+    text-shadow: 0 1px 6px rgba(0,0,0,.45);
+  }
+  #timer {
+    margin-top: 2px; font-size: 15px; font-weight: 500;
+    color: rgba(255,255,255,.92); font-variant-numeric: tabular-nums;
+    text-shadow: 0 1px 6px rgba(0,0,0,.45);
+  }
   #avatarWrap {
     position: absolute; inset: 0; z-index: 2;
-    display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 16px;
+    display: flex; flex-direction: column; align-items: center; justify-content: center;
+    gap: 16px; padding-bottom: 96px;
   }
   #avatar {
-    width: 118px; height: 118px; border-radius: 50%;
-    background: linear-gradient(145deg, #8b6fe8, #6a4fd0); color: #fff;
-    display: flex; align-items: center; justify-content: center;
-    font-size: 52px; font-weight: 700; box-shadow: 0 12px 32px rgba(90,60,180,.35);
+    width: 104px; height: 104px; border-radius: 18px;
+    background: linear-gradient(145deg, #4b5563, #2f3540);
+    color: #fff; display: flex; align-items: center; justify-content: center;
+    font-size: 46px; font-weight: 600;
+    box-shadow: 0 10px 28px rgba(0,0,0,.38);
   }
-  #mediaLabel { font-size: 16px; color: #574a8a; }
+  #mediaLabel { font-size: 15px; color: rgba(255,255,255,.7); }
   #localVideo {
     position: absolute; z-index: 4; right: 14px;
-    bottom: calc(118px + env(safe-area-inset-bottom));
-    width: 96px; height: 128px; object-fit: cover; border-radius: 14px;
-    background: #241b45; border: 2px solid rgba(255,255,255,.85);
-    box-shadow: 0 8px 24px rgba(40,25,90,.35); display: none;
+    top: calc(78px + env(safe-area-inset-top));
+    width: 90px; height: 120px; object-fit: cover; border-radius: 12px;
+    background: #19191b; border: 1.5px solid rgba(255,255,255,.7);
+    box-shadow: 0 8px 24px rgba(0,0,0,.42); display: none;
   }
   #localVideo.mirror { transform: scaleX(-1); }
+
+  /* 微信风格底部控制栏：上排图标圆钮（绝不换行），下排居中挂断/接听大圆钮 */
   #controls {
     position: absolute; z-index: 6; left: 0; right: 0; bottom: 0;
-    padding: 14px 12px calc(20px + env(safe-area-inset-bottom));
-    display: flex; justify-content: center; align-items: flex-end; gap: 14px; flex-wrap: wrap;
+    padding: 36px 16px calc(30px + env(safe-area-inset-bottom));
+    display: flex; flex-direction: column; align-items: center; gap: 24px;
   }
-  .btn {
-    border: none; cursor: pointer; font-family: inherit;
-    min-width: 68px; padding: 12px 14px; border-radius: 999px;
-    font-size: 15px; font-weight: 600; color: #3b2d6e;
-    background: rgba(255,255,255,.88); box-shadow: 0 4px 16px rgba(90,60,180,.22);
+  body.on-video #controls {
+    background: linear-gradient(0deg, rgba(0,0,0,.72) 0%, rgba(0,0,0,.34) 58%, rgba(0,0,0,0) 100%);
   }
-  .btn:active { transform: scale(.96); }
-  .btn.off { background: #3b2d6e; color: #efe9ff; }
-  .btn.accept { background: #22a35a; color: #fff; min-width: 92px; padding: 15px 18px; font-size: 17px; }
-  .btn.hangup { background: #e23b3b; color: #fff; min-width: 92px; padding: 15px 18px; font-size: 17px; }
+  .ctrl-row {
+    width: 100%; max-width: 360px;
+    display: flex; justify-content: space-evenly; align-items: flex-start; gap: 8px;
+  }
+  .ctrl-row.is-empty { display: none; }
+  .action-row {
+    width: 100%; max-width: 360px;
+    display: flex; justify-content: center; align-items: flex-start; gap: 72px;
+  }
+  .ctl {
+    border: none; background: transparent; padding: 0; cursor: pointer;
+    font-family: inherit; color: #fff;
+    display: flex; flex-direction: column; align-items: center; gap: 8px;
+    min-width: 66px; flex-shrink: 0;
+  }
+  .ctl:disabled { opacity: .55; }
+  .ctl-icon {
+    width: 58px; height: 58px; border-radius: 50%;
+    background: rgba(255,255,255,.18);
+    backdrop-filter: blur(12px);
+    -webkit-backdrop-filter: blur(12px);
+    border: 1px solid rgba(255,255,255,.12);
+    color: #fff;
+    display: flex; align-items: center; justify-content: center;
+    transition: transform .12s ease, background-color .15s ease, color .15s ease;
+  }
+  .ctl:active .ctl-icon { transform: scale(.93); }
+  .ctl.active .ctl-icon {
+    background: #fff; color: #19191b; border-color: #fff;
+  }
+  .ctl-icon svg { width: 26px; height: 26px; display: block; }
+  .ctl-icon.primary {
+    width: 68px; height: 68px; border: none;
+    backdrop-filter: none; -webkit-backdrop-filter: none;
+    box-shadow: 0 8px 22px rgba(0,0,0,.35);
+  }
+  .ctl-icon.primary svg { width: 30px; height: 30px; }
+  .ctl-icon.accept { background: #07C160; color: #fff; }
+  .ctl-icon.hangup { background: #FA5151; color: #fff; }
+  .ctl-label {
+    font-size: 13px; font-weight: 400; color: rgba(255,255,255,.92);
+    white-space: nowrap; text-shadow: 0 1px 4px rgba(0,0,0,.45);
+  }
   .hidden { display: none !important; }
+
   #errorPanel {
     position: absolute; inset: 0; z-index: 10; display: none;
     flex-direction: column; align-items: center; justify-content: center;
-    gap: 18px; padding: 28px; text-align: center;
-    background: linear-gradient(160deg, #efe9ff, #ddd0ff);
+    gap: 20px; padding: 28px; text-align: center;
+    background: linear-gradient(180deg, #2a2a2d 0%, #19191b 100%);
   }
-  #errorText { font-size: 17px; line-height: 1.65; color: #3b2d6e; max-width: 420px; }
+  #errorText { font-size: 16px; line-height: 1.65; color: rgba(255,255,255,.92); max-width: 360px; }
+  .err-btn {
+    border: none; cursor: pointer; font-family: inherit;
+    padding: 12px 24px; border-radius: 999px;
+    font-size: 15px; font-weight: 500;
+    background: rgba(255,255,255,.16); color: #fff;
+  }
+  .err-btn:active { transform: scale(.96); }
+  .err-btn.accept { background: #07C160; color: #fff; }
 </style>
 </head>
 <body>
@@ -93,19 +157,55 @@ export const CALL_PAGE_HTML = `<!DOCTYPE html>
     <div id="timer"></div>
   </div>
   <div id="controls">
-    <button id="muteBtn" class="btn hidden" type="button">静音</button>
-    <button id="speakerBtn" class="btn hidden" type="button">免提</button>
-    <button id="boostBtn" class="btn hidden" type="button">放大</button>
-    <button id="cameraBtn" class="btn hidden" type="button">关摄像头</button>
-    <button id="switchBtn" class="btn hidden" type="button">切换摄像头</button>
-    <button id="acceptBtn" class="btn accept hidden" type="button">接听</button>
-    <button id="hangupBtn" class="btn hangup" type="button">挂断</button>
+    <div id="toolRow" class="ctrl-row is-empty">
+      <button id="muteBtn" class="ctl hidden" type="button" aria-label="静音">
+        <span class="ctl-icon">
+          <svg id="muteIconOn" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 2a3 3 0 0 0-3 3v7a3 3 0 0 0 6 0V5a3 3 0 0 0-3-3Z"/><path d="M19 10v2a7 7 0 0 1-14 0v-2"/><line x1="12" x2="12" y1="19" y2="22"/></svg>
+          <svg id="muteIconOff" class="hidden" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><line x1="2" x2="22" y1="2" y2="22"/><path d="M18.89 13.23A7.12 7.12 0 0 0 19 12v-2"/><path d="M5 10v2a7 7 0 0 0 12 5"/><path d="M15 9.34V5a3 3 0 0 0-5.68-1.33"/><path d="M9 9v3a3 3 0 0 0 5.12 2.12"/><line x1="12" x2="12" y1="19" y2="22"/></svg>
+        </span>
+        <span id="muteLabel" class="ctl-label">静音</span>
+      </button>
+      <button id="speakerBtn" class="ctl hidden" type="button" aria-label="免提">
+        <span class="ctl-icon">
+          <svg id="speakerIconOn" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5"/><path d="M15.54 8.46a5 5 0 0 1 0 7.07"/><path d="M19.07 4.93a10 10 0 0 1 0 14.14"/></svg>
+          <svg id="speakerIconOff" class="hidden" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5"/><line x1="23" x2="17" y1="9" y2="15"/><line x1="17" x2="23" y1="9" y2="15"/></svg>
+        </span>
+        <span id="speakerLabel" class="ctl-label">免提</span>
+      </button>
+      <button id="cameraBtn" class="ctl hidden" type="button" aria-label="摄像头">
+        <span class="ctl-icon">
+          <svg id="cameraIconOn" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m16 13 5.223 3.482a.5.5 0 0 0 .777-.416V7.87a.5.5 0 0 0-.752-.432L16 10.5"/><rect x="2" y="6" width="14" height="12" rx="2"/></svg>
+          <svg id="cameraIconOff" class="hidden" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M10.66 6H14a2 2 0 0 1 2 2v2.5l5.248-3.062A.5.5 0 0 1 22 7.87v8.196"/><path d="M16 16a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h2"/><line x1="2" x2="22" y1="2" y2="22"/></svg>
+        </span>
+        <span id="cameraLabel" class="ctl-label">摄像头</span>
+      </button>
+      <button id="switchBtn" class="ctl hidden" type="button" aria-label="翻转镜头">
+        <span class="ctl-icon">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M11 19H4a2 2 0 0 1-2-2V7a2 2 0 0 1 2-2h5"/><path d="M13 5h7a2 2 0 0 1 2 2v10a2 2 0 0 1-2 2h-5"/><circle cx="12" cy="12" r="3"/><path d="m18 22-3-3 3-3"/><path d="m6 2 3 3-3 3"/></svg>
+        </span>
+        <span class="ctl-label">翻转</span>
+      </button>
+    </div>
+    <div class="action-row">
+      <button id="hangupBtn" class="ctl" type="button" aria-label="挂断">
+        <span class="ctl-icon primary hangup">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M10.68 13.31a16 16 0 0 0 3.41 2.6l1.27-1.27a2 2 0 0 1 2.11-.45 12.84 12.84 0 0 0 2.81.7 2 2 0 0 1 1.72 2v3a2 2 0 0 1-2.18 2 19.79 19.79 0 0 1-8.63-3.07 19.42 19.42 0 0 1-6-6 19.79 19.79 0 0 1-3.07-8.67A2 2 0 0 1 4.11 2h3a2 2 0 0 1 2 1.72 12.84 12.84 0 0 0 .7 2.81 2 2 0 0 1-.45 2.11L8.09 9.91"/><line x1="22" x2="2" y1="2" y2="22"/></svg>
+        </span>
+        <span id="hangupLabel" class="ctl-label">挂断</span>
+      </button>
+      <button id="acceptBtn" class="ctl hidden" type="button" aria-label="接听">
+        <span class="ctl-icon primary accept">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M22 16.92v3a2 2 0 0 1-2.18 2 19.79 19.79 0 0 1-8.63-3.07 19.5 19.5 0 0 1-6-6 19.79 19.79 0 0 1-3.07-8.67A2 2 0 0 1 4.11 2h3a2 2 0 0 1 2 1.72 12.84 12.84 0 0 0 .7 2.81 2 2 0 0 1-.45 2.11L8.09 9.91a16 16 0 0 0 6 6l1.27-1.27a2 2 0 0 1 2.11-.45 12.84 12.84 0 0 0 2.81.7A2 2 0 0 1 22 16.92z"/></svg>
+        </span>
+        <span class="ctl-label">接听</span>
+      </button>
+    </div>
   </div>
   <div id="errorPanel">
     <div id="errorText"></div>
     <div style="display:flex;gap:12px;justify-content:center;flex-wrap:wrap;">
-      <button id="fallbackAudioBtn" class="btn accept hidden" type="button">改打语音通话</button>
-      <button id="closeBtn" class="btn" type="button">关闭</button>
+      <button id="fallbackAudioBtn" class="err-btn accept hidden" type="button">改打语音通话</button>
+      <button id="closeBtn" class="err-btn" type="button">关闭</button>
     </div>
   </div>
 </div>
@@ -127,8 +227,11 @@ export const CALL_PAGE_HTML = `<!DOCTYPE html>
 
   var el = {};
   ["remoteVideo", "localVideo", "avatarWrap", "avatar", "mediaLabel", "peerName",
-   "status", "timer", "muteBtn", "speakerBtn", "boostBtn", "cameraBtn", "switchBtn",
-   "acceptBtn", "hangupBtn", "errorPanel", "errorText", "fallbackAudioBtn", "closeBtn"].forEach(function (id) {
+   "status", "timer", "toolRow", "muteBtn", "muteLabel", "muteIconOn", "muteIconOff",
+   "speakerBtn", "speakerLabel", "speakerIconOn", "speakerIconOff",
+   "cameraBtn", "cameraLabel", "cameraIconOn", "cameraIconOff",
+   "switchBtn", "acceptBtn", "hangupBtn", "hangupLabel",
+   "errorPanel", "errorText", "fallbackAudioBtn", "closeBtn"].forEach(function (id) {
     el[id] = document.getElementById(id);
   });
   el.peerName.textContent = peerName;
@@ -161,13 +264,6 @@ export const CALL_PAGE_HTML = `<!DOCTYPE html>
   var camOff = false;
   var ringCtx = null;
   var ringInt = null;
-  var GAIN_LEVELS = [1.0, 1.8, 2.6];
-  var gainIndex = 1;
-  try {
-    var savedGain = parseFloat(localStorage.getItem("jtlt_call_gain_v1") || "");
-    if (savedGain === 1.0) gainIndex = 0;
-    else if (savedGain === 2.6) gainIndex = 2;
-  } catch (e) { /* ignore */ }
   var hasNativeSpeaker = Boolean(
     window.JtltNative && typeof window.JtltNative.setSpeaker === "function"
   );
@@ -175,82 +271,28 @@ export const CALL_PAGE_HTML = `<!DOCTYPE html>
   if (hasNativeSpeaker && typeof window.JtltNative.isSpeaker === "function") {
     try { speakerOn = Boolean(window.JtltNative.isSpeaker()); } catch (e) { speakerOn = true; }
   }
-  var boostCtx = null;
-  var boostSource = null;
-  var boostGain = null;
-  var boostComp = null;
-  var boostTrackIds = "";
 
-  function updateBoostBtn() {
-    var g = GAIN_LEVELS[gainIndex];
-    el.boostBtn.textContent = g === 1.0 ? "音量100%" : ("放大" + Math.round(g * 100) + "%");
-    el.boostBtn.classList.toggle("off", g > 1.0);
+  function updateMuteBtn() {
+    el.muteLabel.textContent = muted ? "已静音" : "静音";
+    el.muteBtn.classList.toggle("active", muted);
+    el.muteIconOn.classList.toggle("hidden", muted);
+    el.muteIconOff.classList.toggle("hidden", !muted);
   }
   function updateSpeakerBtn() {
-    el.speakerBtn.textContent = speakerOn ? "免提开" : "听筒";
-    el.speakerBtn.classList.toggle("off", !speakerOn);
+    el.speakerLabel.textContent = speakerOn ? "免提" : "听筒";
+    el.speakerBtn.classList.toggle("active", speakerOn);
+    el.speakerIconOn.classList.toggle("hidden", !speakerOn);
+    el.speakerIconOff.classList.toggle("hidden", speakerOn);
   }
-  updateBoostBtn();
+  function updateCameraBtn() {
+    el.cameraLabel.textContent = camOff ? "已关摄" : "摄像头";
+    el.cameraBtn.classList.toggle("active", camOff);
+    el.cameraIconOn.classList.toggle("hidden", camOff);
+    el.cameraIconOff.classList.toggle("hidden", !camOff);
+  }
+  updateMuteBtn();
   updateSpeakerBtn();
-
-  function teardownBoost() {
-    boostTrackIds = "";
-    if (boostSource) { try { boostSource.disconnect(); } catch (e) { /* ignore */ } boostSource = null; }
-    if (boostComp) { try { boostComp.disconnect(); } catch (e) { /* ignore */ } boostComp = null; }
-    if (boostGain) { try { boostGain.disconnect(); } catch (e) { /* ignore */ } boostGain = null; }
-    if (boostCtx) { try { boostCtx.close(); } catch (e) { /* ignore */ } boostCtx = null; }
-    try { el.remoteVideo.muted = false; el.remoteVideo.volume = 1.0; } catch (e) { /* ignore */ }
-  }
-
-  function applyBoost(stream) {
-    if (!stream) return;
-    el.remoteVideo.volume = 1.0;
-    var audioTracks = stream.getAudioTracks ? stream.getAudioTracks() : [];
-    if (audioTracks.length === 0) return;
-    var ids = audioTracks.map(function (t) { return t.id; }).join(",");
-    var AC = window.AudioContext || window.webkitAudioContext;
-    if (!AC) { el.remoteVideo.muted = false; return; }
-    var targetGain = GAIN_LEVELS[gainIndex];
-    if (boostCtx && boostGain && boostTrackIds === ids) {
-      try {
-        boostGain.gain.value = targetGain;
-        if (boostCtx.state === "suspended") boostCtx.resume().catch(function () { /* ignore */ });
-        el.remoteVideo.muted = boostCtx.state === "running";
-      } catch (e) {
-        el.remoteVideo.muted = false;
-      }
-      return;
-    }
-    teardownBoost();
-    try {
-      boostCtx = new AC();
-      boostSource = boostCtx.createMediaStreamSource(new MediaStream(audioTracks));
-      // 软限幅压缩：放大轻声的同时避免大声爆音
-      boostComp = boostCtx.createDynamicsCompressor();
-      boostComp.threshold.value = -14;
-      boostComp.knee.value = 18;
-      boostComp.ratio.value = 8;
-      boostComp.attack.value = 0.003;
-      boostComp.release.value = 0.15;
-      boostGain = boostCtx.createGain();
-      boostGain.gain.value = targetGain;
-      boostSource.connect(boostComp);
-      boostComp.connect(boostGain);
-      boostGain.connect(boostCtx.destination);
-      boostTrackIds = ids;
-      var syncMuted = function () {
-        if (!boostCtx) return;
-        el.remoteVideo.muted = boostCtx.state === "running";
-      };
-      boostCtx.onstatechange = syncMuted;
-      if (boostCtx.state === "suspended") {
-        boostCtx.resume().then(syncMuted).catch(function () { el.remoteVideo.muted = false; });
-      }
-      syncMuted();
-    } catch (e) {
-      teardownBoost();
-    }
-  }
+  updateCameraBtn();
 
   function setStatus(text) { el.status.textContent = text; }
 
@@ -284,7 +326,6 @@ export const CALL_PAGE_HTML = `<!DOCTYPE html>
 
   function cleanup() {
     stopRing();
-    teardownBoost();
     if (timerInt) { clearInterval(timerInt); timerInt = null; }
     if (heartbeatInt) { clearInterval(heartbeatInt); heartbeatInt = null; }
     if (pollAbort) { try { pollAbort.abort(); } catch (e) { /* ignore */ } pollAbort = null; }
@@ -383,15 +424,15 @@ export const CALL_PAGE_HTML = `<!DOCTYPE html>
   }
 
   function showCallControls() {
+    el.toolRow.classList.remove("is-empty");
     el.muteBtn.classList.remove("hidden");
     if (hasNativeSpeaker) el.speakerBtn.classList.remove("hidden");
-    el.boostBtn.classList.remove("hidden");
     if (media === "video") {
       el.cameraBtn.classList.remove("hidden");
       el.switchBtn.classList.remove("hidden");
     }
     el.acceptBtn.classList.add("hidden");
-    el.hangupBtn.textContent = "挂断";
+    el.hangupLabel.textContent = "挂断";
   }
 
   function mediaErrorText(err) {
@@ -598,6 +639,7 @@ export const CALL_PAGE_HTML = `<!DOCTYPE html>
         stream.addTrack(ev.track);
       }
       el.remoteVideo.srcObject = stream;
+      el.remoteVideo.muted = false;
       el.remoteVideo.volume = 1.0;
       el.remoteVideo.style.display = "block";
       if (media === "video") {
@@ -606,7 +648,6 @@ export const CALL_PAGE_HTML = `<!DOCTYPE html>
       }
       var p = el.remoteVideo.play();
       if (p && p.catch) p.catch(function () { /* 自动播放被拦时等用户点按 */ });
-      applyBoost(stream);
     };
     pc.onconnectionstatechange = function () {
       if (!pc || finished) return;
@@ -766,8 +807,7 @@ export const CALL_PAGE_HTML = `<!DOCTYPE html>
     if (!localStream) return;
     muted = !muted;
     localStream.getAudioTracks().forEach(function (t) { t.enabled = !muted; });
-    el.muteBtn.textContent = muted ? "取消静音" : "静音";
-    el.muteBtn.classList.toggle("off", muted);
+    updateMuteBtn();
   });
 
   el.speakerBtn.addEventListener("click", function () {
@@ -777,27 +817,11 @@ export const CALL_PAGE_HTML = `<!DOCTYPE html>
     updateSpeakerBtn();
   });
 
-  el.boostBtn.addEventListener("click", function () {
-    gainIndex = (gainIndex + 1) % GAIN_LEVELS.length;
-    try { localStorage.setItem("jtlt_call_gain_v1", String(GAIN_LEVELS[gainIndex])); } catch (e) { /* ignore */ }
-    updateBoostBtn();
-    if (el.remoteVideo.srcObject) applyBoost(el.remoteVideo.srcObject);
-  });
-
-  document.getElementById("stage").addEventListener("click", function () {
-    if (boostCtx && boostCtx.state === "suspended") {
-      boostCtx.resume().then(function () {
-        if (boostCtx && boostCtx.state === "running") el.remoteVideo.muted = true;
-      }).catch(function () { /* ignore */ });
-    }
-  });
-
   el.cameraBtn.addEventListener("click", function () {
     if (!localStream) return;
     camOff = !camOff;
     localStream.getVideoTracks().forEach(function (t) { t.enabled = !camOff; });
-    el.cameraBtn.textContent = camOff ? "开摄像头" : "关摄像头";
-    el.cameraBtn.classList.toggle("off", camOff);
+    updateCameraBtn();
   });
 
   el.switchBtn.addEventListener("click", function () {
@@ -891,7 +915,7 @@ export const CALL_PAGE_HTML = `<!DOCTYPE html>
         callId = json.call.id;
         setStatus("正在呼叫" + peerName + "，等待对方接听…");
         showCallControls();
-        el.hangupBtn.textContent = "取消";
+        el.hangupLabel.textContent = "取消";
         startRing(false);
         startHeartbeat();
         pollLoop();
@@ -922,7 +946,7 @@ export const CALL_PAGE_HTML = `<!DOCTYPE html>
     }
     setStatus(peerName + "邀请你进行" + (media === "video" ? "视频通话" : "语音通话"));
     el.acceptBtn.classList.remove("hidden");
-    el.hangupBtn.textContent = "拒绝";
+    el.hangupLabel.textContent = "拒绝";
     startRing(true);
     startHeartbeat();
     pollLoop();

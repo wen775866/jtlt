@@ -151,6 +151,12 @@ private data class IncomingCall(
     val media: String // audio / video
 )
 
+private data class OutgoingCall(
+    val peerDeviceId: Long,
+    val peerName: String,
+    val media: String // audio / video
+)
+
 // 通话事件 type/state 的兼容匹配：后端契约只给了字段没枚举取值，
 // 这里把常见命名都认下，type 和 state 任一命中即算。
 private val CALL_TERMINAL_WORDS = setOf(
@@ -218,9 +224,10 @@ fun FamilyButlerApp() {
     var pendingChatTarget by remember { mutableStateOf<OpenChatTarget?>(null) }
     var dueQueue by remember { mutableStateOf<List<JSONObject>>(emptyList()) }
     val notifiedKeys = remember { mutableSetOf<String>() }
-    // 正在响铃的来电（弹窗）与已接听的来电（通话覆盖层）
+    // 正在响铃的来电、已接听的来电与正在拨出的通话（均在 MainActivity 全屏层渲染，盖住底部导航）
     var incomingCall by remember { mutableStateOf<IncomingCall?>(null) }
     var activeIncomingCall by remember { mutableStateOf<IncomingCall?>(null) }
+    var activeOutgoingCall by remember { mutableStateOf<OutgoingCall?>(null) }
 
     // 到时提醒轮询 + 系统通知 + 应用内弹窗
     LaunchedEffect(bindingVersion) {
@@ -274,7 +281,7 @@ fun FamilyButlerApp() {
         var confirmedRingingId: String? = null
 
         fun offerIncoming(api: ButlerApi, incoming: IncomingCall) {
-            if (CallUiState.isOpen || activeIncomingCall != null || incomingCall != null) {
+            if (CallUiState.isOpen || activeIncomingCall != null || activeOutgoingCall != null || incomingCall != null) {
                 // 正在通话（或已有来电在响）：自动拒接，不弹窗打断
                 api.rejectCall(incoming.id) { _, _ -> }
             } else {
@@ -443,13 +450,13 @@ fun FamilyButlerApp() {
         onSurfaceVariant = Color(0xFF49454F)
     )
     val view = LocalView.current
-    val isCallOverlayOpen = incomingCall != null || activeIncomingCall != null || CallUiState.isOpen
+    val isCallOverlayOpen = incomingCall != null || activeIncomingCall != null || activeOutgoingCall != null || CallUiState.isOpen
     LaunchedEffect(isCallOverlayOpen) {
         val window = (view.context as? android.app.Activity)?.window
         if (window != null) {
             if (isCallOverlayOpen) {
-                window.statusBarColor = Color(0xFF281D3A).toArgb()
-                window.navigationBarColor = Color(0xFF0E0A14).toArgb()
+                window.statusBarColor = Color(0xFF2A2A2D).toArgb()
+                window.navigationBarColor = Color(0xFF111113).toArgb()
                 @Suppress("DEPRECATION")
                 window.decorView.systemUiVisibility = 0
             } else {
@@ -539,7 +546,12 @@ fun FamilyButlerApp() {
                         modifier = modifier,
                         bindingVersion = bindingVersion,
                         initialTarget = pendingChatTarget,
-                        onClearInitialTarget = { pendingChatTarget = null }
+                        onClearInitialTarget = { pendingChatTarget = null },
+                        onStartOutgoingCall = { peerId, peerName, media ->
+                            if (activeIncomingCall == null && incomingCall == null && activeOutgoingCall == null) {
+                                activeOutgoingCall = OutgoingCall(peerId, peerName, media)
+                            }
+                        }
                     )
                     1 -> FamilyScreen(
                         modifier = modifier,
@@ -597,6 +609,22 @@ fun FamilyButlerApp() {
                     media = call.media,
                     callId = call.id,
                     onClose = { activeIncomingCall = null }
+                )
+            }
+
+            // 主动拨出的通话覆盖层（同样全屏盖住底部导航，保证挂断按钮绝不被遮挡）
+            activeOutgoingCall?.let { call ->
+                CallWebViewScreen(
+                    api = ButlerApi(
+                        prefs.getString("base_url", "") ?: "",
+                        prefs.getString("token", "") ?: ""
+                    ),
+                    mode = "outgoing",
+                    peerId = call.peerDeviceId,
+                    peerName = call.peerName,
+                    media = call.media,
+                    callId = null,
+                    onClose = { activeOutgoingCall = null }
                 )
             }
         }

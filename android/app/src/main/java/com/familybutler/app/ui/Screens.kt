@@ -346,7 +346,8 @@ fun ChatScreen(
     modifier: Modifier = Modifier,
     bindingVersion: Int = 0,
     initialTarget: OpenChatTarget? = null,
-    onClearInitialTarget: () -> Unit = {}
+    onClearInitialTarget: () -> Unit = {},
+    onStartOutgoingCall: (peerDeviceId: Long, peerName: String, media: String) -> Unit = { _, _, _ -> }
 ) {
     val context = LocalContext.current
     val prefs = remember { context.getSharedPreferences("butler", Context.MODE_PRIVATE) }
@@ -378,6 +379,7 @@ fun ChatScreen(
                 myDeviceId = prefs.getLong("device_id", 0L),
                 myName = prefs.getString("user", "") ?: "",
                 onBack = { openTarget = null },
+                onStartOutgoingCall = onStartOutgoingCall,
                 modifier = modifier
             )
         } else {
@@ -712,6 +714,7 @@ private fun LiveConversationScreen(
     myDeviceId: Long,
     myName: String,
     onBack: () -> Unit,
+    onStartOutgoingCall: (peerDeviceId: Long, peerName: String, media: String) -> Unit = { _, _, _ -> },
     modifier: Modifier = Modifier
 ) {
     val context = LocalContext.current
@@ -735,8 +738,6 @@ private fun LiveConversationScreen(
     var playingVoiceId by remember(target.key) { mutableStateOf<Long?>(null) }
     var loadingVoiceId by remember(target.key) { mutableStateOf<Long?>(null) }
     var previewBitmap by remember(target.key) { mutableStateOf<Bitmap?>(null) }
-    // 正在拨出的通话 media（audio/video），null 表示没在通话
-    var activeCallMedia by remember(target.key) { mutableStateOf<String?>(null) }
     val imageCache = remember(target.key) { mutableStateMapOf<Long, Bitmap>() }
     val main = remember { Handler(Looper.getMainLooper()) }
     val listState = rememberLazyListState()
@@ -977,32 +978,18 @@ private fun LiveConversationScreen(
         )
     }
 
-    // 通话覆盖层：盖住整个会话界面，关掉后回到聊天（消息轮询在后台继续）
-    val callMedia = activeCallMedia
     val peerDeviceId = target.peerDeviceId
-    if (callMedia != null && peerDeviceId != null) {
-        CallWebViewScreen(
-            api = api,
-            mode = "outgoing",
-            peerId = peerDeviceId,
-            peerName = target.name,
-            media = callMedia,
-            callId = null,
-            onClose = { activeCallMedia = null }
-        )
-        return
-    }
 
     Column(modifier.fillMaxSize()) {
         ConversationHeader(
             target.name,
             onBack,
-            // 只有私聊（有对方设备 id）才给通话入口，家庭群没有
+            // 只有私聊（有对方设备 id）才给通话入口，家庭群没有；交由 MainActivity 全屏渲染，盖住底部导航
             onVoiceCall = if (peerDeviceId != null && peerDeviceId > 0L) {
-                { stopVoice(); activeCallMedia = "audio" }
+                { stopVoice(); onStartOutgoingCall(peerDeviceId, target.name, "audio") }
             } else null,
             onVideoCall = if (peerDeviceId != null && peerDeviceId > 0L) {
-                { stopVoice(); activeCallMedia = "video" }
+                { stopVoice(); onStartOutgoingCall(peerDeviceId, target.name, "video") }
             } else null
         )
         LazyColumn(
