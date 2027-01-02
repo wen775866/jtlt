@@ -42,6 +42,16 @@ function round(n: number, digits = 2): number {
   return Math.round(n * f) / f;
 }
 
+function cpuCores(): number | null {
+  const n = os.cpus().length;
+  if (n > 0) return n;
+  try {
+    const info = fs.readFileSync("/proc/cpuinfo", "utf8");
+    const count = (info.match(/^processor\s*:/gm) || []).length;
+    return count > 0 ? count : null;
+  } catch { return null; }
+}
+
 export function detectSystem() {
   const totalBytes = os.totalmem();
   const freeBytes = os.freemem();
@@ -61,7 +71,7 @@ export function detectSystem() {
   }
 
   return {
-    cpu_cores: os.cpus().length || null,
+    cpu_cores: cpuCores(),
     arch: os.arch(),
     mem_total_gb: memTotalGb,
     mem_available_gb: memAvailGb,

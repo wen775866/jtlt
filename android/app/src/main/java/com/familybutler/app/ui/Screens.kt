@@ -267,8 +267,8 @@ fun ChatScreen(
                                     peerDeviceId = if (o.isNull("peer_device_id")) null else o.optLong("peer_device_id"),
                                     name = o.optString("name"),
                                     lastId = o.optLong("last_id"),
-                                    lastMessage = o.optString("last_message"),
-                                    lastTime = o.optString("last_time")
+                                    lastMessage = if (o.isNull("last_message")) "" else o.optString("last_message"),
+                                    lastTime = if (o.isNull("last_time")) "" else o.optString("last_time")
                                 )
                             }
                             listNotice = null
@@ -821,7 +821,7 @@ private fun parseReminderRow(r: JSONObject): ReminderRow {
         targetDeviceId = targetId,
         matter = r.optString("matter"),
         triggerAt = r.optString("trigger_at"),
-        repeat = r.optString("repeat"),
+        repeat = if (r.isNull("repeat")) "" else r.optString("repeat"),
         status = r.optString("status", "confirmed")
     )
 }
