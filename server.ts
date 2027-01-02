@@ -33,6 +33,14 @@ import { JsonStateFile } from "./backend/persist.ts";
 import type { PersistedState, SavedServiceConfig } from "./backend/persist.ts";
 import { detectSystem, recommendServices, SERVICES } from "./backend/systemInfo.ts";
 import { AsrError, asrStatus, transcribeWav } from "./backend/asr.ts";
+import {
+  callSmartDevice,
+  IMAGE_EXTS,
+  NasStore,
+  sanitizeDisplayName,
+  VIDEO_EXTS,
+} from "./backend/nas.ts";
+import type { FileCategory, NasSnapshot } from "./backend/nas.ts";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const PORT = Number.parseInt(process.env.PORT || "3000", 10) || 3000;
@@ -76,12 +84,12 @@ const DELAY_KEYS: Record<string, number> = {
 
 // 数据落盘：默认 <项目>/data/state.json，可用 DATA_DIR / DATA_FILE 改位置
 // （Termux 部署脚本把数据放在 ~/jtlt-data，更新代码不丢数据）。
+const DATA_DIR = process.env.DATA_DIR
+  ? path.resolve(process.env.DATA_DIR)
+  : path.join(__dirname, "data");
 const DATA_FILE = process.env.DATA_FILE
   ? path.resolve(process.env.DATA_FILE)
-  : path.join(
-      process.env.DATA_DIR ? path.resolve(process.env.DATA_DIR) : path.join(__dirname, "data"),
-      "state.json",
-    );
+  : path.join(DATA_DIR, "state.json");
 const stateFile = new JsonStateFile(DATA_FILE);
 const savedState = stateFile.load();
 let savedConfig: SavedServiceConfig | undefined = savedState.config;
@@ -96,6 +104,7 @@ function currentStateSnapshot(): PersistedState {
     reminders: reminderStore.snapshot(),
     chat: chatStore.snapshot(),
     audit: auditStore.snapshot(),
+    nas: nasStore.snapshot(),
     config: savedConfig,
   };
 }
@@ -120,6 +129,22 @@ const reminderStore = new ReminderStore(
 const authStore = new AuthStore(savedState.auth as AuthSnapshot | undefined, saveState);
 const chatStore = new ChatStore(savedState.chat as ChatSnapshot | undefined, saveState);
 const auditStore = new AuditStore(savedState.audit as AuditSnapshot | undefined, saveState);
+const nasStore = new NasStore(DATA_DIR, savedState.nas as NasSnapshot | undefined, saveState);
+nasStore.ensureDirs();
+
+/**
+ * 已启用服务 = 管理员保存的方案；从未保存过则用推荐组合（全部已实现）。
+ * 未勾选服务的 API 一律 403 service_disabled，管理员在设置里勾选保存后生效。
+ */
+function enabledServices(): string[] {
+  if (savedConfig?.selected_services) {
+    return savedConfig.selected_services.filter((k) => SERVICES[k]?.implemented);
+  }
+  return recommendServices(null).recommended;
+}
+function serviceEnabled(key: string): boolean {
+  return enabledServices().includes(key);
+}
 
 /** 昵称唯一匹配到未移除设备时返回其 ID；同名多个/不存在返回 undefined。 */
 function uniqueDeviceIdByNickname(nickname: string): number | undefined {
@@ -425,6 +450,41 @@ app.use((err: unknown, _req: Request, res: Response, next: NextFunction) => {
     }
   }
   next(err);
+});
+
+// 服务 gating：未勾选的服务 API 直接拒绝（先鉴权 401，再判启用 403）。
+// 管理员保存方案/推荐/备份等配置接口不在此列，关掉服务也能重新打开。
+const SERVICE_ROUTE_PREFIXES: Array<[string, string]> = [
+  ["/api/chat", "chat"],
+  ["/api/reminders", "ai_reminder"],
+  ["/api/parse", "ai_reminder"],
+  ["/api/asr", "ai_reminder"],
+  ["/api/files", "files"],
+  ["/api/album", "album"],
+  ["/api/media", "media"],
+  ["/api/vault", "password"],
+  ["/api/smarthome", "smarthome"],
+  ["/api/downloads", "download"],
+];
+app.use((req, res, next) => {
+  const hit = SERVICE_ROUTE_PREFIXES.find(
+    ([prefix]) => req.path === prefix || req.path.startsWith(`${prefix}/`),
+  );
+  if (!hit) {
+    next();
+    return;
+  }
+  const device = requireAuth(req, res);
+  if (!device) return;
+  if (!serviceEnabled(hit[1])) {
+    res.status(403).json({
+      ok: false,
+      error: "service_disabled",
+      message: `「${SERVICES[hit[1]].name}」未启用，请管理员在设置里勾选保存`,
+    });
+    return;
+  }
+  next();
 });
 
 // 健康检查（免令牌，不含任何家庭数据）：部署脚本/家人排查连通性用
@@ -1247,6 +1307,7 @@ app.post(
       reminderStore.replaceFromSnapshot(snapshot.reminders as ReminderSnapshot | undefined);
       chatStore.replaceFromSnapshot(snapshot.chat as ChatSnapshot | undefined);
       auditStore.replaceFromSnapshot(snapshot.audit as AuditSnapshot | undefined);
+      nasStore.replaceFromSnapshot(snapshot.nas as NasSnapshot | undefined);
       savedConfig = snapshot.config;
     } finally {
       batchSaving = false;
@@ -1305,6 +1366,666 @@ app.post(
     if (wav.length === 0) throw new BadRequest("invalid_audio");
     const { text } = await transcribeWav(ASR_MODEL_DIR, wav);
     res.json({ ok: true, text });
+  }),
+);
+
+// ---------- NAS 服务：文件共享 / 相册 / 影视 / 保险箱 / 智能家居 / 下载机 ----------
+// 鉴权与服务 gating 由上面的中间件统一处理；这里再做归属/角色校验。
+
+const UPLOAD_LIMITS: Record<FileCategory, number> = {
+  files: 512 * 1024 * 1024,
+  album: 50 * 1024 * 1024,
+  media: 2 * 1024 * 1024 * 1024,
+  downloads: 0,
+};
+
+function publicFile(f: ReturnType<NasStore["listFiles"]>[number]) {
+  return {
+    id: f.id,
+    category: f.category,
+    name: f.name,
+    size: f.size,
+    mime: f.mime,
+    owner_device_id: f.owner_device_id,
+    owner_name: f.owner_name,
+    created_at: f.created_at,
+    scanned: f.scanned === true,
+  };
+}
+
+/** 流式上传：原始请求体直写临时文件，超限立即中断并删临时文件。 */
+function handleUpload(category: FileCategory) {
+  return wrap(async (req, res) => {
+    const device = requireAuth(req, res);
+    if (!device) return;
+    const rawName = typeof req.query.name === "string" ? req.query.name : "";
+    const displayName = sanitizeDisplayName(rawName);
+    const ext = path.extname(displayName).toLowerCase();
+    if (category === "album" && !IMAGE_EXTS.has(ext)) {
+      res.status(400).json({ ok: false, error: "not_an_image", message: "相册只接受图片文件" });
+      req.resume();
+      return;
+    }
+    if (category === "media" && !VIDEO_EXTS.has(ext)) {
+      res.status(400).json({ ok: false, error: "not_a_video", message: "影视库只接受视频文件" });
+      req.resume();
+      return;
+    }
+    if (!allowRate(`upload_${category}`, device.id, 60, 3600_000)) {
+      rateLimited(res);
+      req.resume();
+      return;
+    }
+    const limit = UPLOAD_LIMITS[category];
+    const declared = Number(req.headers["content-length"]);
+    if (Number.isFinite(declared) && declared > limit) {
+      res.status(413).json({
+        ok: false, error: "file_too_large",
+        message: `文件超过上限 ${Math.round(limit / 1024 / 1024)}MB`,
+      });
+      req.resume();
+      return;
+    }
+    const tmpPath = nasStore.newTmpPath(category);
+    let received = 0;
+    let tooLarge = false;
+    try {
+      await new Promise<void>((resolve, reject) => {
+        const out = fs.createWriteStream(tmpPath, { flags: "wx", mode: 0o600 });
+        req.on("data", (chunk: Buffer) => {
+          received += chunk.length;
+          if (received > limit) {
+            tooLarge = true;
+            req.destroy();
+            out.destroy();
+            resolve();
+          }
+        });
+        req.pipe(out);
+        out.on("finish", resolve);
+        out.on("error", reject);
+        req.on("error", (e) => {
+          if (tooLarge) resolve();
+          else reject(e);
+        });
+        req.on("aborted", () => reject(new Error("upload_aborted")));
+      });
+    } catch {
+      try { fs.rmSync(tmpPath, { force: true }); } catch { /* ignore */ }
+      if (!res.headersSent) {
+        res.status(400).json({ ok: false, error: "upload_failed", message: "上传中断，请重试" });
+      }
+      return;
+    }
+    if (tooLarge) {
+      try { fs.rmSync(tmpPath, { force: true }); } catch { /* ignore */ }
+      if (!res.headersSent) {
+        res.status(413).json({
+          ok: false, error: "file_too_large",
+          message: `文件超过上限 ${Math.round(limit / 1024 / 1024)}MB`,
+        });
+      }
+      return;
+    }
+    if (received === 0) {
+      try { fs.rmSync(tmpPath, { force: true }); } catch { /* ignore */ }
+      res.status(400).json({ ok: false, error: "empty_file", message: "文件是空的" });
+      return;
+    }
+    const rec = nasStore.registerUploadedFile(
+      category, displayName, tmpPath, received, device.id, device.user,
+    );
+    auditStore.log(
+      `upload_${category}`, device.id, device.user,
+      `上传到${SERVICES[category === "files" ? "files" : category].name}：${displayName}`,
+    );
+    res.status(201).json({ ok: true, file: publicFile(rec) });
+  });
+}
+
+/** 下载/在线播放：支持 Range（视频拖动进度、断点续传）。 */
+function handleFileDownload(category: FileCategory) {
+  return wrap((req, res) => {
+    const device = requireAuth(req, res);
+    if (!device) return;
+    const id = Number.parseInt(String(req.params.id), 10);
+    const rec = Number.isInteger(id) ? nasStore.getFile(id) : null;
+    if (!rec || rec.category !== category) {
+      res.status(404).json({ ok: false, error: "file_not_found" });
+      return;
+    }
+    const full = nasStore.resolveFilePath(rec);
+    if (!full) {
+      res.status(404).json({ ok: false, error: "file_not_found", message: "文件不在小主机上了" });
+      return;
+    }
+    const stat = fs.statSync(full);
+    const inline = req.query.inline === "1" || category !== "files";
+    res.setHeader("Content-Type", rec.mime);
+    res.setHeader(
+      "Content-Disposition",
+      `${inline ? "inline" : "attachment"}; filename*=UTF-8''${encodeURIComponent(rec.name)}`,
+    );
+    res.setHeader("Accept-Ranges", "bytes");
+    res.setHeader("X-Content-Type-Options", "nosniff");
+    const range = req.headers.range;
+    const m = range ? /^bytes=(\d*)-(\d*)$/.exec(range.trim()) : null;
+    if (m && (m[1] !== "" || m[2] !== "")) {
+      let start: number;
+      let end: number;
+      if (m[1] === "") {
+        const suffix = Number.parseInt(m[2], 10);
+        start = Math.max(0, stat.size - suffix);
+        end = stat.size - 1;
+      } else {
+        start = Number.parseInt(m[1], 10);
+        end = m[2] === "" ? stat.size - 1 : Math.min(Number.parseInt(m[2], 10), stat.size - 1);
+      }
+      if (start > end || start >= stat.size) {
+        res.setHeader("Content-Range", `bytes */${stat.size}`);
+        res.status(416).json({ ok: false, error: "range_not_satisfiable" });
+        return;
+      }
+      res.status(206);
+      res.setHeader("Content-Range", `bytes ${start}-${end}/${stat.size}`);
+      res.setHeader("Content-Length", end - start + 1);
+      fs.createReadStream(full, { start, end }).pipe(res);
+      return;
+    }
+    res.setHeader("Content-Length", stat.size);
+    fs.createReadStream(full).pipe(res);
+  });
+}
+
+function handleFileDelete(category: FileCategory) {
+  return wrap((req, res) => {
+    const device = requireAuth(req, res);
+    if (!device) return;
+    const id = Number.parseInt(String(req.params.id), 10);
+    const rec = Number.isInteger(id) ? nasStore.getFile(id) : null;
+    if (!rec || rec.category !== category) {
+      res.status(404).json({ ok: false, error: "file_not_found" });
+      return;
+    }
+    // 本人上传的本人可删；扫描/系统来源与他人文件只有管理员可删
+    if (device.role !== "admin" && rec.owner_device_id !== device.id) {
+      res.status(403).json({
+        ok: false, error: "forbidden", message: "只能删除自己上传的文件",
+      });
+      return;
+    }
+    nasStore.deleteFile(id);
+    auditStore.log(`delete_${category}`, device.id, device.user, `删除文件：${rec.name}`);
+    res.json({ ok: true, deleted: id });
+  });
+}
+
+for (const category of ["files", "album", "media"] as FileCategory[]) {
+  app.get(
+    `/api/${category}`,
+    wrap((req, res) => {
+      const device = requireAuth(req, res);
+      if (!device) return;
+      if (category === "media") nasStore.scanMediaDir();
+      res.json({
+        ok: true,
+        files: nasStore.listFiles(category).map(publicFile),
+        total_bytes: nasStore.totalBytes(category),
+      });
+    }),
+  );
+  app.post(`/api/${category}/upload`, handleUpload(category));
+  app.get(`/api/${category}/:id/download`, handleFileDownload(category));
+  app.delete(`/api/${category}/:id`, handleFileDelete(category));
+}
+
+// 已启用服务清单（成员可读，客户端据此显示入口；不含主机信息）
+app.get(
+  "/api/services",
+  wrap((req, res) => {
+    const device = requireAuth(req, res);
+    if (!device) return;
+    res.json({
+      ok: true,
+      enabled: enabledServices(),
+      catalog: Object.fromEntries(
+        Object.entries(SERVICES).map(([k, v]) => [k, { name: v.name, implemented: v.implemented }]),
+      ),
+    });
+  }),
+);
+
+// ---------- 密码保险箱 ----------
+// 主密码只在请求里出现一次，服务端 scrypt 派生密钥、条目 AES-256-GCM
+// 加密落盘；解锁会话令牌走 X-Vault-Session 头，30 分钟滑动过期。
+
+function vaultToken(req: Request): string {
+  const v = req.headers["x-vault-session"];
+  return typeof v === "string" ? v : "";
+}
+
+function vaultLocked(res: Response): void {
+  res.status(423).json({
+    ok: false, error: "vault_locked", message: "保险箱未解锁，请先输入主密码",
+  });
+}
+
+app.get(
+  "/api/vault/status",
+  wrap((req, res) => {
+    const device = requireAuth(req, res);
+    if (!device) return;
+    res.json({
+      ok: true,
+      initialized: nasStore.vaultInitialized(),
+      unlocked: nasStore.vaultSessionValid(vaultToken(req), device.id),
+    });
+  }),
+);
+
+app.post(
+  "/api/vault/init",
+  wrap((req, res) => {
+    const device = requireAuth(req, res);
+    if (!device || !requireAdmin(device, res)) return;
+    const data = asBodyObj(req);
+    const master = requireStr(data, "master_password", 200, true)!;
+    if (master.length < 8) {
+      res.status(400).json({
+        ok: false, error: "master_too_short", message: "主密码至少 8 位",
+      });
+      return;
+    }
+    if (!nasStore.initVault(master)) {
+      res.status(409).json({
+        ok: false, error: "vault_already_initialized",
+        message: "保险箱已设置主密码，改主密码请用改密接口",
+      });
+      return;
+    }
+    auditStore.log("vault_init", device.id, device.user, "设置保险箱主密码");
+    const token = nasStore.unlockVault(master, device.id);
+    res.status(201).json({ ok: true, vault_session: token });
+  }),
+);
+
+app.post(
+  "/api/vault/unlock",
+  wrap((req, res) => {
+    const device = requireAuth(req, res);
+    if (!device) return;
+    if (!allowRate("vault_unlock", device.id, 10, 300_000)) {
+      rateLimited(res);
+      return;
+    }
+    const data = asBodyObj(req);
+    const master = requireStr(data, "master_password", 200, true)!;
+    if (!nasStore.vaultInitialized()) {
+      res.status(409).json({
+        ok: false, error: "vault_not_initialized",
+        message: "保险箱还没设置主密码，请管理员先设置",
+      });
+      return;
+    }
+    const token = nasStore.unlockVault(master, device.id);
+    if (!token) {
+      res.status(401).json({
+        ok: false, error: "wrong_master_password", message: "主密码不对",
+      });
+      return;
+    }
+    res.json({ ok: true, vault_session: token });
+  }),
+);
+
+app.post(
+  "/api/vault/lock",
+  wrap((req, res) => {
+    const device = requireAuth(req, res);
+    if (!device) return;
+    nasStore.lockVault(vaultToken(req));
+    res.json({ ok: true });
+  }),
+);
+
+app.post(
+  "/api/vault/change-master",
+  wrap((req, res) => {
+    const device = requireAuth(req, res);
+    if (!device || !requireAdmin(device, res)) return;
+    const data = asBodyObj(req);
+    const oldMaster = requireStr(data, "old_master_password", 200, true)!;
+    const newMaster = requireStr(data, "new_master_password", 200, true)!;
+    if (newMaster.length < 8) {
+      res.status(400).json({
+        ok: false, error: "master_too_short", message: "新主密码至少 8 位",
+      });
+      return;
+    }
+    if (!nasStore.changeMasterPassword(oldMaster, newMaster)) {
+      res.status(401).json({
+        ok: false, error: "wrong_master_password", message: "原主密码不对",
+      });
+      return;
+    }
+    auditStore.log("vault_change_master", device.id, device.user, "修改保险箱主密码");
+    res.json({ ok: true, message: "主密码已修改，请重新解锁" });
+  }),
+);
+
+app.get(
+  "/api/vault/entries",
+  wrap((req, res) => {
+    const device = requireAuth(req, res);
+    if (!device) return;
+    const entries = nasStore.listVaultEntries(vaultToken(req), device.id);
+    if (entries === null) {
+      vaultLocked(res);
+      return;
+    }
+    res.json({ ok: true, entries });
+  }),
+);
+
+function parseVaultEntryBody(data: Record<string, unknown>) {
+  return {
+    title: requireStr(data, "title", 200, true)!.trim(),
+    username: (requireStr(data, "username", 200) || "").trim(),
+    password: requireStr(data, "password", 1000) || "",
+    url: (requireStr(data, "url", 500) || "").trim(),
+    note: requireStr(data, "note", 2000) || "",
+  };
+}
+
+app.post(
+  "/api/vault/entries",
+  wrap((req, res) => {
+    const device = requireAuth(req, res);
+    if (!device) return;
+    const entry = parseVaultEntryBody(asBodyObj(req));
+    if (!entry.title) throw new BadRequest("title_required");
+    const id = nasStore.saveVaultEntry(vaultToken(req), device.id, entry);
+    if (id === "locked") {
+      vaultLocked(res);
+      return;
+    }
+    auditStore.log("vault_add_entry", device.id, device.user, "保险箱新增条目");
+    res.status(201).json({ ok: true, id });
+  }),
+);
+
+app.get(
+  "/api/vault/entries/:id",
+  wrap((req, res) => {
+    const device = requireAuth(req, res);
+    if (!device) return;
+    const id = Number.parseInt(String(req.params.id), 10);
+    const entry = Number.isInteger(id)
+      ? nasStore.getVaultEntry(vaultToken(req), device.id, id)
+      : null;
+    if (entry === "locked") {
+      vaultLocked(res);
+      return;
+    }
+    if (!entry) {
+      res.status(404).json({ ok: false, error: "entry_not_found" });
+      return;
+    }
+    res.json({ ok: true, entry });
+  }),
+);
+
+app.put(
+  "/api/vault/entries/:id",
+  wrap((req, res) => {
+    const device = requireAuth(req, res);
+    if (!device) return;
+    const id = Number.parseInt(String(req.params.id), 10);
+    const entry = parseVaultEntryBody(asBodyObj(req));
+    if (!entry.title) throw new BadRequest("title_required");
+    const saved = Number.isInteger(id)
+      ? nasStore.saveVaultEntry(vaultToken(req), device.id, entry, id)
+      : null;
+    if (saved === "locked") {
+      vaultLocked(res);
+      return;
+    }
+    if (saved === null) {
+      res.status(404).json({ ok: false, error: "entry_not_found" });
+      return;
+    }
+    auditStore.log("vault_update_entry", device.id, device.user, "保险箱修改条目");
+    res.json({ ok: true, id: saved });
+  }),
+);
+
+app.delete(
+  "/api/vault/entries/:id",
+  wrap((req, res) => {
+    const device = requireAuth(req, res);
+    if (!device) return;
+    const id = Number.parseInt(String(req.params.id), 10);
+    const deleted = Number.isInteger(id)
+      ? nasStore.deleteVaultEntry(vaultToken(req), device.id, id)
+      : false;
+    if (deleted === "locked") {
+      vaultLocked(res);
+      return;
+    }
+    if (!deleted) {
+      res.status(404).json({ ok: false, error: "entry_not_found" });
+      return;
+    }
+    auditStore.log("vault_delete_entry", device.id, device.user, `保险箱删除条目 #${id}`);
+    res.json({ ok: true, deleted: id });
+  }),
+);
+
+// ---------- 智能家居 ----------
+// 设备由管理员添加（模拟设备或局域网 HTTP 设备开关 URL），成员可开关。
+// HTTP 设备 URL 是管理员显式配置的局域网地址，这是功能本身；只允许
+// http/https、不带账号密码、5 秒超时，成员不能新增设备防 SSRF 滥用。
+
+function validateSmartUrl(value: unknown, key: string): string | null {
+  if (value === undefined || value === null || value === "") return null;
+  if (typeof value !== "string" || value.length > 1000) throw new BadRequest(`invalid_${key}`);
+  let url: URL;
+  try {
+    url = new URL(value);
+  } catch {
+    throw new BadRequest(`invalid_${key}`);
+  }
+  if (url.protocol !== "http:" && url.protocol !== "https:") {
+    throw new BadRequest(`invalid_${key}`);
+  }
+  if (url.username || url.password) throw new BadRequest(`invalid_${key}`);
+  return url.toString();
+}
+
+app.get(
+  "/api/smarthome/devices",
+  wrap((req, res) => {
+    const device = requireAuth(req, res);
+    if (!device) return;
+    res.json({ ok: true, devices: nasStore.listSmartDevices() });
+  }),
+);
+
+app.post(
+  "/api/smarthome/devices",
+  wrap((req, res) => {
+    const device = requireAuth(req, res);
+    if (!device || !requireAdmin(device, res)) return;
+    const data = asBodyObj(req);
+    const name = requireStr(data, "name", 100, true)!.trim();
+    if (!name) throw new BadRequest("name_required");
+    const onUrl = validateSmartUrl(data.on_url, "on_url");
+    const offUrl = validateSmartUrl(data.off_url, "off_url");
+    const method = data.method === "POST" ? "POST" : "GET";
+    const rec = nasStore.addSmartDevice({ name, onUrl, offUrl, method });
+    auditStore.log(
+      "smarthome_add", device.id, device.user,
+      `添加智能设备：${name}（${rec.kind === "http" ? "HTTP 设备" : "模拟设备"}）`,
+    );
+    res.status(201).json({ ok: true, device: rec });
+  }),
+);
+
+app.delete(
+  "/api/smarthome/devices/:id",
+  wrap((req, res) => {
+    const device = requireAuth(req, res);
+    if (!device || !requireAdmin(device, res)) return;
+    const id = Number.parseInt(String(req.params.id), 10);
+    if (!Number.isInteger(id) || !nasStore.deleteSmartDevice(id)) {
+      res.status(404).json({ ok: false, error: "device_not_found" });
+      return;
+    }
+    auditStore.log("smarthome_delete", device.id, device.user, `删除智能设备 #${id}`);
+    res.json({ ok: true, deleted: id });
+  }),
+);
+
+app.post(
+  "/api/smarthome/devices/:id/switch",
+  wrap(async (req, res) => {
+    const device = requireAuth(req, res);
+    if (!device) return;
+    const id = Number.parseInt(String(req.params.id), 10);
+    const rec = Number.isInteger(id) ? nasStore.getSmartDevice(id) : null;
+    if (!rec) {
+      res.status(404).json({ ok: false, error: "device_not_found" });
+      return;
+    }
+    const data = asBodyObj(req);
+    if (data.state !== "on" && data.state !== "off") throw new BadRequest("invalid_state");
+    const state = data.state as "on" | "off";
+    if (!allowRate("smarthome_switch", device.id, 60, 60_000)) {
+      rateLimited(res);
+      return;
+    }
+    const url = state === "on" ? rec.on_url : rec.off_url;
+    if (rec.kind === "http" && url) {
+      try {
+        await callSmartDevice(url, rec.method);
+      } catch (err) {
+        const message = err instanceof Error ? err.message : "设备控制失败";
+        nasStore.setSmartState(id, "unknown", message);
+        res.status(502).json({ ok: false, error: "device_unreachable", message });
+        return;
+      }
+    }
+    nasStore.setSmartState(id, state, null);
+    auditStore.log(
+      "smarthome_switch", device.id, device.user,
+      `${state === "on" ? "打开" : "关闭"}智能设备：${rec.name}`,
+    );
+    res.json({ ok: true, device: nasStore.getSmartDevice(id) });
+  }),
+);
+
+// ---------- 下载机 ----------
+
+app.get(
+  "/api/downloads",
+  wrap((req, res) => {
+    const device = requireAuth(req, res);
+    if (!device) return;
+    res.json({ ok: true, downloads: nasStore.listDownloads() });
+  }),
+);
+
+app.post(
+  "/api/downloads",
+  wrap((req, res) => {
+    const device = requireAuth(req, res);
+    if (!device) return;
+    const data = asBodyObj(req);
+    const rawUrl = requireStr(data, "url", 2000, true)!.trim();
+    let url: URL;
+    try {
+      url = new URL(rawUrl);
+    } catch {
+      throw new BadRequest("invalid_url");
+    }
+    if (url.protocol !== "http:" && url.protocol !== "https:") {
+      res.status(400).json({
+        ok: false, error: "invalid_url", message: "只允许 http/https 链接",
+      });
+      return;
+    }
+    if (!allowRate("download_create", device.id, 20, 3600_000)) {
+      rateLimited(res);
+      return;
+    }
+    const fromPath = sanitizeDisplayName(decodeURIComponent(url.pathname.split("/").pop() || ""));
+    const name = sanitizeDisplayName(
+      (requireStr(data, "name", 200) || "").trim() || fromPath || "下载文件",
+    );
+    const rec = nasStore.startDownload(rawUrl, name, device.id, device.user);
+    auditStore.log("download_create", device.id, device.user, `新建下载：${name}`);
+    res.status(201).json({ ok: true, download: rec });
+  }),
+);
+
+app.post(
+  "/api/downloads/:id/cancel",
+  wrap((req, res) => {
+    const device = requireAuth(req, res);
+    if (!device) return;
+    const id = Number.parseInt(String(req.params.id), 10);
+    const rec = Number.isInteger(id) ? nasStore.getDownload(id) : null;
+    if (!rec) {
+      res.status(404).json({ ok: false, error: "download_not_found" });
+      return;
+    }
+    if (device.role !== "admin" && rec.owner_device_id !== device.id) {
+      res.status(403).json({ ok: false, error: "forbidden", message: "只能取消自己的下载" });
+      return;
+    }
+    if (!nasStore.cancelDownload(id)) {
+      res.status(409).json({ ok: false, error: "not_downloading", message: "这个下载不在进行中" });
+      return;
+    }
+    res.json({ ok: true, download: nasStore.getDownload(id) });
+  }),
+);
+
+app.delete(
+  "/api/downloads/:id",
+  wrap((req, res) => {
+    const device = requireAuth(req, res);
+    if (!device) return;
+    const id = Number.parseInt(String(req.params.id), 10);
+    const rec = Number.isInteger(id) ? nasStore.getDownload(id) : null;
+    if (!rec) {
+      res.status(404).json({ ok: false, error: "download_not_found" });
+      return;
+    }
+    if (device.role !== "admin" && rec.owner_device_id !== device.id) {
+      res.status(403).json({ ok: false, error: "forbidden", message: "只能删除自己的下载" });
+      return;
+    }
+    nasStore.deleteDownload(id);
+    auditStore.log("download_delete", device.id, device.user, `删除下载：${rec.name}`);
+    res.json({ ok: true, deleted: id });
+  }),
+);
+
+app.get(
+  "/api/downloads/:id/file",
+  wrap((req, res) => {
+    const device = requireAuth(req, res);
+    if (!device) return;
+    const id = Number.parseInt(String(req.params.id), 10);
+    const rec = Number.isInteger(id) ? nasStore.getDownload(id) : null;
+    if (!rec || rec.status !== "done" || rec.file_id === null) {
+      res.status(404).json({ ok: false, error: "download_not_ready", message: "下载还没完成" });
+      return;
+    }
+    // 复用文件下载逻辑（Range/附件头）：把 file_id 塞回 params
+    req.params.id = String(rec.file_id);
+    handleFileDownload("downloads")(req, res);
   }),
 );
 

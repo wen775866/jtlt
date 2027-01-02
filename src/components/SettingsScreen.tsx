@@ -24,12 +24,12 @@ interface ServiceOption {
 const DEFAULT_OPTIONS: ServiceOption[] = [
   { key: "ai_reminder", name: "家庭AI管家（提醒）", desc: "规则引擎提醒（语音转文字待接通）", memoryGb: 0.35, recommended: true, implemented: true },
   { key: "chat", name: "家庭聊天", desc: "纯文本，记录不占手机空间", memoryGb: 0.3, recommended: true, implemented: true },
-  { key: "files", name: "文件共享", desc: "说明书、通知、家庭资料", memoryGb: 0.3, recommended: false, implemented: false },
-  { key: "password", name: "密码保险箱", desc: "家庭账号统一管理", memoryGb: 0.2, recommended: false, implemented: false },
-  { key: "album", name: "家庭相册", desc: "手机照片自动备份", memoryGb: 1.2, recommended: false, implemented: false },
-  { key: "media", name: "影视库", desc: "本地影视直播放", memoryGb: 1.0, recommended: false, implemented: false },
-  { key: "smarthome", name: "智能家居", desc: "本地设备联动", memoryGb: 0.7, recommended: false, implemented: false },
-  { key: "download", name: "下载机（可选）", desc: "追剧下载，可选服务", memoryGb: 0.6, recommended: false, implemented: false },
+  { key: "files", name: "文件共享", desc: "说明书、通知、家庭资料", memoryGb: 0.15, recommended: true, implemented: true },
+  { key: "password", name: "密码保险箱", desc: "家庭账号统一管理", memoryGb: 0.05, recommended: true, implemented: true },
+  { key: "album", name: "家庭相册", desc: "手机照片备份", memoryGb: 0.2, recommended: true, implemented: true },
+  { key: "media", name: "影视库", desc: "本地影视直播放", memoryGb: 0.2, recommended: true, implemented: true },
+  { key: "smarthome", name: "智能家居", desc: "本地设备联动", memoryGb: 0.1, recommended: true, implemented: true },
+  { key: "download", name: "下载机（可选）", desc: "后台下载到小主机", memoryGb: 0.15, recommended: true, implemented: true },
 ];
 
 export function SettingsScreen({
@@ -244,7 +244,7 @@ function PersonalSettingsCard({
       )}
 
       <div className="text-[12px] text-m3-on-surface-variant">
-        家庭 AI 管家 v0.3.4 · 所有提醒和聊天仅保存在家里设备上，不经第三方平台。
+        家庭 AI 管家 v0.4.0 · 所有提醒和聊天仅保存在家里设备上，不经第三方平台。
       </div>
 
       {notice && <p className="text-[13px] text-m3-on-surface-variant">{notice}</p>}
@@ -621,7 +621,7 @@ function MemberManageCard() {
 function ServiceConfigCard() {
   const api = fromPrefs();
   const [options, setOptions] = useState<ServiceOption[]>(DEFAULT_OPTIONS);
-  const [checkedKeys, setCheckedKeys] = useState<string[]>(["ai_reminder", "chat"]);
+  const [checkedKeys, setCheckedKeys] = useState<string[]>(["ai_reminder", "chat", "files", "password", "album", "media", "smarthome", "download"]);
   const [totalMemory, setTotalMemory] = useState(8.0);
   const [tierName, setTierName] = useState("均衡档（演示）");
   const [savedAt, setSavedAt] = useState<string | null>(null);
@@ -773,7 +773,7 @@ function ServiceConfigCard() {
               if (!error && data?.ok) {
                 setSavedAt(data.updated_at ?? null);
                 setNotice(
-                  `已保存 ${data.selected?.length ?? checkedKeys.length} 项服务方案到后端配置（待对接自动 Docker 部署）`,
+                  `已保存 ${data.selected?.length ?? checkedKeys.length} 项服务方案，未勾选的服务已停用`,
                 );
               } else if (data?.error === "service_not_implemented") {
                 setNotice("所选服务包含规划中项目，暂未实现，请取消勾选后再保存");

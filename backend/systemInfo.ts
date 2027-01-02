@@ -13,15 +13,17 @@ export interface ServiceDef {
 export const SERVICES: Record<string, ServiceDef> = {
   ai_reminder: { name: "家庭AI管家（提醒）", mem_gb: 0.35, note: "规则引擎提醒（语音转文字待接通）", implemented: true },
   chat: { name: "家庭聊天", mem_gb: 0.30, implemented: true },
-  files: { name: "文件共享", mem_gb: 0.30, implemented: false },
-  password: { name: "密码保险箱", mem_gb: 0.20, implemented: false },
-  album: { name: "家庭相册", mem_gb: 1.20, implemented: false },
-  media: { name: "影视库", mem_gb: 1.00, implemented: false },
-  smarthome: { name: "智能家居", mem_gb: 0.70, implemented: false },
-  download: { name: "下载机（可选）", mem_gb: 0.60, implemented: false },
+  // NAS 服务与后端同一进程（无独立守护进程），内存估算按进程内增量计，
+  // 低配机也能全部启用；真正的占用大头是磁盘（文件/相册/影视/下载）。
+  files: { name: "文件共享", mem_gb: 0.15, note: "家庭资料上传下载", implemented: true },
+  password: { name: "密码保险箱", mem_gb: 0.05, note: "主密码加密存储", implemented: true },
+  album: { name: "家庭相册", mem_gb: 0.20, note: "照片备份与查看", implemented: true },
+  media: { name: "影视库", mem_gb: 0.20, note: "视频在线播放", implemented: true },
+  smarthome: { name: "智能家居", mem_gb: 0.10, note: "HTTP 设备开关控制", implemented: true },
+  download: { name: "下载机（可选）", mem_gb: 0.15, note: "后台下载到小主机", implemented: true },
 };
 
-/** 推荐组合只含已实现服务；规划中服务不推荐、不占预算承诺。 */
+/** 推荐组合 = 全部已实现服务（进程内模块，低配档也装得下）。 */
 const IMPLEMENTED_KEYS = Object.keys(SERVICES).filter((k) => SERVICES[k].implemented);
 export const RECOMMENDED: Record<number, string[]> = {
   2: [...IMPLEMENTED_KEYS],
@@ -114,6 +116,6 @@ export function recommendServices(memGb?: number | null, selected?: string[] | n
     advice:
       used > usable
         ? "超出安全预算，请取消部分服务或升级内存"
-        : "已实现服务在预算内；规划中服务尚未提供",
+        : "所选服务在安全预算内",
   };
 }

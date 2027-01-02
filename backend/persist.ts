@@ -17,6 +17,7 @@ export interface PersistedState {
   reminders?: unknown;
   chat?: unknown;
   audit?: unknown;
+  nas?: unknown;
   config?: SavedServiceConfig;
 }
 
@@ -200,6 +201,61 @@ export function validatePersistedState(value: unknown): PersistedState {
     if (new Set(ids).size !== ids.length) bad();
     if (!checkNextId(audit, "nextId", ids)) bad();
   }
+
+  if (state.nas !== undefined) {
+    if (!isPlainObject(state.nas)) bad();
+    const nas = state.nas as Record<string, unknown>;
+    const checkList = (
+      key: string,
+      nextKey: string,
+      check: (row: Record<string, unknown>) => boolean,
+    ) => {
+      if (nas[key] === undefined) return;
+      if (!Array.isArray(nas[key])) bad();
+      const ids: number[] = [];
+      for (const row of nas[key] as unknown[]) {
+        if (!isPlainObject(row)) bad();
+        const r = row as Record<string, unknown>;
+        if (!isPosInt(r.id) || !check(r)) bad();
+        ids.push(r.id as number);
+      }
+      if (new Set(ids).size !== ids.length) bad();
+      if (!checkNextId(nas, nextKey, ids)) bad();
+    };
+    checkList("files", "nextFileId", (r) =>
+      ["files", "album", "media", "downloads"].includes(r.category as string) &&
+      isStr(r.name) && isStr(r.stored_name) &&
+      !(r.stored_name as string).includes("/") && !(r.stored_name as string).includes("\\") &&
+      isNonNegNumber(r.size) && isStr(r.mime) &&
+      isIdOrNullOrUndef(r.owner_device_id) && isStr(r.owner_name) && isStr(r.created_at));
+    checkList("vaultEntries", "nextVaultId", (r) =>
+      isStr(r.iv) && isStr(r.tag) && isStr(r.cipher) &&
+      isStr(r.created_at) && isStr(r.updated_at));
+    checkList("smartDevices", "nextDeviceId", (r) =>
+      isStr(r.name) && (r.kind === "simulated" || r.kind === "http") &&
+      isStrOrNull(r.on_url) && isStrOrNull(r.off_url) &&
+      (r.method === "GET" || r.method === "POST") &&
+      ["on", "off", "unknown"].includes(r.state as string) &&
+      isStr(r.updated_at) && isStrOrNull(r.last_error));
+    checkList("downloads", "nextDownloadId", (r) =>
+      isStr(r.url) && isStr(r.name) &&
+      ["downloading", "done", "failed", "cancelled"].includes(r.status as string) &&
+      isNonNegNumber(r.received) &&
+      (r.total === null || isNonNegNumber(r.total)) &&
+      isIdOrNullOrUndef(r.file_id) && isStrOrNull(r.error) &&
+      isPosInt(r.owner_device_id) && isStr(r.owner_name) &&
+      isStr(r.created_at) && isStrOrNull(r.finished_at));
+    if (nas.vault !== undefined && nas.vault !== null) {
+      if (!isPlainObject(nas.vault)) bad();
+      const v = nas.vault as Record<string, unknown>;
+      if (
+        !isStr(v.salt) || !isStr(v.verifier_iv) ||
+        !isStr(v.verifier_tag) || !isStr(v.verifier_cipher) ||
+        !isStr(v.created_at)
+      ) bad();
+    }
+  }
+
 
   if (state.config !== undefined) {
     if (!isPlainObject(state.config)) bad();

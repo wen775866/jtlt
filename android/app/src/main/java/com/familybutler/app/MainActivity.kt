@@ -18,11 +18,13 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Chat
 import androidx.compose.material.icons.filled.People
+import androidx.compose.material.icons.filled.Folder
 import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material.icons.filled.SmartToy
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.lightColorScheme
 import androidx.compose.material3.NavigationBar
 import androidx.compose.material3.NavigationBarItem
 import androidx.compose.material3.Scaffold
@@ -37,6 +39,9 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.toArgb
+import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.unit.TextUnit
@@ -52,6 +57,7 @@ import com.familybutler.app.ui.ButlerScreen
 import com.familybutler.app.ui.ChatScreen
 import com.familybutler.app.ui.FamilyScreen
 import com.familybutler.app.ui.OpenChatTarget
+import com.familybutler.app.ui.ServicesScreen
 import com.familybutler.app.ui.SettingsScreen
 import kotlinx.coroutines.delay
 import org.json.JSONObject
@@ -155,6 +161,7 @@ fun FamilyButlerApp() {
         Tab("聊天", Icons.Filled.Chat),
         Tab("家人", Icons.Filled.People),
         Tab("AI管家", Icons.Filled.SmartToy),
+        Tab("服务", Icons.Filled.Folder),
         Tab("设置", Icons.Filled.Settings)
     )
     var selected by remember { mutableIntStateOf(0) }
@@ -202,7 +209,35 @@ fun FamilyButlerApp() {
     }
 
     val typography = if (largeText) scaleTypography(Typography(), 1.18f) else Typography()
-    MaterialTheme(typography = typography) {
+    // 浅色 + 紫色主题，与顶部状态栏（浅紫 #F3EDF7）一致，不再纯黑
+    val colorScheme = lightColorScheme(
+        primary = Color(0xFF6750A4),
+        onPrimary = Color.White,
+        primaryContainer = Color(0xFFEADDFF),
+        onPrimaryContainer = Color(0xFF21005D),
+        secondary = Color(0xFF625B71),
+        secondaryContainer = Color(0xFFE8DEF8),
+        onSecondaryContainer = Color(0xFF1D192B),
+        background = Color(0xFFFFFBFE),
+        onBackground = Color(0xFF1C1B1F),
+        surface = Color(0xFFFFFBFE),
+        onSurface = Color(0xFF1C1B1F),
+        surfaceVariant = Color(0xFFE7E0EC),
+        onSurfaceVariant = Color(0xFF49454F)
+    )
+    val view = LocalView.current
+    LaunchedEffect(Unit) {
+        val window = (view.context as? android.app.Activity)?.window
+        if (window != null) {
+            window.statusBarColor = Color(0xFFF3EDF7).toArgb()
+            window.navigationBarColor = Color(0xFFFFFBFE).toArgb()
+            @Suppress("DEPRECATION")
+            window.decorView.systemUiVisibility =
+                android.view.View.SYSTEM_UI_FLAG_LIGHT_STATUS_BAR or
+                    android.view.View.SYSTEM_UI_FLAG_LIGHT_NAVIGATION_BAR
+        }
+    }
+    MaterialTheme(colorScheme = colorScheme, typography = typography) {
         val activeDue = dueQueue.firstOrNull()
         if (activeDue != null) {
             val rid = activeDue.optLong("id")
@@ -288,6 +323,7 @@ fun FamilyButlerApp() {
                     }
                 )
                 2 -> ButlerScreen(modifier = modifier, bindingVersion = bindingVersion)
+                3 -> ServicesScreen(modifier = modifier, bindingVersion = bindingVersion)
                 else -> SettingsScreen(
                     modifier = modifier,
                     largeText = largeText,

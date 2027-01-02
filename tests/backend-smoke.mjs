@@ -4,6 +4,7 @@
  * 运行：npm run test:backend
  */
 import { spawn } from "node:child_process";
+import http from "node:http";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -23,6 +24,8 @@ function start() {
       PORT: String(PORT),
       DATA_DIR: dataDir,
       PAIRING_CODE: "123456",
+      // 测试下载机从本地小服务器拉文件；生产环境不要开（会放行局域网下载）
+      ALLOW_PRIVATE_DOWNLOADS: "1",
     },
     stdio: ["ignore", "pipe", "pipe"],
   });
@@ -247,15 +250,225 @@ try {
   const adminList = await api("GET", "/api/reminders", adminToken);
   assert(adminList.json.reminders.some((r) => r.id === privateMember.json.reminder.id), "admin list includes all reminders");
 
-  // 服务目录：implemented 标记、推荐只含已实现、保存拒绝规划中服务
+  // 服务目录：八项全部已实现、推荐含全部
   const rec2 = await api("POST", "/api/services/recommend", adminToken, {});
-  assert(rec2.json.catalog.ai_reminder.implemented === true && rec2.json.catalog.chat.implemented === true, "catalog marks implemented services");
-  assert(rec2.json.catalog.files.implemented === false, "catalog marks planned services not implemented");
-  assert(rec2.json.recommended.every((k) => rec2.json.catalog[k].implemented), "recommended only includes implemented services");
-  const saveUnimpl = await api("POST", "/api/admin/action", adminToken, {
-    action: "install_service", confirmed: true, selected: ["ai_reminder", "files"],
+  assert(Object.values(rec2.json.catalog).every((v) => v.implemented === true), "catalog marks all services implemented");
+  assert(rec2.json.recommended.length === 8, "recommended includes all eight services");
+
+  // 未勾选服务 gating：当前方案只有 ai_reminder+chat，文件 API 应 403
+  const gated = await api("GET", "/api/files", adminToken);
+  assert(gated.status === 403 && gated.json.error === "service_disabled", "unselected service API rejected 403");
+  const gatedNoAuth = await api("GET", "/api/files", null);
+  assert(gatedNoAuth.status === 401, "NAS API requires auth before gating");
+
+  const ALL_SERVICES = ["ai_reminder", "chat", "files", "password", "album", "media", "smarthome", "download"];
+  const saveAll = await api("POST", "/api/admin/action", adminToken, {
+    action: "install_service", confirmed: true, selected: ALL_SERVICES,
   });
-  assert(saveUnimpl.status === 400 && saveUnimpl.json.error === "service_not_implemented", "unimplemented service save rejected 400");
+  assert(saveAll.json.ok === true, "admin saves all eight services within budget");
+  const enabled = await api("GET", "/api/services", memberToken);
+  assert(enabled.json.enabled.length === 8, "member can read enabled services");
+
+  // ---- NAS：文件共享 / 相册 / 影视 ----
+  async function uploadRaw(category, name, bytes, token) {
+    const r = await fetch(
+      `${base}/api/${category}/upload?name=${encodeURIComponent(name)}`,
+      {
+        method: "POST",
+        headers: { authorization: `Bearer ${token}`, "content-type": "application/octet-stream" },
+        body: bytes,
+      },
+    );
+    const text = await r.text();
+    return { status: r.status, json: text ? JSON.parse(text) : {} };
+  }
+
+  const up1 = await uploadRaw("files", "../../etc/家庭资料.txt", Buffer.from("hello-family"), adminToken);
+  assert(up1.status === 201 && up1.json.file.name === "家庭资料.txt", "file upload sanitizes traversal name");
+  const fileId = up1.json.file.id;
+  const fileList = await api("GET", "/api/files", memberToken);
+  assert(fileList.json.files.some((f) => f.id === fileId), "member lists shared files");
+  const dlResp = await fetch(`${base}/api/files/${fileId}/download`, {
+    headers: { authorization: `Bearer ${memberToken}` },
+  });
+  assert(dlResp.status === 200 && (await dlResp.text()) === "hello-family", "member downloads shared file content");
+  const dlNoAuth = await fetch(`${base}/api/files/${fileId}/download`);
+  assert(dlNoAuth.status === 401, "file download requires auth");
+  const delOther = await api("DELETE", `/api/files/${fileId}`, memberToken);
+  assert(delOther.status === 403, "member cannot delete admin's file");
+  const upMember = await uploadRaw("files", "妈妈的.txt", Buffer.from("mom"), memberToken);
+  assert(upMember.status === 201, "member uploads own file");
+  const delOwn = await api("DELETE", `/api/files/${upMember.json.file.id}`, memberToken);
+  assert(delOwn.json.ok === true, "member deletes own file");
+  const emptyUp = await uploadRaw("files", "empty.txt", Buffer.alloc(0), adminToken);
+  assert(emptyUp.status === 400, "empty upload rejected");
+
+  const albumBad = await uploadRaw("album", "notes.txt", Buffer.from("x"), adminToken);
+  assert(albumBad.status === 400 && albumBad.json.error === "not_an_image", "album rejects non-image");
+  const pngBytes = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 1, 2, 3]);
+  const albumUp = await uploadRaw("album", "全家福.png", pngBytes, memberToken);
+  assert(albumUp.status === 201, "album image upload");
+  const albumList = await api("GET", "/api/album", adminToken);
+  assert(albumList.json.files.some((f) => f.id === albumUp.json.file.id), "album lists image");
+
+  const videoBytes = Buffer.alloc(1000, 7);
+  const mediaUp = await uploadRaw("media", "旅行.mp4", videoBytes, adminToken);
+  assert(mediaUp.status === 201, "media video upload");
+  const rangeResp = await fetch(`${base}/api/media/${mediaUp.json.file.id}/download`, {
+    headers: { authorization: `Bearer ${memberToken}`, range: "bytes=100-199" },
+  });
+  const rangeBuf = Buffer.from(await rangeResp.arrayBuffer());
+  assert(rangeResp.status === 206 && rangeBuf.length === 100, "media range streaming returns 206 slice");
+  assert((rangeResp.headers.get("content-range") || "").includes("100-199/1000"), "range content-range header");
+  // 扫描媒体目录：直接拷进 DATA_DIR/media 的视频自动登记
+  fs.mkdirSync(path.join(dataDir, "media"), { recursive: true });
+  fs.writeFileSync(path.join(dataDir, "media", "扫描电影.mp4"), Buffer.alloc(10, 1));
+  const mediaList = await api("GET", "/api/media", adminToken);
+  assert(mediaList.json.files.some((f) => f.name === "扫描电影.mp4" && f.scanned), "media dir scan registers dropped video");
+
+  // ---- NAS：密码保险箱 ----
+  const vaultInitMember = await api("POST", "/api/vault/init", memberToken, { master_password: "family-master-1" });
+  assert(vaultInitMember.status === 403, "member cannot init vault");
+  const vaultInit = await api("POST", "/api/vault/init", adminToken, { master_password: "family-master-1" });
+  assert(vaultInit.status === 201 && vaultInit.json.vault_session, "admin inits vault and gets session");
+  let vaultSession = vaultInit.json.vault_session;
+  const vaultHeaders = () => ({ "x-vault-session": vaultSession });
+  async function vaultApi(method, p, token, body) {
+    const r = await fetch(base + p, {
+      method,
+      headers: {
+        "content-type": "application/json",
+        authorization: `Bearer ${token}`,
+        ...vaultHeaders(),
+      },
+      body: body ? JSON.stringify(body) : undefined,
+    });
+    const text = await r.text();
+    return { status: r.status, json: text ? JSON.parse(text) : {} };
+  }
+  const entryAdd = await vaultApi("POST", "/api/vault/entries", adminToken, {
+    title: "路由器后台", username: "admin", password: "s3cret-router-pw", url: "http://192.168.1.1", note: "",
+  });
+  assert(entryAdd.status === 201, "vault entry created");
+  const entryId = entryAdd.json.id;
+  const entryList = await vaultApi("GET", "/api/vault/entries", adminToken);
+  assert(entryList.json.entries.length === 1 && !("password" in entryList.json.entries[0]), "vault list hides passwords");
+  const entryGet = await vaultApi("GET", `/api/vault/entries/${entryId}`, adminToken);
+  assert(entryGet.json.entry.password === "s3cret-router-pw", "vault entry decrypts with session");
+  const stateRaw = fs.readFileSync(path.join(dataDir, "state.json"), "utf8");
+  assert(!stateRaw.includes("s3cret-router-pw") && !stateRaw.includes("路由器后台"), "vault plaintext not in state.json");
+  await vaultApi("POST", "/api/vault/lock", adminToken, {});
+  const lockedList = await vaultApi("GET", "/api/vault/entries", adminToken);
+  assert(lockedList.status === 423, "locked vault rejects entry list 423");
+  const wrongUnlock = await api("POST", "/api/vault/unlock", memberToken, { master_password: "wrong-password" });
+  assert(wrongUnlock.status === 401, "wrong master password rejected");
+  const unlock = await api("POST", "/api/vault/unlock", memberToken, { master_password: "family-master-1" });
+  assert(unlock.json.ok && unlock.json.vault_session, "member unlocks vault with master password");
+  vaultSession = unlock.json.vault_session;
+  const entryEdit = await vaultApi("PUT", `/api/vault/entries/${entryId}`, memberToken, {
+    title: "路由器后台", username: "admin", password: "new-router-pw", url: "", note: "已改",
+  });
+  assert(entryEdit.json.ok === true, "vault entry updated");
+  const changeMaster = await api("POST", "/api/vault/change-master", adminToken, {
+    old_master_password: "family-master-1", new_master_password: "family-master-2",
+  });
+  assert(changeMaster.json.ok === true, "admin changes master password");
+  const oldUnlock = await api("POST", "/api/vault/unlock", adminToken, { master_password: "family-master-1" });
+  assert(oldUnlock.status === 401, "old master password no longer works");
+  const newUnlock = await api("POST", "/api/vault/unlock", adminToken, { master_password: "family-master-2" });
+  assert(newUnlock.json.ok === true, "new master password unlocks");
+  vaultSession = newUnlock.json.vault_session;
+  const entryAfter = await vaultApi("GET", `/api/vault/entries/${entryId}`, adminToken);
+  assert(entryAfter.json.entry.password === "new-router-pw", "entries re-encrypted under new master");
+
+  // ---- NAS：智能家居 + 下载机（本地小服务器当设备/下载源） ----
+  let deviceHits = [];
+  const fixture = http.createServer((req, res) => {
+    deviceHits.push(req.url);
+    if (req.url === "/on" || req.url === "/off") {
+      res.writeHead(200, { "content-type": "text/plain" });
+      res.end("ok");
+    } else if (req.url === "/file.bin") {
+      const body = Buffer.alloc(5000, 3);
+      res.writeHead(200, { "content-length": body.length });
+      res.end(body);
+    } else if (req.url === "/slow.bin") {
+      res.writeHead(200, { "content-length": 1000000 });
+      const timer = setInterval(() => res.write(Buffer.alloc(100, 1)), 200);
+      req.on("close", () => clearInterval(timer));
+    } else {
+      res.writeHead(404);
+      res.end();
+    }
+  });
+  await new Promise((resolve) => fixture.listen(18766, "127.0.0.1", resolve));
+  try {
+    const smartAddMember = await api("POST", "/api/smarthome/devices", memberToken, { name: "客厅灯" });
+    assert(smartAddMember.status === 403, "member cannot add smart device");
+    const simDev = await api("POST", "/api/smarthome/devices", adminToken, { name: "演示灯" });
+    assert(simDev.status === 201 && simDev.json.device.kind === "simulated", "admin adds simulated device");
+    const simSwitch = await api("POST", `/api/smarthome/devices/${simDev.json.device.id}/switch`, memberToken, { state: "on" });
+    assert(simSwitch.json.ok && simSwitch.json.device.state === "on", "member switches simulated device");
+    const httpDev = await api("POST", "/api/smarthome/devices", adminToken, {
+      name: "客厅灯", on_url: "http://127.0.0.1:18766/on", off_url: "http://127.0.0.1:18766/off",
+    });
+    assert(httpDev.status === 201 && httpDev.json.device.kind === "http", "admin adds http device");
+    const httpSwitch = await api("POST", `/api/smarthome/devices/${httpDev.json.device.id}/switch`, memberToken, { state: "on" });
+    assert(httpSwitch.json.ok && deviceHits.includes("/on"), "http device switch forwards request");
+
+    const dlCreate = await api("POST", "/api/downloads", memberToken, {
+      url: "http://127.0.0.1:18766/file.bin", name: "资料包.bin",
+    });
+    assert(dlCreate.status === 201, "download task created");
+    const dlId = dlCreate.json.download.id;
+    let dlDone = null;
+    for (let i = 0; i < 50; i++) {
+      const list = await api("GET", "/api/downloads", memberToken);
+      dlDone = list.json.downloads.find((d) => d.id === dlId);
+      if (dlDone && dlDone.status !== "downloading") break;
+      await new Promise((r) => setTimeout(r, 200));
+    }
+    assert(dlDone && dlDone.status === "done" && dlDone.received === 5000, "download completes with progress");
+    const dlFile = await fetch(`${base}/api/downloads/${dlId}/file`, {
+      headers: { authorization: `Bearer ${memberToken}` },
+    });
+    assert(dlFile.status === 200 && (await dlFile.arrayBuffer()).byteLength === 5000, "downloaded file retrievable");
+
+    // SSRF：云元数据地址永远拒绝（即使测试开了 ALLOW_PRIVATE_DOWNLOADS）
+    const ssrf = await api("POST", "/api/downloads", adminToken, {
+      url: "http://169.254.169.254/latest/meta-data/", name: "ssrf",
+    });
+    let ssrfRec = null;
+    for (let i = 0; i < 25; i++) {
+      const list = await api("GET", "/api/downloads", adminToken);
+      ssrfRec = list.json.downloads.find((d) => d.id === ssrf.json.download.id);
+      if (ssrfRec && ssrfRec.status !== "downloading") break;
+      await new Promise((r) => setTimeout(r, 200));
+    }
+    assert(ssrfRec && ssrfRec.status === "failed", "metadata SSRF download blocked");
+
+    const slow = await api("POST", "/api/downloads", adminToken, {
+      url: "http://127.0.0.1:18766/slow.bin", name: "慢文件.bin",
+    });
+    await new Promise((r) => setTimeout(r, 500));
+    const cancel = await api("POST", `/api/downloads/${slow.json.download.id}/cancel`, adminToken, {});
+    assert(cancel.json.ok && cancel.json.download.status === "cancelled", "download cancellable");
+  } finally {
+    fixture.close();
+  }
+
+  // gating 关掉再打开
+  const saveSubset = await api("POST", "/api/admin/action", adminToken, {
+    action: "install_service", confirmed: true,
+    selected: ALL_SERVICES.filter((k) => k !== "files"),
+  });
+  assert(saveSubset.json.ok === true, "admin disables files service");
+  const gatedAgain = await api("GET", "/api/files", adminToken);
+  assert(gatedAgain.status === 403 && gatedAgain.json.error === "service_disabled", "disabled files API rejected again");
+  const saveAllAgain = await api("POST", "/api/admin/action", adminToken, {
+    action: "install_service", confirmed: true, selected: ALL_SERVICES,
+  });
+  assert(saveAllAgain.json.ok === true, "admin re-enables all services");
 
   // ASR 可选接通：测试环境没装引擎/没配模型，必须明确 503 待接通，不假成功
   const asrStatus = await api("GET", "/api/asr/status", adminToken);
@@ -371,6 +584,12 @@ try {
   assert(list.json.reminders.some((r) => r.id === rid && r.matter === "吃维生素"), "edited reminder survives restart");
   const msgs = await api("GET", "/api/chat/messages", adminToken);
   assert(msgs.json.messages.some((m) => m.text === "晚饭好了"), "chat survives restart");
+  const filesAfter = await api("GET", "/api/files", adminToken);
+  assert(filesAfter.json.files.some((f) => f.name === "家庭资料.txt"), "shared files survive restart");
+  const vaultAfter = await api("GET", "/api/vault/status", adminToken);
+  assert(vaultAfter.json.initialized === true, "vault survives restart");
+  const smartAfter = await api("GET", "/api/smarthome/devices", adminToken);
+  assert(smartAfter.json.devices.length >= 2, "smart devices survive restart");
 
   const adminDel = await api("DELETE", `/api/chat/messages/${chat.json.message.id}`, adminToken);
   assert(adminDel.json.ok === true, "admin can delete member's chat message");

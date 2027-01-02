@@ -1,16 +1,18 @@
 import { useCallback, useEffect, useState } from "react";
-import { Bell, Bot, MessageSquare, Settings, Users } from "lucide-react";
+import { Bell, Bot, FolderOpen, MessageSquare, Settings, Users } from "lucide-react";
 import { fromPrefs, loadPrefs, savePrefs, type ReminderItem } from "./api/butlerApi";
 import { ChatScreen, type OpenChatTarget } from "./components/ChatScreen";
 import { FamilyScreen } from "./components/FamilyScreen";
 import { ButlerScreen } from "./components/ButlerScreen";
 import { SettingsScreen } from "./components/SettingsScreen";
+import { ServicesScreen } from "./components/ServicesScreen";
 
 const TABS = [
   { id: 0, label: "聊天", icon: MessageSquare },
   { id: 1, label: "家人", icon: Users },
   { id: 2, label: "AI管家", icon: Bot },
-  { id: 3, label: "设置", icon: Settings },
+  { id: 3, label: "服务", icon: FolderOpen },
+  { id: 4, label: "设置", icon: Settings },
 ] as const;
 
 export function App() {
@@ -173,7 +175,8 @@ export function App() {
             />
           )}
           {selected === 2 && <ButlerScreen bindingVersion={bindingVersion} />}
-          {selected === 3 && (
+          {selected === 3 && <ServicesScreen bindingVersion={bindingVersion} />}
+          {selected === 4 && (
             <SettingsScreen
               largeText={largeText}
               onToggleLargeText={handleToggleLargeText}

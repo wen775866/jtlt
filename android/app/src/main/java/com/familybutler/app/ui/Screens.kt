@@ -1419,7 +1419,7 @@ private fun PersonalSettingsCard(
                 }
             }
             Text(
-                "家庭 AI 管家 v0.3.4 · 数据保存在家里设备上。",
+                "家庭 AI 管家 v0.4.0 · 数据保存在家里设备上。",
                 fontSize = 12.sp,
                 color = MaterialTheme.colorScheme.onSurfaceVariant
             )
@@ -1654,16 +1654,16 @@ private fun ServiceConfigCard() {
         listOf(
             ServiceOption("ai_reminder", "家庭AI管家（提醒）", "规则引擎提醒（离线语音待接通）", 0.35, true, true),
             ServiceOption("chat", "家庭聊天", "纯文本，记录不占手机空间", 0.30, true, true),
-            ServiceOption("files", "文件共享", "说明书、通知、家庭资料", 0.30, false, false),
-            ServiceOption("password", "密码保险箱", "家庭账号统一管理", 0.20, false, false),
-            ServiceOption("album", "家庭相册", "手机照片自动备份", 1.20, false, false),
-            ServiceOption("media", "影视库", "本地影视直播放", 1.00, false, false),
-            ServiceOption("smarthome", "智能家居", "本地设备联动", 0.70, false, false),
-            ServiceOption("download", "下载机（可选）", "追剧下载，可选服务", 0.60, false, false)
+            ServiceOption("files", "文件共享", "说明书、通知、家庭资料", 0.15, true, true),
+            ServiceOption("password", "密码保险箱", "家庭账号统一管理", 0.05, true, true),
+            ServiceOption("album", "家庭相册", "手机照片备份", 0.20, true, true),
+            ServiceOption("media", "影视库", "本地影视直播放", 0.20, true, true),
+            ServiceOption("smarthome", "智能家居", "本地设备联动", 0.10, true, true),
+            ServiceOption("download", "下载机（可选）", "后台下载到小主机", 0.15, true, true)
         )
     }
     var options by remember { mutableStateOf(defaultOptions) }
-    val checkedKeys = remember { mutableStateListOf("ai_reminder", "chat") }
+    val checkedKeys = remember { mutableStateListOf("ai_reminder", "chat", "files", "password", "album", "media", "smarthome", "download") }
     var totalMemory by remember { mutableStateOf(8.0) }
     var tierName by remember { mutableStateOf("均衡档（演示）") }
     var notice by remember { mutableStateOf<String?>(null) }
@@ -1782,7 +1782,7 @@ private fun ServiceConfigCard() {
                                 busy = false; pendingInstallConfirm = false
                                 notice = when {
                                     err == null && json?.optBoolean("ok") == true ->
-                                        "已保存服务方案到后端配置（仅保存选择，规划中服务不会被安装）"
+                                        "已保存服务方案，未勾选的服务已停用"
                                     json?.optString("error") == "service_not_implemented" ->
                                         "所选服务包含规划中项目，暂未实现"
                                     json?.optString("error") == "over_budget" ->

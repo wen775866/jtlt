@@ -66,6 +66,53 @@ export interface AuditEntryRow {
   created_at: string;
 }
 
+
+export interface NasFileRow {
+  id: number;
+  category: string;
+  name: string;
+  size: number;
+  mime: string;
+  owner_device_id: number | null;
+  owner_name: string;
+  created_at: string;
+  scanned?: boolean;
+}
+
+export interface VaultEntryRow {
+  id: number;
+  title: string;
+  username: string;
+  url: string;
+  updated_at: string;
+}
+
+export interface VaultEntryFull {
+  id?: number;
+  title: string;
+  username: string;
+  password: string;
+  url: string;
+  note: string;
+}
+
+export interface SmartDeviceRow {
+  id: number;
+  name: string;
+  kind: string;
+  state: string;
+  last_error: string | null;
+}
+
+export interface DownloadRow {
+  id: number;
+  name: string;
+  status: string;
+  received: number;
+  total: number | null;
+  error: string | null;
+}
+
 const STORAGE_KEY = "butler_prefs_v1";
 
 export function loadPrefs(): BindingPrefs {
@@ -213,12 +260,13 @@ async function rawRequest<T>(
   method: string,
   path: string,
   body?: Record<string, unknown> | null,
+  extraHeaders?: Record<string, string>,
 ): Promise<ApiResult<T>> {
   if (!isAllowedBaseUrl(baseUrl)) {
     return { data: null, error: "insecure_public_http" };
   }
   try {
-    const headers: Record<string, string> = {};
+    const headers: Record<string, string> = { ...(extraHeaders || {}) };
     if (token) headers.Authorization = `Bearer ${token}`;
     if (body !== undefined && body !== null) {
       headers["Content-Type"] = "application/json; charset=utf-8";
@@ -260,9 +308,14 @@ export class ButlerApi {
     return this.baseUrl.length > 0 && this.token.length > 0;
   }
 
-  private req<T>(method: string, path: string, body?: Record<string, unknown> | null) {
+  private req<T>(
+    method: string,
+    path: string,
+    body?: Record<string, unknown> | null,
+    extraHeaders?: Record<string, string>,
+  ) {
     if (!this.isBound) return Promise.resolve<ApiResult<T>>({ data: null, error: "not_bound" });
-    return rawRequest<T>(this.baseUrl, this.token, method, path, body);
+    return rawRequest<T>(this.baseUrl, this.token, method, path, body, extraHeaders);
   }
 
   health() {
@@ -504,6 +557,149 @@ export class ButlerApi {
 
   revokeDevice(id: number) {
     return this.req("POST", `/api/devices/${id}/revoke`, {});
+  }
+
+
+  // ---------- NAS 服务 ----------
+
+  enabledServices() {
+    return this.req<{ enabled?: string[] }>("GET", "/api/services");
+  }
+
+  nasList(category: string) {
+    return this.req<{ files?: NasFileRow[]; total_bytes?: number }>("GET", `/api/${category}`);
+  }
+
+  nasDelete(category: string, id: number) {
+    return this.req("DELETE", `/api/${category}/${id}`);
+  }
+
+  async nasUpload(category: string, file: File): Promise<ApiResult<{ file?: NasFileRow }>> {
+    if (!this.isBound || !isAllowedBaseUrl(this.baseUrl)) {
+      return { data: null, error: "not_bound" };
+    }
+    try {
+      const resp = await fetch(
+        `${this.baseUrl}/api/${category}/upload?name=${encodeURIComponent(file.name)}`,
+        {
+          method: "POST",
+          headers: {
+            Authorization: `Bearer ${this.token}`,
+            "Content-Type": "application/octet-stream",
+          },
+          body: file,
+        },
+      );
+      const text = await resp.text();
+      return { data: text ? JSON.parse(text) : {}, error: null };
+    } catch (e) {
+      return { data: null, error: e instanceof Error ? e.message : "network_error" };
+    }
+  }
+
+  /** 带令牌拉文件为 Blob URL（图片预览/视频播放/保存到本机共用） */
+  async nasBlobUrl(path: string): Promise<{ url: string | null; error?: string }> {
+    if (!this.isBound || !isAllowedBaseUrl(this.baseUrl)) {
+      return { url: null, error: "not_bound" };
+    }
+    try {
+      const resp = await fetch(this.baseUrl + path, {
+        headers: { Authorization: `Bearer ${this.token}` },
+      });
+      if (!resp.ok) return { url: null, error: `http_${resp.status}` };
+      return { url: URL.createObjectURL(await resp.blob()) };
+    } catch {
+      return { url: null, error: "network_error" };
+    }
+  }
+
+  private vaultHeaders(session: string): Record<string, string> {
+    return session ? { "X-Vault-Session": session } : {};
+  }
+
+  vaultStatus(session: string) {
+    return this.req<{ initialized?: boolean; unlocked?: boolean }>(
+      "GET", "/api/vault/status", null, this.vaultHeaders(session),
+    );
+  }
+
+  vaultInit(master: string) {
+    return this.req<{ vault_session?: string }>("POST", "/api/vault/init", {
+      master_password: master,
+    });
+  }
+
+  vaultUnlock(master: string) {
+    return this.req<{ vault_session?: string }>("POST", "/api/vault/unlock", {
+      master_password: master,
+    });
+  }
+
+  vaultLock(session: string) {
+    return this.req("POST", "/api/vault/lock", {}, this.vaultHeaders(session));
+  }
+
+  vaultEntries(session: string) {
+    return this.req<{ entries?: VaultEntryRow[] }>(
+      "GET", "/api/vault/entries", null, this.vaultHeaders(session),
+    );
+  }
+
+  vaultEntry(session: string, id: number) {
+    return this.req<{ entry?: VaultEntryFull }>(
+      "GET", `/api/vault/entries/${id}`, null, this.vaultHeaders(session),
+    );
+  }
+
+  vaultSaveEntry(session: string, id: number | null, entry: VaultEntryFull) {
+    const body = {
+      title: entry.title, username: entry.username, password: entry.password,
+      url: entry.url, note: entry.note,
+    };
+    return id === null
+      ? this.req<{ id?: number }>("POST", "/api/vault/entries", body, this.vaultHeaders(session))
+      : this.req<{ id?: number }>("PUT", `/api/vault/entries/${id}`, body, this.vaultHeaders(session));
+  }
+
+  vaultDeleteEntry(session: string, id: number) {
+    return this.req("DELETE", `/api/vault/entries/${id}`, null, this.vaultHeaders(session));
+  }
+
+  smartDevices() {
+    return this.req<{ devices?: SmartDeviceRow[] }>("GET", "/api/smarthome/devices");
+  }
+
+  smartAddDevice(name: string, onUrl: string, offUrl: string) {
+    const body: Record<string, unknown> = { name };
+    if (onUrl.trim()) body.on_url = onUrl.trim();
+    if (offUrl.trim()) body.off_url = offUrl.trim();
+    return this.req<{ device?: SmartDeviceRow }>("POST", "/api/smarthome/devices", body);
+  }
+
+  smartDeleteDevice(id: number) {
+    return this.req("DELETE", `/api/smarthome/devices/${id}`);
+  }
+
+  smartSwitch(id: number, on: boolean) {
+    return this.req<{ device?: SmartDeviceRow }>(
+      "POST", `/api/smarthome/devices/${id}/switch`, { state: on ? "on" : "off" },
+    );
+  }
+
+  downloads() {
+    return this.req<{ downloads?: DownloadRow[] }>("GET", "/api/downloads");
+  }
+
+  downloadCreate(url: string) {
+    return this.req<{ download?: DownloadRow }>("POST", "/api/downloads", { url: url.trim() });
+  }
+
+  downloadCancel(id: number) {
+    return this.req("POST", `/api/downloads/${id}/cancel`, {});
+  }
+
+  downloadDelete(id: number) {
+    return this.req("DELETE", `/api/downloads/${id}`);
   }
 
   static pair(baseUrl: string, code: string, deviceName: string, user: string) {

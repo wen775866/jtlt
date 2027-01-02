@@ -1,0 +1,15 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- 浅色 + 紫色主题：去掉默认黑色 ActionBar，状态栏与界面同为浅紫色，
+     状态栏图标用深色（windowLightStatusBar），不再是纯黑顶栏。 -->
+<resources>
+    <style name="Theme.FamilyButler" parent="android:Theme.Material.Light.NoActionBar">
+        <item name="android:colorPrimary">#6750A4</item>
+        <item name="android:colorPrimaryDark">#EADDFF</item>
+        <item name="android:colorAccent">#6750A4</item>
+        <item name="android:statusBarColor">#F3EDF7</item>
+        <item name="android:navigationBarColor">#FFFBFE</item>
+        <item name="android:windowLightStatusBar">true</item>
+        <item name="android:windowLightNavigationBar">true</item>
+        <item name="android:windowBackground">#FFFBFE</item>
+    </style>
+</resources>
